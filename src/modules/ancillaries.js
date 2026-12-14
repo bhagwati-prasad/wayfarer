@@ -648,10 +648,17 @@ export function createAncillariesModule(ctx) {
     return describeCart(bookingId ? bookingItinerary(bookingId) : itineraryNow());
   }
 
-  /** @param {AncillariesState} state @param {CartRef} cart @returns {boolean} */
+  /**
+   * Whether the slice describes `cart`. An untagged slice (fresh, or reset by the itinerary module)
+   * belongs to the current itinerary and to no other cart.
+   * @param {AncillariesState} state @param {CartRef} cart
+   * @returns {boolean}
+   */
   function owns(state, cart) {
-    if (!state.context) return cart.type === 'itinerary';
-    return state.context.type === cart.type && state.context.id === cart.id;
+    if (state.context) return state.context.type === cart.type && state.context.id === cart.id;
+    if (cart.type !== 'itinerary') return false;
+    const current = itineraryNow();
+    return !current || current.id === cart.id;
   }
 
   /**
@@ -765,6 +772,19 @@ export function createAncillariesModule(ctx) {
     if (destroyed) {
       throw new AbortError('The ancillaries module was destroyed', { reason: 'destroyed' });
     }
+  }
+
+  /**
+   * Await a request of the module. An answer that arrives after `destroy()` is not applied: the
+   * call rejects with `AbortError{reason:'destroyed'}` instead.
+   * @template T
+   * @param {Promise<T>} request
+   * @returns {Promise<T>}
+   */
+  async function answered(request) {
+    const res = await request;
+    assertAlive();
+    return res;
   }
 
   /**
@@ -1092,7 +1112,7 @@ export function createAncillariesModule(ctx) {
       const cart = requireCart(bookingId);
       const state = adopt(cart);
       if (o.fresh !== true && state.catalog) return state.catalog;
-      const res = await ctx.http.get(pathOf(cart, 'catalog'), req(opts));
+      const res = await answered(ctx.http.get(pathOf(cart, 'catalog'), req(opts)));
       const loaded = asCatalog(res.data);
       commit(
         cart,
@@ -1407,7 +1427,7 @@ export function createAncillariesModule(ctx) {
         return {
           send: () =>
             ctx.http.delete(pathOf(cart, 'clear'), req(opts, kind ? { type: kind } : undefined)),
-          extra: kind ? { type: kind } : {},
+          extra: kind ? { ancillaryType: kind } : {},
         };
       });
     }
@@ -1428,7 +1448,7 @@ export function createAncillariesModule(ctx) {
         const state = adopt(cart);
         const plan = prepare(cart, state, infoOf(boundBookingId));
         if (!plan) return currentCart(cart);
-        const res = await plan.send();
+        const res = await answered(plan.send());
         const result = applyCart(cart, res, action);
         announce(cart, action, result, plan.extra);
         return result.itinerary;
@@ -1473,7 +1493,7 @@ export function createAncillariesModule(ctx) {
      * @returns {Promise<SeatMap>}
      */
     async function loadSeatMap(cart, segmentId, opts) {
-      const res = await ctx.http.get(pathOf(cart, 'seats.map', { segmentId }), req(opts));
+      const res = await answered(ctx.http.get(pathOf(cart, 'seats.map', { segmentId }), req(opts)));
       const loaded = asSeatMap(res.data, segmentId);
       commit(
         cart,
@@ -1541,7 +1561,7 @@ export function createAncillariesModule(ctx) {
         const plan = prepare(cart, state, infoOf(boundBookingId));
         let res;
         try {
-          res = await plan.send();
+          res = await answered(plan.send());
         } catch (e) {
           // The seat went to someone else: show the map as it is now, then fail as the server did.
           const code = e instanceof ApiError ? e.code : undefined;
@@ -1838,16 +1858,15 @@ export function createAncillariesModule(ctx) {
         const existing = state.selected.filter(
           (s) => s.type === type && samePassenger(s.passengerId, passenger?.id, info) && inScope(s)
         );
-        const extra = { type, passengerId: passenger?.id, [scopeKey]: where };
+        const extra = { ancillaryType: type, passengerId: passenger?.id, [scopeKey]: where };
         if (p.serviceId === null) {
           if (existing.length === 0) return currentCart(cart);
           const before = state.selected;
           /** @type {ReturnType<typeof applyCart>|undefined} */
           let result;
           for (const selection of existing) {
-            const res = await ctx.http.delete(
-              pathOf(cart, 'remove', { selectionId: selection.id }),
-              req(opts)
+            const res = await answered(
+              ctx.http.delete(pathOf(cart, 'remove', { selectionId: selection.id }), req(opts))
             );
             result = applyCart(cart, res, `${type}/set`);
           }
@@ -1868,7 +1887,7 @@ export function createAncillariesModule(ctx) {
         ) {
           return currentCart(cart);
         }
-        const res = await ctx.http.post(pathOf(cart, 'add'), body, req(opts));
+        const res = await answered(ctx.http.post(pathOf(cart, 'add'), body, req(opts)));
         const result = applyCart(cart, res, `${type}/set`);
         announce(cart, 'set', result, { ...extra, serviceId: body.serviceId });
         return result.itinerary;
@@ -1917,7 +1936,7 @@ export function createAncillariesModule(ctx) {
       const cart = requireCart(boundBookingId);
       const state = adopt(cart);
       if (o.fresh !== true && Array.isArray(state.insurance.quotes)) return state.insurance.quotes;
-      const res = await ctx.http.get(pathOf(cart, 'insurance.quotes'), req(opts));
+      const res = await answered(ctx.http.get(pathOf(cart, 'insurance.quotes'), req(opts)));
       const data = res.data;
       const loaded = Array.isArray(data)
         ? data
@@ -1950,7 +1969,7 @@ export function createAncillariesModule(ctx) {
         const cart = requireCart(boundBookingId);
         const state = adopt(cart);
         const plan = prepare(cart, state, infoOf(boundBookingId));
-        const res = await plan.send();
+        const res = await answered(plan.send());
         // `decline` may answer without a cart (204): the selection then stands as it is
         const carriesCart = isPlainObject(res.data) && Array.isArray(res.data.ancillaries);
         const itinerary =
@@ -2131,10 +2150,11 @@ export function createAncillariesModule(ctx) {
         }
         const res =
           action === 'add'
-            ? await ctx.http.post(pathOf(cart, 'protections.add'), { id: protectionId }, req(opts))
-            : await ctx.http.delete(
-                pathOf(cart, 'protections.remove'),
-                req(opts, { id: protectionId })
+            ? await answered(
+                ctx.http.post(pathOf(cart, 'protections.add'), { id: protectionId }, req(opts))
+              )
+            : await answered(
+                ctx.http.delete(pathOf(cart, 'protections.remove'), req(opts, { id: protectionId }))
               );
         const result = applyCart(cart, res, `protections/${action}`);
         ctx.events.emit('protections:changed', {
