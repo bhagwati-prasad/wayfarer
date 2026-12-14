@@ -1,0 +1,13 @@
+{
+  "id": "usr_1",
+  "email": "rohan.sharma@example.com",
+  "phone": { "countryCode": "91", "number": "9811012345", "type": "mobile" },
+  "firstName": "Rohan",
+  "lastName": "Sharma",
+  "dob": "1988-04-12",
+  "gender": "M",
+  "verified": { "email": true, "phone": true },
+  "providers": ["google"],
+  "createdAt": "2025-03-02T09:15:00Z",
+  "tier": "silver"
+}

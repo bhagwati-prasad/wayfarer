@@ -1,0 +1,29 @@
+[
+  {
+    "id": "ses_current",
+    "device": "Chrome on macOS",
+    "ip": "203.0.113.24",
+    "location": "New Delhi, IN",
+    "lastSeen": "2026-12-14T09:58:00Z",
+    "createdAt": "2026-12-01T07:10:00Z",
+    "current": true
+  },
+  {
+    "id": "ses_phone",
+    "device": "Wayfarer app on Android 15",
+    "ip": "198.51.100.7",
+    "location": "Mumbai, IN",
+    "lastSeen": "2026-12-13T21:40:00Z",
+    "createdAt": "2026-10-11T18:22:00Z",
+    "current": false
+  },
+  {
+    "id": "ses_tablet",
+    "device": "Safari on iPadOS",
+    "ip": "192.0.2.61",
+    "location": "Bengaluru, IN",
+    "lastSeen": "2026-11-02T13:05:00Z",
+    "createdAt": "2026-08-19T10:00:00Z",
+    "current": false
+  }
+]

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "bil_acme",
+    "gst": "27AAPFU0939F1ZV",
+    "company": "Acme Travel Technologies Pvt Ltd",
+    "email": "accounts@acme.example.com",
+    "address": {
+      "line1": "Unit 402, Bandra Kurla Complex",
+      "city": "Mumbai",
+      "state": "MH",
+      "postalCode": "400051",
+      "countryCode": "IN"
+    },
+    "createdAt": "2026-02-10T10:00:00Z"
+  }
+]

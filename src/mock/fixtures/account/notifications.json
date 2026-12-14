@@ -1,0 +1,48 @@
+[
+  {
+    "id": "ntf_5",
+    "type": "price_alert",
+    "title": "Price drop: Delhi to Dubai",
+    "body": "Fares for 14 Mar 2027 fell to INR 18,450.",
+    "read": false,
+    "createdAt": "2026-12-14T08:30:00Z",
+    "url": "/alerts/alr_1",
+    "data": { "alertId": "alr_1" }
+  },
+  {
+    "id": "ntf_4",
+    "type": "schedule_change",
+    "title": "Your flight time changed",
+    "body": "AI 915 on 14 Mar 2027 now departs at 10:35.",
+    "read": false,
+    "createdAt": "2026-12-12T17:05:00Z",
+    "url": "/trips/bkg_sample",
+    "data": { "bookingId": "bkg_sample" }
+  },
+  {
+    "id": "ntf_3",
+    "type": "refund",
+    "title": "Refund processed",
+    "body": "INR 4,200.00 was returned to your card.",
+    "read": false,
+    "createdAt": "2026-12-05T12:00:00Z",
+    "data": { "bookingId": "bkg_refunded", "refundId": "rfd_1" }
+  },
+  {
+    "id": "ntf_2",
+    "type": "check_in",
+    "title": "Online check-in is open",
+    "body": "Check in for your flight to Mumbai.",
+    "read": true,
+    "createdAt": "2026-11-20T06:00:00Z",
+    "url": "/trips/bkg_past"
+  },
+  {
+    "id": "ntf_1",
+    "type": "account",
+    "title": "Welcome to Wayfarer",
+    "body": "Save your travelers once and book faster.",
+    "read": true,
+    "createdAt": "2025-03-02T09:16:00Z"
+  }
+]

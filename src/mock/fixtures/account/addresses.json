@@ -1,0 +1,27 @@
+[
+  {
+    "id": "adr_home",
+    "label": "Home",
+    "name": "Rohan Sharma",
+    "line1": "14 Lodhi Estate",
+    "line2": "Near Khan Market",
+    "city": "New Delhi",
+    "state": "DL",
+    "postalCode": "110003",
+    "countryCode": "IN",
+    "isDefault": true,
+    "updatedAt": "2026-06-01T08:00:00Z"
+  },
+  {
+    "id": "adr_office",
+    "label": "Office",
+    "name": "Rohan Sharma",
+    "line1": "Unit 402, Bandra Kurla Complex",
+    "city": "Mumbai",
+    "state": "MH",
+    "postalCode": "400051",
+    "countryCode": "IN",
+    "isDefault": false,
+    "updatedAt": "2026-07-15T11:30:00Z"
+  }
+]

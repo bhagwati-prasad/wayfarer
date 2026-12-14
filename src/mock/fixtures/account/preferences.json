@@ -1,0 +1,9 @@
+{
+  "locale": "en-IN",
+  "currency": "INR",
+  "homeAirport": "DEL",
+  "seatPref": "aisle",
+  "mealPref": "VGML",
+  "hour12": false,
+  "notifications": { "email": true, "sms": true, "push": false, "whatsapp": true, "marketing": false }
+}
