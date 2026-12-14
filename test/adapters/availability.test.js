@@ -281,6 +281,29 @@ describe('toAvailabilityRequest from an offer', SLOW, () => {
     expect(body.searchCriteria.class).toBe('U');
   });
 
+  it('ties lap infants that name no adult to the adults still free', () => {
+    const family = copy(AIR_INDIA_U);
+    const [adult1, adult2, child, infant] = family.travelerPricings;
+    delete infant.associatedAdultId;
+    family.travelerPricings = [
+      adult1,
+      adult2,
+      child,
+      { ...infant, travelerId: '4', associatedAdultId: '2' },
+      { ...infant, travelerId: '5' },
+      { ...infant, travelerId: '6' },
+    ];
+
+    expect(availabilityRequest(family).travelers).toEqual([
+      { id: '1', travelerType: 'ADULT' },
+      { id: '2', travelerType: 'ADULT' },
+      { id: '3', travelerType: 'CHILD' },
+      { id: '4', travelerType: 'HELD_INFANT', associatedAdultId: '2' },
+      { id: '5', travelerType: 'HELD_INFANT', associatedAdultId: '1' },
+      { id: '6', travelerType: 'HELD_INFANT' },
+    ]);
+  });
+
   it('covers both slices of a combined split-mode offer (raw = one FlightOffer per slice)', () => {
     const session = fromSearchResponse(roundtripFx, { sessionId: 's1' });
     const combined = combineOffers(

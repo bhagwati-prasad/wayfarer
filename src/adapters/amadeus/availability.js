@@ -278,25 +278,33 @@ function bookedClass(tp0, segmentId) {
 
 /** `travelers[]` out of wire `travelerPricings[]` (ids and infant association kept). */
 function travelersFromPricings(travelerPricings) {
-  return objects(travelerPricings).map((tp, index) => {
-    /** @type {{ id: string, travelerType: string, associatedAdultId?: string }} */
-    const traveler = {
-      id: wireId(tp.travelerId) ?? String(index + 1),
-      travelerType: code(tp.travelerType) ?? 'ADULT',
-    };
-    const adult = wireId(tp.associatedAdultId);
-    if (adult !== undefined) traveler.associatedAdultId = adult;
-    return traveler;
-  });
+  return associateInfants(
+    objects(travelerPricings).map((tp, index) => {
+      /** @type {{ id: string, travelerType: string, associatedAdultId?: string }} */
+      const traveler = {
+        id: wireId(tp.travelerId) ?? String(index + 1),
+        travelerType: code(tp.travelerType) ?? 'ADULT',
+      };
+      const adult = wireId(tp.associatedAdultId);
+      if (adult !== undefined) traveler.associatedAdultId = adult;
+      return traveler;
+    })
+  );
 }
 
-/** Tie every lap infant that names no adult to the n‑th adult (one infant per adult, C‑6). */
+/**
+ * Tie every lap infant that names no adult to the next adult nobody else is tied to (one infant per
+ * adult, C‑6); an infant left without an adult is sent as it is.
+ */
 function associateInfants(travelers) {
-  const adultIds = travelers.filter((t) => ADULT_TYPES.has(t.travelerType)).map((t) => t.id);
-  let next = 0;
+  const taken = new Set(travelers.map((t) => t.associatedAdultId).filter((id) => id !== undefined));
+  const free = travelers
+    .filter((t) => ADULT_TYPES.has(t.travelerType) && !taken.has(t.id))
+    .map((t) => t.id);
   for (const traveler of travelers) {
     if (traveler.travelerType !== 'HELD_INFANT' || traveler.associatedAdultId) continue;
-    if (next < adultIds.length) traveler.associatedAdultId = adultIds[next++];
+    const adult = free.shift();
+    if (adult !== undefined) traveler.associatedAdultId = adult;
   }
   return travelers;
 }
