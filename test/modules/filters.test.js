@@ -28,7 +28,7 @@ import {
 } from '../../src/modules/filters.js';
 import { AuthError, ValidationError } from '../../src/errors/index.js';
 import { createI18n } from '../../src/utils/i18n.js';
-import { deepFreeze } from '../../src/utils/object.js';
+import { deepFreeze, deepMerge } from '../../src/utils/object.js';
 import { createTestClient, createTestContext } from '../helpers/ctx.js';
 
 // ── synthetic data ──────────────────────────────────────────────────────────────────────────────
@@ -1206,58 +1206,58 @@ describe('priceBounds / priceHistogram', () => {
 // ── defaultFilters / isDefault ──────────────────────────────────────────────────────────────────
 
 describe('defaultFilters / isDefault', () => {
+  const OPEN = {
+    stops: [],
+    airlines: [],
+    alliances: [],
+    price: {},
+    layoverAirports: [],
+    excludeAirports: [],
+    baggageIncluded: false,
+    refundable: false,
+    selfTransfer: true,
+    aircraft: [],
+    flightNumbers: [],
+  };
+
   it('builds the filters that hide nothing', () => {
     const defaults = defaultFilters(FACETS);
-    expect(defaults).toEqual({
-      stops: [],
-      airlines: [],
-      alliances: [],
-      price: { min: 19000, max: 42000 },
-      departure: {},
-      arrival: {},
-      durationMax: 845,
-      layoverMin: 95,
-      layoverMax: 561,
-      layoverAirports: [],
-      excludeAirports: [],
-      baggageIncluded: false,
-      refundable: false,
-      selfTransfer: true,
-      aircraft: [],
-      flightNumbers: [],
+    expect(defaults).toStrictEqual({
+      ...OPEN,
+      departure: { 0: [], 1: [] },
+      arrival: { 0: [], 1: [] },
     });
     expect(filtered(defaults)).toEqual(ALL);
     expect(isDefault(defaults, FACETS)).toBe(true);
     expect(activeChips(defaults, FACETS)).toEqual([]);
     expect(defaultFilters(FACETS)).not.toBe(defaults);
+    expect(defaultFilters(FACETS).price).not.toBe(defaults.price);
   });
 
-  it('leaves the ranges open while the facets hold no data', () => {
-    const open = {
-      stops: [],
-      airlines: [],
-      alliances: [],
-      price: {},
-      departure: {},
-      arrival: {},
-      layoverAirports: [],
-      excludeAirports: [],
-      baggageIncluded: false,
-      refundable: false,
-      selfTransfer: true,
-      aircraft: [],
-      flightNumbers: [],
-    };
-    expect(defaultFilters(computeFacets([]))).toEqual(open);
-    expect(defaultFilters(undefined)).toEqual(open);
-    expect(defaultFilters(null)).toEqual(open);
-    // … so the defaults of an empty session never hide offers that arrive later
-    expect(filtered(defaultFilters(computeFacets([])))).toEqual(ALL);
-    // non-stop only results: no layover bounds
-    const direct = defaultFilters(computeFacets([OFFERS[0], OFFERS[1]]));
-    expect(direct.durationMax).toBe(225);
-    expect('layoverMin' in direct).toBe(false);
-    expect('layoverMax' in direct).toBe(false);
+  it('has an entry per trip slice of the facets and none without facets', () => {
+    const empty = { ...OPEN, departure: {}, arrival: {} };
+    expect(defaultFilters(computeFacets([]))).toStrictEqual(empty);
+    expect(defaultFilters(undefined)).toStrictEqual(empty);
+    expect(defaultFilters(null)).toStrictEqual(empty);
+    expect(defaultFilters(computeFacets([], { sliceCount: 3 })).departure).toEqual({
+      0: [],
+      1: [],
+      2: [],
+    });
+  });
+
+  it('never goes stale: defaults taken from a first batch still hide nothing later', () => {
+    // the first batch spans 21000–42000, 225 min and no layover; later offers are cheaper, longer
+    // and connect — bounded defaults would have hidden them
+    const first = computeFacets(OFFERS.slice(0, 3));
+    expect(first.price).toMatchObject({ min: 21000, max: 42000 });
+    expect(first.duration).toEqual({ min: 225, max: 225 });
+    expect(first.layover).toEqual({ min: 0, max: 0 });
+    const defaults = defaultFilters(first);
+    expect(filtered(defaults)).toEqual(ALL);
+    expect(isDefault(defaults, FACETS)).toBe(true);
+    expect(isDefault(defaultFilters(undefined), FACETS)).toBe(true);
+    expect(filtered(defaultFilters(undefined))).toEqual(ALL);
   });
 
   it('isDefault: empty, missing, out-of-range and all-inclusive values restrict nothing', () => {
@@ -1338,20 +1338,24 @@ describe('activeChips', () => {
   const chips = (filters, t) => activeChips(filters, FACETS, t, { locale: 'en' });
 
   it('lists one chip per active filter, in panel order, with the payload that removes it', () => {
-    expect(chips(FILTERS)).toEqual([
+    expect(chips(FILTERS)).toStrictEqual([
       { key: 'stops', label: 'Non-stop, 1 stop', remove: { stops: [] } },
       { key: 'airlines', label: 'Air India, Emirates', remove: { airlines: [] } },
       { key: 'alliances', label: 'oneworld', remove: { alliances: [] } },
-      { key: 'price', label: 'Up to ₹30,000', remove: { price: { min: 19000, max: 42000 } } },
+      { key: 'price', label: 'Up to ₹30,000', remove: { price: {} } },
       {
         key: 'departure',
         label: 'Departure: Outbound – early morning, morning',
-        remove: { departure: { 0: [] } },
+        remove: { departure: { 0: [], 1: [] } },
       },
-      { key: 'arrival', label: 'Arrival: Return – evening', remove: { arrival: { 1: [] } } },
-      { key: 'durationMax', label: 'Duration up to 8h 20m', remove: { durationMax: 845 } },
-      { key: 'layoverMin', label: 'Layover from 1h 40m', remove: { layoverMin: 95 } },
-      { key: 'layoverMax', label: 'Layover up to 3h', remove: { layoverMax: 561 } },
+      {
+        key: 'arrival',
+        label: 'Arrival: Return – evening',
+        remove: { arrival: { 0: [], 1: [] } },
+      },
+      { key: 'durationMax', label: 'Duration up to 8h 20m', remove: { durationMax: undefined } },
+      { key: 'layoverMin', label: 'Layover from 1h 40m', remove: { layoverMin: undefined } },
+      { key: 'layoverMax', label: 'Layover up to 3h', remove: { layoverMax: undefined } },
       { key: 'layoverAirports', label: 'Via Doha', remove: { layoverAirports: [] } },
       { key: 'excludeAirports', label: 'Excluding BOM', remove: { excludeAirports: [] } },
       { key: 'baggageIncluded', label: 'Checked bag included', remove: { baggageIncluded: false } },
@@ -1375,6 +1379,21 @@ describe('activeChips', () => {
     expect(chips(cleared)).toEqual([]);
     expect(isDefault(cleared, FACETS)).toBe(true);
     expect(filtered(cleared)).toEqual(ALL);
+  });
+
+  it('time and list payloads also clear the filter when they are deep-merged', () => {
+    for (const key of ['stops', 'airlines', 'departure', 'arrival', 'aircraft', 'refundable']) {
+      const chip = chips(FILTERS).find((c) => c.key === key);
+      const next = deepMerge(FILTERS, chip.remove);
+      expect(chips(next).map((c) => c.key)).not.toContain(key);
+    }
+    // slices the facets do not know are reset as well
+    expect(chips({ arrival: { 2: ['evening'], 0: ['morning'] } })[0].remove).toEqual({
+      arrival: { 0: [], 1: [], 2: [] },
+    });
+    expect(activeChips({ departure: { 3: ['night'] } }, undefined)[0].remove).toEqual({
+      departure: { 3: [] },
+    });
   });
 
   it('describes price ranges, long lists and multi-slice times', () => {
@@ -1797,6 +1816,164 @@ function filteredAll(offers, filters) {
   return ids(applyFilters(offers, filters));
 }
 
+// ── malformed and partial data ──────────────────────────────────────────────────────────────────
+
+describe('malformed and partial data', () => {
+  // no segments, unparseable times, a price that is not a number, lower-case codes
+  const odd = deepFreeze({
+    id: 'odd',
+    owner: { code: 'xx', name: 'Odd Air' },
+    price: { total: { amount: 'abc', currency: 'INR' } },
+    slices: [
+      {
+        id: 'odd-s',
+        origin: { code: 'del' },
+        destination: 'DXB',
+        departureAt: 'soon',
+        arrivalAt: '2026-13-45T99:99:00',
+        segments: [],
+      },
+    ],
+  });
+
+  it('reads what it can and treats the rest as unknown', () => {
+    expect(matches(odd, { excludeAirports: ['DEL'] })).toBe(false);
+    expect(matches(odd, { excludeAirports: ['dxb'] })).toBe(false);
+    expect(matches(odd, { excludeAirports: ['BOM'] })).toBe(true);
+    // without segments the owner is the airline
+    expect(matches(odd, { airlines: ['XX'] })).toBe(true);
+    expect(matches(odd, { airlines: ['AI'] })).toBe(false);
+    expect(
+      matches(odd, {
+        stops: [5],
+        price: { max: 1 },
+        departure: { 0: ['morning'] },
+        arrival: { 0: ['evening'] },
+        durationMax: 1,
+      })
+    ).toBe(true);
+    const facets = computeFacets([odd]);
+    expect(facets.stops).toEqual([]);
+    expect(facets.airlines).toEqual([{ value: 'XX', count: 1, label: 'Odd Air' }]);
+    expect(facets.price).toEqual({ min: 0, max: 0, histogram: new Array(20).fill(0) });
+    expect(facets.duration).toEqual({ min: 0, max: 0 });
+    expect(facets.departure).toEqual({ 0: TIME_BUCKETS.map((value) => ({ value, count: 0 })) });
+    expect(summarize([odd])).toEqual({ count: 1, best: odd });
+    expect(tagOffers([odd])[0].tags).toEqual(['best']);
+    expect(ids(sortOffers([odd, OFFERS[0]], { key: 'departure' }))).toEqual(['o01', 'odd']);
+    expect(ids(sortOffers([odd, OFFERS[0]], { key: 'duration', dir: 'desc' }))).toEqual([
+      'o01',
+      'odd',
+    ]);
+  });
+
+  it('keeps offers without flights apart when grouping and de-duplicating', () => {
+    const twin = { ...odd, id: 'odd2', slices: [{ ...odd.slices[0], id: undefined }] };
+    expect(ids(dedupeOffers([odd, twin]))).toEqual(['odd', 'odd2']);
+    const groups = groupBySlice([null, odd, 'junk', twin, OFFERS[0]], 0);
+    expect([...groups.keys()]).toEqual(['#odd-s', '#odd2', 'AI915@2026-11-02T06:45']);
+    expect([...groups.values()].map(ids)).toEqual([['odd'], ['odd2'], ['o01']]);
+  });
+
+  it('ignores junk in time filters', () => {
+    const junk = { x: ['morning'], '-1': ['morning'], 1.5: ['morning'], 0: [null, 7, ' MORNING '] };
+    expect(filtered({ departure: junk })).toEqual(['o01', 'o08']);
+    expect(filtered({ departure: 'morning', arrival: ['evening'] })).toEqual(ALL);
+    expect(isDefault({ departure: { x: ['morning'] }, stops: ['zero', -1, 1.5] }, FACETS)).toBe(
+      true
+    );
+    expect(filtered({ stops: ['0'] })).toEqual(filtered({ stops: [0] }));
+  });
+
+  it('normalises flight designators of every shape', () => {
+    const offer = {
+      id: 'fx',
+      slices: [
+        {
+          id: 's',
+          segments: [
+            { id: 'a', marketingCarrier: { code: 'AI' }, flightNumber: '' },
+            { id: 'b', marketingCarrier: { code: 'ai' }, flightNumber: 915 },
+            { id: 'c', flightNumber: 'Shuttle-7B' },
+          ],
+        },
+      ],
+    };
+    expect(matches(offer, { flightNumbers: ['ai 915'] })).toBe(true);
+    expect(matches(offer, { flightNumbers: [915] })).toBe(true);
+    expect(matches(offer, { flightNumbers: ['shuttle 7b'] })).toBe(true);
+    expect(matches(offer, { flightNumbers: ['AI916'] })).toBe(false);
+    // entries that name no flight restrict nothing
+    expect(matches(offer, { flightNumbers: ['', null, {}, ' - '] })).toBe(true);
+    expect(isDefault({ flightNumbers: ['', null] }, FACETS)).toBe(true);
+    expect(activeChips({ flightNumbers: ['shuttle 7b'] }, FACETS)[0].label).toBe(
+      'Flight SHUTTLE7B'
+    );
+  });
+
+  it('orders prices of different currencies by amount', () => {
+    const priced = (id, amount, currency) =>
+      buildOffer(id, [buildSlice(`${id}-s`, OUT.A)], undefined, { total: { amount, currency } });
+    const offers = [
+      priced('eur', '100.00', 'EUR'),
+      priced('inr', '90.00', 'INR'),
+      priced('usd', '95', 'USD'),
+    ];
+    expect(ids(sortOffers(offers, { key: 'price' }))).toEqual(['inr', 'usd', 'eur']);
+    expect(ids(sortOffers(offers, { key: 'price', dir: 'desc' }))).toEqual(['eur', 'usd', 'inr']);
+  });
+
+  it('passes non-offer entries through untouched', () => {
+    const tagged = tagOffers([null, OFFERS[2], 'x']);
+    expect(tagged[0]).toBeNull();
+    expect(tagged[2]).toBe('x');
+    expect(tagged[1].tags).toEqual(['cheapest', 'fastest', 'best', 'earliest']);
+    expect(summarize([null, OFFERS[2]])).toMatchObject({ count: 2, cheapest: OFFERS[2] });
+    expect(sortOffers([null, OFFERS[2]], { key: 'price' })).toEqual([OFFERS[2], null]);
+    expect(computeFacets([null, OFFERS[2], 7]).stops).toEqual([
+      { value: 0, count: 1, minPrice: inr('21000.00') },
+    ]);
+  });
+
+  it('mergeFacets tolerates incomplete facets', () => {
+    const junk = {
+      stops: [
+        null,
+        { value: null, count: 3 },
+        { value: 0, count: 'x' },
+        { value: 0, count: 2, minPrice: { amount: '5.00', currency: 'USD' } },
+      ],
+      price: { min: 'a', max: 5, histogram: [1] },
+      duration: { min: 1 },
+      layover: 'none',
+      features: { refundable: 2, baggageIncluded: 'many' },
+      departure: { 0: [{ value: 'morning', count: 1 }], x: [{ value: 'morning', count: 9 }] },
+    };
+    const merged = mergeFacets(FACETS, junk);
+    expect(merged.stops).toHaveLength(3);
+    // prices in another currency cannot be compared: the first one stays
+    expect(bucket(merged.stops, 0)).toEqual({ value: 0, count: 9, minPrice: inr('21000.00') });
+    expect(bucket(mergeFacets(junk, FACETS).stops, 0).minPrice).toEqual({
+      amount: '5.00',
+      currency: 'USD',
+    });
+    expect(merged.price).toEqual(FACETS.price);
+    expect(merged.duration).toEqual(FACETS.duration);
+    expect(merged.layover).toEqual(FACETS.layover);
+    expect(merged.features).toEqual({ baggageIncluded: 7, refundable: 8, selfTransfer: 1 });
+    expect(Object.keys(merged.departure)).toEqual(['0', '1']);
+    expect(bucket(merged.departure[0], 'morning').count).toBe(3);
+    expect(merged.airlines).toEqual(FACETS.airlines);
+  });
+
+  it('falls back to plain formatting when the locale is unusable', () => {
+    const chips = activeChips({ durationMax: 500, layoverMax: 60 }, FACETS, undefined, {
+      locale: 'not a locale!',
+    });
+    expect(chips.map((c) => c.label)).toEqual(['Duration up to 8h 20m', 'Layover up to 1h 0m']);
+  });
+});
+
 // ── module factory ──────────────────────────────────────────────────────────────────────────────
 
 describe('createFiltersModule', () => {
@@ -1870,11 +2047,11 @@ describe('createFiltersModule', () => {
     );
     expect(chips).toEqual([
       { key: 'stops', label: 'Non-stop', remove: { stops: [] } },
-      { key: 'price', label: 'Up to ₹30,000', remove: { price: { min: 19000, max: 42000 } } },
+      { key: 'price', label: 'Up to ₹30,000', remove: { price: {} } },
       {
         key: 'departure',
         label: 'Departure: Return – Early morning',
-        remove: { departure: { 1: [] } },
+        remove: { departure: { 0: [], 1: [] } },
       },
       { key: 'cabinOnly', label: 'Business only', remove: { cabinOnly: undefined } },
     ]);

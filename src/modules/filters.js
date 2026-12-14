@@ -216,22 +216,12 @@ function parseTime(value) {
  * @returns {number|undefined}
  */
 function minutesBetween(a, b) {
-  if (!a || !b) return undefined;
-  try {
-    return durationBetween(a, b);
-  } catch {
-    return undefined;
-  }
+  return a && b ? durationBetween(a, b) : undefined;
 }
 
 /** @param {ReturnType<typeof parseLocal>|undefined} parsed @returns {TimeBucket|undefined} */
 function bucketOf(parsed) {
-  if (!parsed) return undefined;
-  try {
-    return timeBucket(parsed);
-  } catch {
-    return undefined;
-  }
+  return parsed ? timeBucket(parsed) : undefined;
 }
 
 /**
@@ -309,6 +299,7 @@ function hasIncludedBaggage(offer) {
 /**
  * @typedef {Object} SliceProfile
  * @property {number} index  trip slice index (`sliceIndex + j` for a `SliceOffer`)
+ * @property {string|undefined} id  slice id
  * @property {number|undefined} stops
  * @property {number|undefined} duration  minutes
  * @property {TimeBucket|undefined} departureBucket  bucket of the first segment's local departure
@@ -431,6 +422,7 @@ function sliceProfile(slice, index, profile) {
   const signature = parts.some((part) => part !== '@') ? parts.join('>') : '';
   return {
     index,
+    id: text(slice.id),
     stops,
     duration,
     departure,
@@ -1462,27 +1454,43 @@ export function mergeFacets(a, b) {
 // ── default filters, active filters, chips ──────────────────────────────────────────────────────
 
 /**
- * The filters that hide nothing of the set `facets` describes: empty allow-lists, the full price /
- * duration / layover ranges of the facets (left out while the facets hold no such data, so the
- * defaults of an empty result set never hide later offers), no time restriction, the feature toggles
- * off and self-transfer offers included. `applyFilters(offers, defaultFilters(computeFacets(offers)))`
- * returns every offer. Effects: none.
+ * `slice index → []` for every trip slice of a per-slice facet record (plus `extra` indexes).
+ * @param {unknown} record @param {Iterable<number>} [extra]
+ * @returns {Record<number, TimeBucket[]>}
+ */
+function emptyTimes(record, extra = []) {
+  const indexes = new Set(extra);
+  for (const key of isObj(record) ? Object.keys(record) : []) {
+    const index = Number(key);
+    if (Number.isInteger(index) && index >= 0) indexes.add(index);
+  }
+  /** @type {Record<number, TimeBucket[]>} */
+  const out = {};
+  for (const index of Array.from(indexes).sort(compareValues)) out[index] = [];
+  return out;
+}
+
+/**
+ * The filters that hide nothing, neither of the set `facets` describes nor of offers that arrive
+ * later: empty allow-lists, no price / duration / layover bound (`price: {}`; an absent bound
+ * restricts nothing, so the defaults never go stale while results keep loading), an empty bucket
+ * list for every trip slice of the facets, the feature toggles off and self-transfer offers
+ * included. `applyFilters(offers, defaultFilters(facets))` returns every offer and
+ * `isDefault(defaultFilters(facets), anyFacets)` is `true`. Range controls start from the facet
+ * ranges (`facets.price.min/max`, `facets.duration.max`, `facets.layover`); a bound set to (or
+ * beyond) them still counts as default for `isDefault` / `activeChips`. Effects: none.
  * @param {Facets|null} [facets]
  * @returns {Filters}
  */
 export function defaultFilters(facets) {
   const f = isObj(facets) ? facets : {};
-  const price = readPrice(f.price);
-  const duration = readRange(f.duration);
-  const layover = readRange(f.layover);
-  /** @type {Filters} */
-  const filters = {
+  return {
     stops: [],
     airlines: [],
     alliances: [],
-    price: price ? { min: price.min, max: price.max } : {},
-    departure: {},
-    arrival: {},
+    price: {},
+    departure: emptyTimes(f.departure),
+    arrival: emptyTimes(f.arrival),
     layoverAirports: [],
     excludeAirports: [],
     baggageIncluded: false,
@@ -1491,12 +1499,6 @@ export function defaultFilters(facets) {
     aircraft: [],
     flightNumbers: [],
   };
-  if (duration) filters.durationMax = duration.max;
-  if (layover) {
-    filters.layoverMin = layover.min;
-    filters.layoverMax = layover.max;
-  }
-  return filters;
 }
 
 /** Whether an allow-list names every value the facet knows (so it restricts nothing). */
@@ -1555,8 +1557,8 @@ function activeKeys(filters, facets) {
 /**
  * Whether `filters` restrict nothing of the set `facets` describes: every key is missing, empty, at
  * (or beyond) the facet bounds, or an allow-list naming every facet value. `alliances`,
- * `excludeAirports`, `flightNumbers` and `cabinOnly` count as active as soon as they hold a value.
- * `isDefault(defaultFilters(facets), facets)` is `true`. Effects: none.
+ * `excludeAirports`, `flightNumbers` and `cabinOnly` count as active as soon as they hold a value;
+ * without facets every bound and every non-empty allow-list does. Effects: none.
  * @param {Filters|null} [filters]
  * @param {Facets|null} [facets]
  * @returns {boolean}
@@ -1606,10 +1608,10 @@ function facetCurrency(facets) {
  * "Air India, IndiGo +2", "Up to ₹8,000", "Departure: Outbound – Morning") built with `t`
  * (`common.*` keys of the bundled messages, `filters.chips.*` keys with an English default), or in
  * English without it; bucket labels come from the facets (airline, airport and aircraft names).
- * `remove` is the partial `Filters` that switches the filter off: the default of that key for
- * `facets` (`search.setFilters(chip.remove)`), e.g. `{ stops: [] }`, `{ price: { min, max } }` of the
- * facet range, `{ departure: { 0: [] } }`, `{ refundable: false }`, `{ cabinOnly: undefined }`.
- * Effects: none.
+ * `remove` is the partial `Filters` that switches the filter off when it replaces that key
+ * (`search.setFilters(chip.remove)`): `{ stops: [] }`, `{ price: {} }`, `{ departure: { 0: [], 1: [] } }`
+ * (every trip slice), `{ refundable: false }`, `{ selfTransfer: true }`, and the key set to
+ * `undefined` for `durationMax`, `layoverMin`, `layoverMax` and `cabinOnly`. Effects: none.
  * @param {Filters|null} [filters]
  * @param {Facets|null} [facets]
  * @param {Translate|null} [t]  translate function (`i18n.t`)
@@ -1623,7 +1625,6 @@ export function activeChips(filters, facets, t, options = {}) {
   if (active.length === 0) return [];
   const x = isObj(facets) ? facets : {};
   const o = isObj(options) ? options : {};
-  const defaults = defaultFilters(x);
 
   /** @param {string} key @param {Record<string, unknown>} vars @param {string} fallback */
   const tr = (key, vars, fallback) => {
@@ -1691,13 +1692,6 @@ export function activeChips(filters, facets, t, options = {}) {
         return sliceCount > 1 ? `${sliceLabel(index)} – ${names.join(', ')}` : names.join(', ');
       })
       .join('; ');
-  /** @param {Map<number, Set<TimeBucket>>} byIndex @returns {Record<number, TimeBucket[]>} */
-  const timeReset = (byIndex) => {
-    /** @type {Record<number, TimeBucket[]>} */
-    const out = {};
-    for (const index of Array.from(byIndex.keys()).sort(compareValues)) out[index] = [];
-    return out;
-  };
   /** @param {Set<string>} selected @param {unknown} buckets */
   const names = (selected, buckets) =>
     joinLabels(Array.from(selected, (value) => facetLabel(buckets, value)).sort(compareValues));
@@ -1743,7 +1737,7 @@ export function activeChips(filters, facets, t, options = {}) {
           : max
             ? tr('filters.chips.priceMax', vars, 'Up to {max}')
             : tr('filters.chips.priceMin', vars, 'From {min}');
-      return { label, remove: { price: defaults.price } };
+      return { label, remove: { price: {} } };
     },
     departure: () => ({
       label: tr(
@@ -1751,11 +1745,11 @@ export function activeChips(filters, facets, t, options = {}) {
         { detail: timeDetail(read.departure) },
         'Departure: {detail}'
       ),
-      remove: { departure: timeReset(read.departure) },
+      remove: { departure: emptyTimes(x.departure, read.departure.keys()) },
     }),
     arrival: () => ({
       label: tr('filters.chips.arrival', { detail: timeDetail(read.arrival) }, 'Arrival: {detail}'),
-      remove: { arrival: timeReset(read.arrival) },
+      remove: { arrival: emptyTimes(x.arrival, read.arrival.keys()) },
     }),
     durationMax: () => ({
       label: tr(
@@ -1763,7 +1757,7 @@ export function activeChips(filters, facets, t, options = {}) {
         { duration: duration(/** @type {number} */ (read.durationMax)) },
         'Duration up to {duration}'
       ),
-      remove: { durationMax: defaults.durationMax },
+      remove: { durationMax: undefined },
     }),
     layoverMin: () => ({
       label: tr(
@@ -1771,7 +1765,7 @@ export function activeChips(filters, facets, t, options = {}) {
         { duration: duration(/** @type {number} */ (read.layoverMin)) },
         'Layover from {duration}'
       ),
-      remove: { layoverMin: defaults.layoverMin },
+      remove: { layoverMin: undefined },
     }),
     layoverMax: () => ({
       label: tr(
@@ -1779,7 +1773,7 @@ export function activeChips(filters, facets, t, options = {}) {
         { duration: duration(/** @type {number} */ (read.layoverMax)) },
         'Layover up to {duration}'
       ),
-      remove: { layoverMax: defaults.layoverMax },
+      remove: { layoverMax: undefined },
     }),
     layoverAirports: () => ({
       label: tr(
@@ -1887,7 +1881,8 @@ export function dedupeOffers(offers) {
  * input order; keys appear in the order they are first seen. For a combined round trip,
  * `groupBySlice(offers, 0)` yields one entry per distinct outbound with every offer (return option)
  * built on it. `SliceOffer`s are addressed by their trip slice index; offers without that slice are
- * left out. Effects: none.
+ * left out, and a slice that lists no flights is keyed by `#<slice id>` (never merged with another).
+ * Effects: none.
  * @template {Offer|SliceOffer} T
  * @param {T[]} offers
  * @param {number} [sliceIndex]  trip slice index, default 0
@@ -1907,11 +1902,13 @@ export function groupBySlice(offers, sliceIndex = 0) {
   const groups = new Map();
   for (const offer of list(offers)) {
     if (!isObj(offer)) continue;
-    const slice = profileOf(offer).slices.find((s) => s.index === sliceIndex);
+    const profile = profileOf(offer);
+    const slice = profile.slices.find((s) => s.index === sliceIndex);
     if (!slice) continue;
-    const group = groups.get(slice.signature);
+    const key = slice.signature || `#${slice.id ?? profile.id}`;
+    const group = groups.get(key);
     if (group) group.push(offer);
-    else groups.set(slice.signature, [offer]);
+    else groups.set(key, [offer]);
   }
   return groups;
 }
