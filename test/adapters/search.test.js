@@ -19,6 +19,7 @@ import {
   toDateGrid,
   matchOfferSignature,
   mergeOneWaySearches,
+  searchRequestIssues,
 } from '../../src/adapters/amadeus/search.js';
 import { ValidationError } from '../../src/errors/index.js';
 import { expectValid, loadSpec, validateAgainst } from '../helpers/swagger.js';
@@ -39,6 +40,10 @@ const internationalFx = load('search-international.json');
 const multicityFx = load('search-multicity.json');
 const onewayOutFx = load('search-oneway-out.json');
 const onewayInFx = load('search-oneway-in.json');
+
+// The fixtures keep their travel dates ahead of the calendar, so their year moves: read it from the
+// fixture and build every date of this file on it instead of pinning one.
+const Y = roundtripFx.data[0].itineraries[0].segments[0].departure.at.slice(0, 4);
 
 const snapshot = (v) => JSON.stringify(v);
 const omit = (obj, key) => Object.fromEntries(Object.entries(obj).filter(([k]) => k !== key));
@@ -72,7 +77,7 @@ const issueKeys = (error) => error.issues.map((i) => `${i.path}:${i.code}`);
 
 const ONE_WAY = {
   tripType: 'one_way',
-  slices: [{ origin: 'DEL', destination: 'BOM', date: '2026-11-20' }],
+  slices: [{ origin: 'DEL', destination: 'BOM', date: `${Y}-11-20` }],
   passengers: { adults: 1, children: 0, infants: 0 },
   cabin: 'economy',
 };
@@ -80,8 +85,8 @@ const ONE_WAY = {
 const ROUND_TRIP = {
   tripType: 'round_trip',
   slices: [
-    { origin: 'DEL', destination: 'BOM', date: '2026-11-20' },
-    { origin: 'BOM', destination: 'DEL', date: '2026-11-27' },
+    { origin: 'DEL', destination: 'BOM', date: `${Y}-11-20` },
+    { origin: 'BOM', destination: 'DEL', date: `${Y}-11-27` },
   ],
   passengers: { adults: 2, children: 1, infants: 1 },
   cabin: 'economy',
@@ -90,9 +95,9 @@ const ROUND_TRIP = {
 const MULTI_CITY = {
   tripType: 'multi_city',
   slices: [
-    { origin: 'DEL', destination: 'BLR', date: '2026-12-01' },
-    { origin: 'BLR', destination: 'HYD', date: '2026-12-04' },
-    { origin: 'HYD', destination: 'DEL', date: '2026-12-07' },
+    { origin: 'DEL', destination: 'BLR', date: `${Y}-12-01` },
+    { origin: 'BLR', destination: 'HYD', date: `${Y}-12-04` },
+    { origin: 'HYD', destination: 'DEL', date: `${Y}-12-07` },
   ],
   passengers: { adults: 1, children: 0, infants: 0 },
   cabin: 'business',
@@ -101,8 +106,8 @@ const MULTI_CITY = {
 const INTERNATIONAL = {
   tripType: 'round_trip',
   slices: [
-    { origin: 'DEL', destination: 'LHR', date: '2026-12-10' },
-    { origin: 'LHR', destination: 'DEL', date: '2026-12-20' },
+    { origin: 'DEL', destination: 'LHR', date: `${Y}-12-10` },
+    { origin: 'LHR', destination: 'DEL', date: `${Y}-12-20` },
   ],
   passengers: { adults: 1, children: 0, infants: 0 },
   cabin: 'economy',
@@ -145,7 +150,7 @@ describe('toSearchRequest', () => {
             id: '1',
             originLocationCode: 'DEL',
             destinationLocationCode: 'BOM',
-            departureDateTimeRange: { date: '2026-11-20' },
+            departureDateTimeRange: { date: `${Y}-11-20` },
           },
         ],
         travelers: [{ id: '1', travelerType: 'ADULT', fareOptions: ['STANDARD'] }],
@@ -183,7 +188,7 @@ describe('toSearchRequest', () => {
       ['1', 'DEL', 'BOM'],
       ['2', 'BOM', 'DEL'],
     ]);
-    expect(body.originDestinations[1].departureDateTimeRange).toEqual({ date: '2026-11-27' });
+    expect(body.originDestinations[1].departureDateTimeRange).toEqual({ date: `${Y}-11-27` });
     expect(body.travelers).toEqual([
       { id: '1', travelerType: 'ADULT', fareOptions: ['STANDARD'] },
       { id: '2', travelerType: 'ADULT', fareOptions: ['STANDARD'] },
@@ -222,19 +227,19 @@ describe('toSearchRequest', () => {
         id: '1',
         originLocationCode: 'DEL',
         destinationLocationCode: 'BLR',
-        departureDateTimeRange: { date: '2026-12-01' },
+        departureDateTimeRange: { date: `${Y}-12-01` },
       },
       {
         id: '2',
         originLocationCode: 'BLR',
         destinationLocationCode: 'HYD',
-        departureDateTimeRange: { date: '2026-12-04' },
+        departureDateTimeRange: { date: `${Y}-12-04` },
       },
       {
         id: '3',
         originLocationCode: 'HYD',
         destinationLocationCode: 'DEL',
-        departureDateTimeRange: { date: '2026-12-07' },
+        departureDateTimeRange: { date: `${Y}-12-07` },
       },
     ]);
     expect(body.searchCriteria.flightFilters.cabinRestrictions).toEqual([
@@ -486,13 +491,13 @@ describe('toSearchRequest', () => {
     });
     // 06:00–12:00 is 09:00 ± 3 h; an open end means midnight: 18:00–24:00 is 21:00 ± 3 h.
     expect(body.originDestinations[0].departureDateTimeRange).toEqual({
-      date: '2026-11-20',
+      date: `${Y}-11-20`,
       dateWindow: 'I2D',
       time: '09:00:00',
       timeWindow: '3H',
     });
     expect(body.originDestinations[1].departureDateTimeRange).toEqual({
-      date: '2026-11-27',
+      date: `${Y}-11-27`,
       time: '21:00:00',
       timeWindow: '3H',
     });
@@ -510,7 +515,7 @@ describe('toSearchRequest', () => {
       time: '10:15:00',
       timeWindow: '1H',
     });
-    expect(range({})).toEqual({ date: '2026-11-20' });
+    expect(range({})).toEqual({ date: `${Y}-11-20` });
 
     const slice = (extra) => ({ ...ONE_WAY, slices: [{ ...ONE_WAY.slices[0], ...extra }] });
     expect(
@@ -546,16 +551,22 @@ describe('toSearchRequest', () => {
     expect(radius({})).toBeUndefined();
   });
 
-  it('rejects flexDays or a time window combined with a nearby radius (C-13)', () => {
-    const flex = validationError(() =>
-      toSearchRequest({
-        ...ROUND_TRIP,
-        includeNearby: true,
-        slices: [{ ...ROUND_TRIP.slices[0], flexDays: 2 }, ROUND_TRIP.slices[1]],
-      })
-    );
-    expect(flex.code).toBe('VALIDATION_FAILED');
-    expect(flex.issues).toEqual([
+  it('drops flexDays and the time window next to a nearby radius (§2.2, C-13)', SLOW, () => {
+    const flexParams = {
+      ...ROUND_TRIP,
+      includeNearby: true,
+      slices: [{ ...ROUND_TRIP.slices[0], flexDays: 2 }, ROUND_TRIP.slices[1]],
+    };
+    const flex = toSearchRequest(flexParams);
+    // The radius wins: no window is sent, so the body is one Amadeus accepts.
+    expect(flex.originDestinations.map((od) => od.departureDateTimeRange)).toEqual([
+      { date: `${Y}-11-20` },
+      { date: `${Y}-11-27` },
+    ]);
+    expect(flex.originDestinations.map((od) => od.originRadius)).toEqual([100, 100]);
+    expectValid(SEARCH, QUERY, flex);
+    // What was dropped is named, for search.validate to reject.
+    expect(searchRequestIssues(flexParams)).toEqual([
       {
         path: 'slices[0].flexDays',
         code: 'incompatible',
@@ -563,26 +574,162 @@ describe('toSearchRequest', () => {
       },
     ]);
 
-    const both = validationError(() =>
-      toSearchRequest({
-        ...ONE_WAY,
-        nearbyRadiusKm: 120,
-        slices: [{ ...ONE_WAY.slices[0], flexDays: 1, timeWindow: { from: '06:00', to: '12:00' } }],
-      })
-    );
-    expect(issueKeys(both)).toEqual([
+    const bothParams = {
+      ...ONE_WAY,
+      nearbyRadiusKm: 120,
+      slices: [{ ...ONE_WAY.slices[0], flexDays: 1, timeWindow: { from: '06:00', to: '12:00' } }],
+    };
+    expect(toSearchRequest(bothParams).originDestinations[0]).toEqual({
+      id: '1',
+      originLocationCode: 'DEL',
+      destinationLocationCode: 'BOM',
+      departureDateTimeRange: { date: `${Y}-11-20` },
+      originRadius: 120,
+      destinationRadius: 120,
+    });
+    expect(issueKeys({ issues: searchRequestIssues(bothParams) })).toEqual([
       'slices[0].flexDays:incompatible',
       'slices[0].timeWindow:incompatible',
     ]);
-    // Switching nearby off lifts the conflict.
+    // A dropped window must still be well formed: garbage is never waved through.
     expect(
+      issueKeys(
+        validationError(() =>
+          toSearchRequest({
+            ...ONE_WAY,
+            includeNearby: true,
+            slices: [{ ...ONE_WAY.slices[0], flexDays: 9, timeWindow: { from: '25:00' } }],
+          })
+        )
+      )
+    ).toEqual(['slices[0].flexDays:max', 'slices[0].timeWindow:invalid_time']);
+    // Switching nearby off lifts the conflict.
+    const off = {
+      ...ONE_WAY,
+      includeNearby: false,
+      nearbyRadiusKm: 120,
+      slices: [{ ...ONE_WAY.slices[0], flexDays: 1 }],
+    };
+    expect(toSearchRequest(off).originDestinations[0].departureDateTimeRange.dateWindow).toBe(
+      'I1D'
+    );
+    expect(searchRequestIssues(off)).toEqual([]);
+  });
+
+  it('names what the request drops: fare types, windows, unknown alliances', () => {
+    expect(searchRequestIssues(ROUND_TRIP)).toEqual([]);
+    expect(searchRequestIssues({ ...ROUND_TRIP, fareTypes: ['regular', 'Student'] })).toEqual([]);
+    const params = deepFreeze({
+      ...ROUND_TRIP,
+      fareTypes: ['regular', 'armed_forces', 'DOCTOR', 'seaman', 7],
+      alliances: ['Star Alliance', 'skyteam'],
+      includeNearby: true,
+      slices: [
+        { ...ROUND_TRIP.slices[0], timeWindow: { from: null, to: '' } },
+        { ...ROUND_TRIP.slices[1], timeWindow: { to: '12:00' } },
+      ],
+    });
+    const options = deepFreeze({ alliances: { 'star alliance': ['LH', 'AI'] } });
+    const issues = searchRequestIssues(params, options);
+    expect(issues.map((i) => [i.path, i.code, i.params])).toEqual([
+      ['fareTypes[1]', 'fare_type_unsupported', { fareType: 'armed_forces' }],
+      ['fareTypes[2]', 'fare_type_unsupported', { fareType: 'DOCTOR' }],
+      ['fareTypes[3]', 'fare_type_unsupported', { fareType: 'seaman' }],
+      ['fareTypes[4]', 'fare_type_unsupported', { fareType: 7 }],
+      ['slices[1].timeWindow', 'incompatible', undefined],
+      ['alliances[1]', 'alliance_unknown', { alliance: 'skyteam' }],
+    ]);
+    expect(issues.every((i) => typeof i.message === 'string' && i.message.length > 0)).toBe(true);
+    // The body is built from the same reading: unknown fare types leave a regular search behind.
+    const body = toSearchRequest(params, options);
+    expect(body.travelers.every((t) => t.fareOptions?.[0] === 'STANDARD')).toBe(true);
+    expect(body.travelers[0].travelerType).toBe('ADULT');
+    expect(body.searchCriteria.flightFilters.carrierRestrictions).toEqual({
+      includedCarrierCodes: ['LH', 'AI'],
+    });
+    // Without an expansion table the caller has expanded the alliances itself (C-15): no finding.
+    expect(searchRequestIssues({ ...ROUND_TRIP, alliances: ['skyteam'] })).toEqual([]);
+    for (const junk of [undefined, null, 'x', 7, []]) {
+      expect(searchRequestIssues(junk, junk)).toEqual([]);
+    }
+  });
+
+  it('reports an unknown cabin or content source instead of sending it', SLOW, () => {
+    const cabinOf = (cabin) =>
+      toSearchRequest({ ...ONE_WAY, cabin }).searchCriteria.flightFilters?.cabinRestrictions[0]
+        .cabin;
+    expect(cabinOf('Premium Economy')).toBe('PREMIUM_ECONOMY');
+    expect(cabinOf('premium-economy')).toBe('PREMIUM_ECONOMY');
+    expect(cabinOf('FIRST')).toBe('FIRST');
+    expect(cabinOf(null)).toBeUndefined();
+    expect(cabinOf('')).toBeUndefined();
+    for (const cabin of ['coach', 5, 'constructor', {}]) {
+      const error = validationError(() => toSearchRequest({ ...ONE_WAY, cabin }));
+      expect(issueKeys(error)).toEqual(['cabin:invalid_cabin']);
+      expect(error.issues[0].params).toEqual({ value: cabin });
+      expect(issueKeys(validationError(() => toQuickSearchQuery({ ...ONE_WAY, cabin })))).toEqual([
+        'cabin:invalid_cabin',
+      ]);
+    }
+    const sources = validationError(() =>
+      toSearchRequest({ ...ONE_WAY, sources: ['gds', 'sabre', 7, 'XX'] })
+    );
+    expect(issueKeys(sources)).toEqual(['sources:invalid_source']);
+    expect(sources.issues[0].params).toEqual({ bad: ['SABRE', 'XX'] });
+    expect(() => toSearchRequest(ONE_WAY, { sources: ['amadeus'] })).toThrow(ValidationError);
+    const all = toSearchRequest(ONE_WAY, { sources: ['GDS', 'LTC', 'PYTON', 'EAC', 'NDC'] });
+    expect(all.sources).toEqual(['GDS', 'LTC', 'PYTON', 'EAC', 'NDC']);
+    expectValid(SEARCH, QUERY, all);
+  });
+
+  it('wants the slices in chronological order and reads null bounds as open', () => {
+    const backwards = validationError(() =>
       toSearchRequest({
+        ...MULTI_CITY,
+        slices: [MULTI_CITY.slices[0], MULTI_CITY.slices[2], MULTI_CITY.slices[1]],
+      })
+    );
+    expect(issueKeys(backwards)).toEqual(['slices[2].date:not_chronological']);
+    expect(backwards.issues[0].params).toEqual({ date: `${Y}-12-04`, previous: `${Y}-12-07` });
+    // A same-day return is in order.
+    const sameDay = toSearchRequest({
+      ...ROUND_TRIP,
+      slices: [ROUND_TRIP.slices[0], { ...ROUND_TRIP.slices[1], date: ROUND_TRIP.slices[0].date }],
+    });
+    expect(sameDay.originDestinations).toHaveLength(2);
+    expect(
+      issueKeys(
+        validationError(() =>
+          toQuickSearchQuery({
+            ...ROUND_TRIP,
+            slices: [ROUND_TRIP.slices[0], { ...ROUND_TRIP.slices[1], date: `${Y}-11-19` }],
+          })
+        )
+      )
+    ).toEqual(['slices[1].date:not_chronological']);
+
+    const range = (timeWindow) =>
+      toSearchRequest({ ...ONE_WAY, slices: [{ ...ONE_WAY.slices[0], timeWindow }] })
+        .originDestinations[0].departureDateTimeRange;
+    // JSON and URL round trips turn a missing bound into null or '': still an open bound.
+    expect(range({ from: null, to: '10:00' })).toEqual({
+      date: `${Y}-11-20`,
+      time: '05:00:00',
+      timeWindow: '5H',
+    });
+    expect(range({ from: '18:00', to: '' })).toMatchObject({ time: '21:00:00', timeWindow: '3H' });
+    expect(range({ from: null, to: null })).toEqual({ date: `${Y}-11-20` });
+    // The window is centred: ±timeWindow around `time` covers exactly from..to, never before it.
+    expect(range({ from: '06:00', to: '10:00' })).toMatchObject({
+      time: '08:00:00',
+      timeWindow: '2H',
+    });
+    expect(
+      toQuickSearchQuery({
         ...ONE_WAY,
-        includeNearby: false,
-        nearbyRadiusKm: 120,
-        slices: [{ ...ONE_WAY.slices[0], flexDays: 1 }],
-      }).originDestinations[0].departureDateTimeRange.dateWindow
-    ).toBe('I1D');
+        slices: [{ ...ONE_WAY.slices[0], timeWindow: { from: null, to: '' } }],
+      }).departureDate
+    ).toBe(`${Y}-11-20`);
   });
 
   it(
@@ -614,6 +761,17 @@ describe('toSearchRequest', () => {
       });
       expect(capped.searchCriteria.maxFlightOffers).toBe(250);
       expect(capped.searchCriteria.maxUpsellOffers).toBe(6);
+
+      // The per-traveler price cap is a server-side pre-filter on both paths; junk is not a cap.
+      const priced = toSearchRequest(ROUND_TRIP, { maxPrice: '20000.9' });
+      expect(priced.searchCriteria.maxPrice).toBe(20000);
+      expectValid(SEARCH, QUERY, priced);
+      for (const maxPrice of [0, -5, 'cheap', null, NaN]) {
+        expect(toSearchRequest(ROUND_TRIP, { maxPrice }).searchCriteria).not.toHaveProperty(
+          'maxPrice'
+        );
+        expect(toQuickSearchQuery(ONE_WAY, { maxPrice })).not.toHaveProperty('maxPrice');
+      }
     }
   );
 
@@ -671,7 +829,7 @@ describe('toSearchRequest', () => {
         validationError(() =>
           toSearchRequest({
             ...ONE_WAY,
-            slices: [{ ...ONE_WAY.slices[0], date: '2026-02-30' }],
+            slices: [{ ...ONE_WAY.slices[0], date: `${Y}-02-30` }],
             currency: 'rupees',
           })
         )
@@ -687,8 +845,8 @@ describe('toSearchRequest', () => {
     const params = deepFreeze({
       ...ROUND_TRIP,
       slices: [
-        { origin: ' del ', destination: 'bom', date: '2026-11-20T00:00:00.000Z' },
-        { origin: 'bom', destination: 'del', date: '2026-11-27' },
+        { origin: ' del ', destination: 'bom', date: `${Y}-11-20T00:00:00.000Z` },
+        { origin: 'bom', destination: 'del', date: `${Y}-11-27` },
       ],
       airlines: { include: ['ai'] },
       via: { include: ['amd'] },
@@ -700,7 +858,7 @@ describe('toSearchRequest', () => {
     expect(body.originDestinations[0]).toMatchObject({
       originLocationCode: 'DEL',
       destinationLocationCode: 'BOM',
-      departureDateTimeRange: { date: '2026-11-20' },
+      departureDateTimeRange: { date: `${Y}-11-20` },
     });
     expect(body.sources).toEqual(['GDS']);
   });
@@ -745,8 +903,8 @@ describe('toQuickSearchQuery', () => {
     expect(query).toEqual({
       originLocationCode: 'DEL',
       destinationLocationCode: 'BOM',
-      departureDate: '2026-11-20',
-      returnDate: '2026-11-27',
+      departureDate: `${Y}-11-20`,
+      returnDate: `${Y}-11-27`,
       adults: 2,
       children: 1,
       infants: 1,
@@ -767,7 +925,7 @@ describe('toQuickSearchQuery', () => {
     expect(query).toEqual({
       originLocationCode: 'DEL',
       destinationLocationCode: 'BOM',
-      departureDate: '2026-11-20',
+      departureDate: `${Y}-11-20`,
       adults: 1,
     });
     expectValidQuery(query);
@@ -794,7 +952,7 @@ describe('toQuickSearchQuery', () => {
     expect(
       unsupported({
         ...ROUND_TRIP,
-        slices: [ROUND_TRIP.slices[0], { origin: 'BOM', destination: 'BLR', date: '2026-11-27' }],
+        slices: [ROUND_TRIP.slices[0], { origin: 'BOM', destination: 'BLR', date: `${Y}-11-27` }],
       })
     ).toEqual(['slices[1]:unsupported']);
     expect(
@@ -838,8 +996,8 @@ describe('toFlexibleDatesRequest', () => {
   it('asks for one combined offer per day in a ±3 day window on every slice', SLOW, () => {
     const body = toFlexibleDatesRequest(ROUND_TRIP);
     expect(body.originDestinations.map((od) => od.departureDateTimeRange)).toEqual([
-      { date: '2026-11-20', dateWindow: 'I3D' },
-      { date: '2026-11-27', dateWindow: 'I3D' },
+      { date: `${Y}-11-20`, dateWindow: 'I3D' },
+      { date: `${Y}-11-27`, dateWindow: 'I3D' },
     ]);
     expect(body.searchCriteria.oneFlightOfferPerDay).toBe(true);
     expect(body.searchCriteria.addOneWayOffers).toBe(false);
@@ -884,8 +1042,8 @@ describe('toNearbyRequests', () => {
       const [airports, dates] = requests;
 
       expect(airports.originDestinations.map((od) => od.departureDateTimeRange)).toEqual([
-        { date: '2026-11-20' },
-        { date: '2026-11-27' },
+        { date: `${Y}-11-20` },
+        { date: `${Y}-11-27` },
       ]);
       expect(airports.originDestinations.every((od) => od.originRadius === 150)).toBe(true);
       expect(airports.originDestinations.every((od) => od.destinationRadius === 150)).toBe(true);
@@ -894,8 +1052,8 @@ describe('toNearbyRequests', () => {
       expect(airports.searchCriteria.addOneWayOffers).toBe(false);
 
       expect(dates.originDestinations.map((od) => od.departureDateTimeRange)).toEqual([
-        { date: '2026-11-20', dateWindow: 'I3D', time: '09:00:00', timeWindow: '3H' },
-        { date: '2026-11-27', dateWindow: 'I3D' },
+        { date: `${Y}-11-20`, dateWindow: 'I3D', time: '09:00:00', timeWindow: '3H' },
+        { date: `${Y}-11-27`, dateWindow: 'I3D' },
       ]);
       expect(dates.originDestinations.every((od) => od.originRadius === undefined)).toBe(true);
       expect(dates.searchCriteria.oneFlightOfferPerDay).toBe(true);
@@ -914,6 +1072,16 @@ describe('toNearbyRequests', () => {
       destinationRadius: 100,
     });
   });
+
+  it('takes the default radius from the market limits and caps an explicit one', () => {
+    const radius = (params, options) =>
+      toNearbyRequests(params, options)[0].originDestinations[0].originRadius;
+    expect(radius(ONE_WAY, { limits: { nearbyRadiusKm: 60 } })).toBe(60);
+    expect(radius({ ...ONE_WAY, nearbyRadiusKm: 40 }, { limits: { nearbyRadiusKm: 60 } })).toBe(40);
+    expect(radius({ ...ONE_WAY, nearbyRadiusKm: -5 })).toBe(100);
+    // The airports body always searches nearby airports, whatever the params switch says.
+    expect(radius({ ...ONE_WAY, includeNearby: false, nearbyRadiusKm: 500 })).toBe(300);
+  });
 });
 
 // ── fromSearchResponse: search-roundtrip.json ───────────────────────────────────────────────────
@@ -923,7 +1091,7 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
   const session = fromSearchResponse(roundtripFx, {
     sessionId: 's1',
     params: ROUND_TRIP,
-    expiresAt: '2026-11-01T10:20:00Z',
+    expiresAt: `${Y}-11-01T10:20:00Z`,
   });
   const offer = (id) => byId(session.offers, `s1:${id}`);
 
@@ -938,7 +1106,7 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
     expect(session.meta).toEqual({
       total: 14,
       currency: 'INR',
-      expiresAt: '2026-11-01T10:20:00Z',
+      expiresAt: `${Y}-11-01T10:20:00Z`,
       providersPending: 0,
       sessionMode: 'native_split',
     });
@@ -959,7 +1127,7 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
     session.offers.forEach((o, i) => {
       expect(o.raw).toBe(roundtripFx.data[i]);
       expect(o.tags).toEqual([]);
-      expect(o.expiresAt).toBe('2026-11-01T10:20:00Z');
+      expect(o.expiresAt).toBe(`${Y}-11-01T10:20:00Z`);
       expect(o.selfTransfer).toBe(false);
       expect(o.source).toBe('GDS');
     });
@@ -1008,8 +1176,8 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
   it('converts offer 1: slices, segments, dictionaries and partial places', () => {
     const [out, back] = offer('1').slices;
     expect(out).toMatchObject({
-      departureAt: '2026-11-20T06:10:00',
-      arrivalAt: '2026-11-20T08:25:00',
+      departureAt: `${Y}-11-20T06:10:00`,
+      arrivalAt: `${Y}-11-20T08:25:00`,
       durationMinutes: 135,
       stops: 0,
       layovers: [],
@@ -1027,7 +1195,7 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
     expect(out.fareBrand).toBeUndefined();
     expect(back.origin.code).toBe('BOM');
     expect(back.destination.code).toBe('DEL');
-    expect(back.departureAt).toBe('2026-11-27T19:00:00');
+    expect(back.departureAt).toBe(`${Y}-11-27T19:00:00`);
 
     const [segment] = out.segments;
     expect(segment).toMatchObject({
@@ -1036,8 +1204,8 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
       operatingCarrier: { code: '6E', name: 'INDIGO' },
       flightNumber: '2134',
       aircraft: { code: '32N', name: 'AIRBUS A320NEO' },
-      departureAt: '2026-11-20T06:10:00',
-      arrivalAt: '2026-11-20T08:25:00',
+      departureAt: `${Y}-11-20T06:10:00`,
+      arrivalAt: `${Y}-11-20T08:25:00`,
       durationMinutes: 135,
       cabin: 'economy',
       bookingClass: 'R',
@@ -1102,8 +1270,8 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
     expect(first.bookableSeats).toBe(9);
     expect(first.seatsLeft).toBeUndefined();
     expect(first.emissionsKg).toBe(184);
-    expect(first.lastTicketingDate).toBe('2026-10-20');
-    expect(first.ticketingDeadline).toEqual({ date: '2026-10-20' });
+    expect(first.lastTicketingDate).toBe(`${Y}-10-20`);
+    expect(first.ticketingDeadline).toEqual({ date: `${Y}-10-20` });
     expect(first.instantTicketingRequired).toBe(false);
     expect(first.paymentCardRequired).toBe(false);
     expect(first.multiplePnrs).toBe(false);
@@ -1151,8 +1319,8 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
     expect(out.segments[0].technicalStops).toEqual([
       {
         airport: { code: 'JAI', cityCode: 'JAI', countryCode: 'IN', type: 'city' },
-        arrivalAt: '2026-11-20T15:15:00',
-        departureAt: '2026-11-20T16:00:00',
+        arrivalAt: `${Y}-11-20T15:15:00`,
+        departureAt: `${Y}-11-20T16:00:00`,
         durationMinutes: 45,
       },
     ]);
@@ -1278,7 +1446,7 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
     const sixth = offer('6');
     expect(sixth.instantTicketingRequired).toBe(true);
     expect(sixth.conditions.holdAllowed).toBe(false);
-    expect(sixth.lastTicketingDate).toBe('2026-10-18');
+    expect(sixth.lastTicketingDate).toBe(`${Y}-10-18`);
     expect(sixth.baggage.items[0].checked[1]).toEqual({
       included: false,
       weightKg: 10,
@@ -1368,13 +1536,13 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
     const facade = {
       ...roundtripFx,
       warnings,
-      meta: { ...roundtripFx.meta, sessionId: 'srv-42', expiresAt: '2026-11-01T11:00:00Z' },
+      meta: { ...roundtripFx.meta, sessionId: 'srv-42', expiresAt: `${Y}-11-01T11:00:00Z` },
     };
     const s = fromSearchResponse(facade, { params: ROUND_TRIP });
     expect(s.id).toBe('srv-42');
     expect(s.offers[0].id).toBe('srv-42:1');
-    expect(s.meta.expiresAt).toBe('2026-11-01T11:00:00Z');
-    expect(s.offers[0].expiresAt).toBe('2026-11-01T11:00:00Z');
+    expect(s.meta.expiresAt).toBe(`${Y}-11-01T11:00:00Z`);
+    expect(s.offers[0].expiresAt).toBe(`${Y}-11-01T11:00:00Z`);
     expect(s.meta.warnings).toEqual(warnings);
     expect(session.meta.warnings).toBeUndefined();
 
@@ -1399,8 +1567,8 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
     expect(s.params).toEqual({
       tripType: 'round_trip',
       slices: [
-        { origin: 'DEL', destination: 'BOM', date: '2026-11-20' },
-        { origin: 'BOM', destination: 'DEL', date: '2026-11-27' },
+        { origin: 'DEL', destination: 'BOM', date: `${Y}-11-20` },
+        { origin: 'BOM', destination: 'DEL', date: `${Y}-11-27` },
       ],
       passengers: { adults: 2, children: 1, infants: 1 },
       cabin: 'economy',
@@ -1418,12 +1586,12 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
     const fromHttp = fromSearchResponse(unwrapped, {
       sessionId: 's1',
       params: ROUND_TRIP,
-      expiresAt: '2026-11-01T10:20:00Z',
+      expiresAt: `${Y}-11-01T10:20:00Z`,
     });
     expect(snapshot(fromHttp)).toBe(snapshot(session));
     const noRaw = fromSearchResponse(
       { data: roundtripFx.data, meta: unwrapped.meta },
-      { sessionId: 's1', params: ROUND_TRIP, expiresAt: '2026-11-01T10:20:00Z' }
+      { sessionId: 's1', params: ROUND_TRIP, expiresAt: `${Y}-11-01T10:20:00Z` }
     );
     expect(snapshot(noRaw)).toBe(snapshot(session));
 
@@ -1455,6 +1623,48 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
       fromSearchResponse(frozen, { sessionId: 's1', params: deepFreeze({ ...ROUND_TRIP }) })
     ).not.toThrow();
   });
+
+  it('leaves the one-way offers out when the facade flags the split as unsupported (C-8)', () => {
+    const flagged = { ...roundtripFx, meta: { ...roundtripFx.meta, split: 'unsupported' } };
+    const s = fromSearchResponse(flagged, { sessionId: 'u', params: ROUND_TRIP });
+    expect(s.resultMode).toBe('combined');
+    expect(s.meta.sessionMode).toBe('combined');
+    expect(s.sliceOffers).toBeUndefined();
+    expect(s.offers.map((o) => o.id)).toEqual(
+      ['1', '2', '3', '4', '5', '6', '7', '8'].map((id) => `u:${id}`)
+    );
+    expect(s.summary).toEqual({ count: 8 });
+    // Any other value of the flag changes nothing.
+    const native = { ...roundtripFx, meta: { ...roundtripFx.meta, split: 'native' } };
+    expect(fromSearchResponse(native, { sessionId: 'u' }).meta.sessionMode).toBe('native_split');
+  });
+
+  it('accepts a numeric session id and places unlisted one-way offers by route without params', () => {
+    const noCombinations = { ...roundtripFx, meta: { count: 14 } };
+    const s = fromSearchResponse(noCombinations, { sessionId: 42 });
+    expect(s.id).toBe('42');
+    expect(s.offers[0].id).toBe('42:1');
+    expect(s.offers[0].slices[0].segments[0].id).toBe('42:1:1');
+    // No params, no combinations: the routes of the combined offers still tell the slices apart.
+    expect(s.sliceOffers.map((list) => list.map((o) => o.id))).toEqual([
+      ['42:9', '42:10', '42:11'],
+      ['42:12', '42:13', '42:14'],
+    ]);
+    expect(s.sliceOffers.map((list) => list.map((o) => o.sliceIndex))).toEqual([
+      [0, 0, 0],
+      [1, 1, 1],
+    ]);
+    expect(
+      s.sliceOffers.flat().every((o) => o.combinableWith === undefined && o.oneWayCombinable)
+    ).toBe(true);
+    const facade = { ...roundtripFx, meta: { ...roundtripFx.meta, sessionId: 7 } };
+    expect(fromSearchResponse(facade).id).toBe('7');
+    expect(fromSearchResponse(facade).sliceOffers[0][0].combinableWith).toEqual([
+      '7:12',
+      '7:13',
+      '7:14',
+    ]);
+  });
 });
 
 // ── place hydration and offsets (C-1, C-19) ─────────────────────────────────────────────────────
@@ -1475,8 +1685,8 @@ describe('fromSearchResponse — place hydration and UTC offsets', () => {
       tz: 'Asia/Kolkata',
     });
     expect(out.destination).toMatchObject({ code: 'BOM', countryCode: 'IN', tz: 'Asia/Kolkata' });
-    expect(out.departureAt).toBe('2026-11-20T09:40:00+05:30');
-    expect(out.arrivalAt).toBe('2026-11-20T13:55:00+05:30');
+    expect(out.departureAt).toBe(`${Y}-11-20T09:40:00+05:30`);
+    expect(out.arrivalAt).toBe(`${Y}-11-20T13:55:00+05:30`);
     expect(out.segments.every((seg) => seg.localTimeOnly === undefined)).toBe(true);
     // Offsets are known on both sides: the layover is exact and carries no flag.
     expect(out.layovers).toEqual([
@@ -1498,7 +1708,7 @@ describe('fromSearchResponse — place hydration and UTC offsets', () => {
     // JAI is not in the lookup: its place stays partial and its times local.
     const stop = byId(s.offers, 's1:4').slices[0].segments[0].technicalStops[0];
     expect(stop.airport).toEqual({ code: 'JAI', cityCode: 'JAI', countryCode: 'IN', type: 'city' });
-    expect(stop.arrivalAt).toBe('2026-11-20T15:15:00');
+    expect(stop.arrivalAt).toBe(`${Y}-11-20T15:15:00`);
   });
 
   it('accepts a Map or a function as the places lookup and a separate tz lookup', () => {
@@ -1507,7 +1717,7 @@ describe('fromSearchResponse — place hydration and UTC offsets', () => {
       places: new Map(Object.entries(INDIA_PLACES)),
     });
     expect(viaMap.offers[0].slices[0].origin.name).toBe('Indira Gandhi International');
-    expect(viaMap.offers[0].slices[0].departureAt).toBe('2026-11-20T06:10:00+05:30');
+    expect(viaMap.offers[0].slices[0].departureAt).toBe(`${Y}-11-20T06:10:00+05:30`);
 
     const viaFn = fromSearchResponse(roundtripFx, {
       sessionId: 's1',
@@ -1516,7 +1726,7 @@ describe('fromSearchResponse — place hydration and UTC offsets', () => {
     expect(viaFn.offers[0].slices[0].destination.name).toBe('Chhatrapati Shivaji Maharaj');
 
     const tzOnly = fromSearchResponse(roundtripFx, { sessionId: 's1', tz: 'Asia/Kolkata' });
-    expect(tzOnly.offers[0].slices[0].departureAt).toBe('2026-11-20T06:10:00+05:30');
+    expect(tzOnly.offers[0].slices[0].departureAt).toBe(`${Y}-11-20T06:10:00+05:30`);
     expect(tzOnly.offers[0].slices[0].origin.name).toBeUndefined();
     expect(tzOnly.offers[0].slices[0].segments[0].localTimeOnly).toBeUndefined();
   });
@@ -1555,14 +1765,14 @@ describe('fromSearchResponse — search-international.json', () => {
 
   it('computes layovers from offset-corrected instants across time zones (C-1)', () => {
     const [out, back] = offer('1').slices;
-    expect(out.departureAt).toBe('2026-12-10T04:15:00+05:30');
-    expect(out.arrivalAt).toBe('2026-12-10T11:25:00+00:00');
+    expect(out.departureAt).toBe(`${Y}-12-10T04:15:00+05:30`);
+    expect(out.arrivalAt).toBe(`${Y}-12-10T11:25:00+00:00`);
     expect(out.durationMinutes).toBe(760);
     expect(out.stops).toBe(1);
     expect(out.dayChange).toBe(0);
     expect(out.segments.map((s) => [s.departureAt, s.arrivalAt, s.durationMinutes])).toEqual([
-      ['2026-12-10T04:15:00+05:30', '2026-12-10T06:30:00+04:00', 225],
-      ['2026-12-10T07:45:00+04:00', '2026-12-10T11:25:00+00:00', 460],
+      [`${Y}-12-10T04:15:00+05:30`, `${Y}-12-10T06:30:00+04:00`, 225],
+      [`${Y}-12-10T07:45:00+04:00`, `${Y}-12-10T11:25:00+00:00`, 460],
     ]);
     expect(out.layovers).toEqual([
       {
@@ -1574,8 +1784,8 @@ describe('fromSearchResponse — search-international.json', () => {
       },
     ]);
     // The return leaves London in the afternoon and lands in Delhi the next morning.
-    expect(back.departureAt).toBe('2026-12-20T14:30:00+00:00');
-    expect(back.arrivalAt).toBe('2026-12-21T08:35:00+05:30');
+    expect(back.departureAt).toBe(`${Y}-12-20T14:30:00+00:00`);
+    expect(back.arrivalAt).toBe(`${Y}-12-21T08:35:00+05:30`);
     expect(back.dayChange).toBe(1);
     expect(back.durationMinutes).toBe(755);
     expect(back.layovers.map((l) => [l.airport.code, l.durationMinutes, l.overnight])).toEqual([
@@ -1593,8 +1803,8 @@ describe('fromSearchResponse — search-international.json', () => {
   it('falls back to wall-clock times and flags them when no zone is known', () => {
     const bare = fromSearchResponse(internationalFx, { sessionId: 'i1' });
     const [, back] = bare.offers[0].slices;
-    expect(back.departureAt).toBe('2026-12-20T14:30:00');
-    expect(back.arrivalAt).toBe('2026-12-21T08:35:00');
+    expect(back.departureAt).toBe(`${Y}-12-20T14:30:00`);
+    expect(back.arrivalAt).toBe(`${Y}-12-21T08:35:00`);
     expect(back.dayChange).toBe(1);
     // The ISO duration is still exact; only the connection wait needs the wall clock.
     expect(back.durationMinutes).toBe(755);
@@ -1718,9 +1928,9 @@ describe('fromSearchResponse — search-multicity.json', () => {
     expect(session.params).toEqual({
       tripType: 'multi_city',
       slices: [
-        { origin: 'DEL', destination: 'BLR', date: '2026-12-01' },
-        { origin: 'BLR', destination: 'HYD', date: '2026-12-04' },
-        { origin: 'HYD', destination: 'DEL', date: '2026-12-07' },
+        { origin: 'DEL', destination: 'BLR', date: `${Y}-12-01` },
+        { origin: 'BLR', destination: 'HYD', date: `${Y}-12-04` },
+        { origin: 'HYD', destination: 'DEL', date: `${Y}-12-07` },
       ],
       passengers: { adults: 1, children: 0, infants: 0 },
       cabin: 'economy',
@@ -1769,7 +1979,7 @@ describe('mergeOneWaySearches', () => {
   const session = mergeOneWaySearches([onewayOutFx, onewayInFx], {
     sessionId: 'f1',
     params: ROUND_TRIP,
-    expiresAt: '2026-11-01T10:20:00Z',
+    expiresAt: `${Y}-11-01T10:20:00Z`,
   });
 
   it('builds the fan-out session from one one-way response per slice', () => {
@@ -1784,7 +1994,7 @@ describe('mergeOneWaySearches', () => {
     expect(session.meta).toEqual({
       total: 14,
       currency: 'INR',
-      expiresAt: '2026-11-01T10:20:00Z',
+      expiresAt: `${Y}-11-01T10:20:00Z`,
       providersPending: 0,
       sessionMode: 'fanout',
     });
@@ -1806,7 +2016,7 @@ describe('mergeOneWaySearches', () => {
       expect('combinableWith' in o).toBe(false);
       expect(o.oneWayCombinable).toBe(true);
       expect(o.tags).toEqual([]);
-      expect(o.expiresAt).toBe('2026-11-01T10:20:00Z');
+      expect(o.expiresAt).toBe(`${Y}-11-01T10:20:00Z`);
       expect(o.slices).toHaveLength(1);
     }
     expect(outbound.every((o) => o.sliceIndex === 0)).toBe(true);
@@ -1838,18 +2048,18 @@ describe('mergeOneWaySearches', () => {
   it('scopes under the facade session ids when the responses carry them', () => {
     const out = {
       ...onewayOutFx,
-      meta: { ...onewayOutFx.meta, sessionId: 'srv-a', expiresAt: '2026-11-01T11:00:00Z' },
+      meta: { ...onewayOutFx.meta, sessionId: 'srv-a', expiresAt: `${Y}-11-01T11:00:00Z` },
     };
     const back = {
       ...onewayInFx,
-      meta: { ...onewayInFx.meta, sessionId: 'srv-b', expiresAt: '2026-11-01T10:45:00Z' },
+      meta: { ...onewayInFx.meta, sessionId: 'srv-b', expiresAt: `${Y}-11-01T10:45:00Z` },
     };
     const s = mergeOneWaySearches([out, back], { params: ROUND_TRIP });
     expect(s.id).toBe('srv-a');
     expect(s.sliceOffers[0][0].id).toBe('srv-a:1');
     expect(s.sliceOffers[1][0].id).toBe('srv-b:1');
     // The session expires with its first slice.
-    expect(s.meta.expiresAt).toBe('2026-11-01T10:45:00Z');
+    expect(s.meta.expiresAt).toBe(`${Y}-11-01T10:45:00Z`);
 
     const explicit = mergeOneWaySearches([out, back], { sessionId: 'x', sessionIds: ['a', 'b'] });
     expect(explicit.sliceOffers.map((l) => l[0].id)).toEqual(['a:1', 'b:1']);
@@ -1873,8 +2083,8 @@ describe('mergeOneWaySearches', () => {
     expect(inferred.params).toEqual({
       tripType: 'round_trip',
       slices: [
-        { origin: 'DEL', destination: 'BOM', date: '2026-11-20' },
-        { origin: 'BOM', destination: 'DEL', date: '2026-11-27' },
+        { origin: 'DEL', destination: 'BOM', date: `${Y}-11-20` },
+        { origin: 'BOM', destination: 'DEL', date: `${Y}-11-27` },
       ],
       passengers: { adults: 2, children: 1, infants: 1 },
       cabin: 'economy',
@@ -1882,6 +2092,22 @@ describe('mergeOneWaySearches', () => {
     });
     expect(mergeOneWaySearches(undefined).sliceOffers).toEqual([]);
     expect(mergeOneWaySearches([], { params: ROUND_TRIP }).sliceOffers).toEqual([[], []]);
+  });
+
+  it('takes the earliest expiry by instant and accepts numeric scope ids', () => {
+    // 16:00 at +05:30 is 10:30 UTC: earlier than 10:45Z although it sorts after it as text.
+    const utc = `${Y}-11-01T10:45:00Z`;
+    const ist = `${Y}-11-01T16:00:00+05:30`;
+    const out = { ...onewayOutFx, meta: { ...onewayOutFx.meta, expiresAt: utc } };
+    const back = { ...onewayInFx, meta: { ...onewayInFx.meta, expiresAt: ist } };
+    expect(mergeOneWaySearches([out, back]).meta.expiresAt).toBe(ist);
+    expect(mergeOneWaySearches([back, out]).meta.expiresAt).toBe(ist);
+    expect(mergeOneWaySearches([back, out]).sliceOffers[1][0].expiresAt).toBe(ist);
+
+    const s = mergeOneWaySearches([onewayOutFx, onewayInFx], { sessionId: 9, sessionIds: [101] });
+    expect(s.id).toBe('9');
+    expect(s.sliceOffers[0][0].id).toBe('101:1');
+    expect(s.sliceOffers[1][0].id).toBe('9-1:1');
   });
 });
 
@@ -1950,16 +2176,16 @@ describe('fromFlightOffer', () => {
       ...rawById(roundtripFx, '2'),
       isUpsellOffer: true,
       upsellFlightOfferIds: ['7', 8],
-      lastTicketingDate: '2026-10-21T00:00:00.000Z',
-      lastTicketingDateTime: '2026-10-21T23:59:00',
+      lastTicketingDate: `${Y}-10-21T00:00:00.000Z`,
+      lastTicketingDateTime: `${Y}-10-21T23:59:00`,
       sourceReference: 'REF123',
       billedPrice: { currency: 'EUR', grandTotal: '352.10' },
     };
     const o = fromFlightOffer(raw, { sessionId: 's1' });
     expect(o.isUpsell).toBe(true);
     expect(o.upsellOfferIds).toEqual(['s1:7', 's1:8']);
-    expect(o.lastTicketingDate).toBe('2026-10-21');
-    expect(o.ticketingDeadline).toEqual({ date: '2026-10-21', dateTime: '2026-10-21T23:59:00' });
+    expect(o.lastTicketingDate).toBe(`${Y}-10-21`);
+    expect(o.ticketingDeadline).toEqual({ date: `${Y}-10-21`, dateTime: `${Y}-10-21T23:59:00` });
     expect(o.sourceReference).toBe('REF123');
     expect(o.billing).toEqual({ amount: '352.10', currency: 'EUR' });
     expect(o.price.billing).toEqual({ amount: '352.10', currency: 'EUR' });
@@ -2012,6 +2238,75 @@ describe('fromFlightOffer', () => {
     expect(empty.price.total).toEqual({ amount: '0', currency: '' });
     expect(fromFlightOffer({ id: 7, itineraries: 'x', travelerPricings: null }).id).toBe('7');
   });
+
+  it('reads bookable seats within 1..9 only (C-9)', () => {
+    const raw = rawById(roundtripFx, '3');
+    const seats = (numberOfBookableSeats, params) => {
+      const o = fromFlightOffer({ ...raw, numberOfBookableSeats }, { params });
+      return [o.bookableSeats, o.seatsLeft];
+    };
+    expect(seats(0)).toEqual([undefined, undefined]);
+    expect(seats(-3)).toEqual([undefined, undefined]);
+    expect(seats('many')).toEqual([undefined, undefined]);
+    // Above the contract is still "9 or more": bookable, never a scarcity signal.
+    expect(seats(12)).toEqual([9, undefined]);
+    expect(seats('4')).toEqual([4, 4]);
+    expect(seats(4.9)).toEqual([4, 4]);
+    expect(seats('4', { passengers: { adults: 3, children: 2, infants: 3 } })).toEqual([
+      4,
+      undefined,
+    ]);
+  });
+
+  it('sums emissions before rounding and never shares objects between fields', () => {
+    const leg = (id, from, to, hour) => ({
+      id,
+      carrierCode: 'UA',
+      number: `10${id}`,
+      departure: { iataCode: from, at: `${Y}-12-10T${hour}:00:00` },
+      arrival: { iataCode: to, at: `${Y}-12-10T${hour}:50:00` },
+      duration: 'PT50M',
+      co2Emissions: [{ weight: 100, weightUnit: 'LB', cabin: 'ECONOMY' }],
+    });
+    const o = fromFlightOffer({
+      id: '1',
+      validatingAirlineCodes: ['UA'],
+      itineraries: [
+        { segments: [leg('1', 'SFO', 'LAX', '08'), leg('2', 'LAX', 'SAN', '10')] },
+        { segments: [leg('3', 'SAN', 'SFO', '18')] },
+      ],
+      price: { currency: 'USD', total: '300.00', grandTotal: '300.00', base: '250.00' },
+      travelerPricings: [
+        {
+          travelerId: '1',
+          travelerType: 'ADULT',
+          fareOption: 'STANDARD',
+          price: { currency: 'USD', total: '300.00', base: '250.00' },
+          fareDetailsBySegment: ['1', '2', '3'].map((segmentId) => ({
+            segmentId,
+            cabin: 'ECONOMY',
+          })),
+        },
+      ],
+    });
+    // 300 lb × 0.4536 = 136.08 kg; three rounded 45.4 kg parts would have made 136.2.
+    expect(o.slices.flatMap((s) => s.segments.map((seg) => seg.emissionsKg))).toEqual([
+      45.4, 45.4, 45.4,
+    ]);
+    expect(o.emissionsKg).toBe(136.1);
+    expect(o.tickets[0].carrier).toEqual(o.owner);
+    expect(o.tickets[0].carrier).not.toBe(o.owner);
+    expect(o.price.perPax).not.toBe(o.price.total);
+    expect(o.slices[0].origin).not.toBe(o.slices[0].segments[0].origin);
+  });
+
+  it('prices the fare-rule penalties in the offer currency when the rules name none', () => {
+    const raw = JSON.parse(snapshot(rawById(roundtripFx, '5')));
+    delete raw.fareRules.currency;
+    const o = fromFlightOffer(raw);
+    expect(o.conditions.cancelPenalty).toEqual(inr('3500.00'));
+    expect(o.conditions.changePenalty).toEqual(inr('3000.00'));
+  });
 });
 
 describe('fromItinerary / fromSegment', () => {
@@ -2062,16 +2357,16 @@ describe('fromItinerary / fromSegment', () => {
           id: '1',
           carrierCode: 'AA',
           number: '100',
-          departure: { iataCode: 'LHR', at: '2026-12-10T18:00:00' },
-          arrival: { iataCode: 'JFK', at: '2026-12-10T21:00:00' },
+          departure: { iataCode: 'LHR', at: `${Y}-12-10T18:00:00` },
+          arrival: { iataCode: 'JFK', at: `${Y}-12-10T21:00:00` },
           duration: 'PT8H',
         },
         {
           id: '2',
           carrierCode: 'AA',
           number: '200',
-          departure: { iataCode: 'ORD', at: '2026-12-11T00:30:00' },
-          arrival: { iataCode: 'LAX', at: '2026-12-11T03:00:00' },
+          departure: { iataCode: 'ORD', at: `${Y}-12-11T00:30:00` },
+          arrival: { iataCode: 'LAX', at: `${Y}-12-11T03:00:00` },
           duration: 'PT4H30M',
         },
       ],
@@ -2104,7 +2399,7 @@ describe('fromItinerary / fromSegment', () => {
     // One side unknown: still the wall clock, still flagged.
     const half = fromItinerary(itinerary, { tz: { JFK: 'America/New_York' } });
     expect(half.layovers[0]).toMatchObject({ durationMinutes: 210, localTimeOnly: true });
-    expect(half.segments[0].arrivalAt).toBe('2026-12-10T21:00:00-05:00');
+    expect(half.segments[0].arrivalAt).toBe(`${Y}-12-10T21:00:00-05:00`);
     expect(half.segments[0].localTimeOnly).toBe(true);
   });
 
@@ -2116,8 +2411,8 @@ describe('fromItinerary / fromSegment', () => {
         number: 4321,
         aircraft: { code: 'CR7' },
         operating: { carrierName: 'SKYWEST DBA UNITED EXPRESS' },
-        departure: { iataCode: 'SFO', terminal: '3', at: '2026-12-10T08:00:00' },
-        arrival: { iataCode: 'SEA', at: '2026-12-10T10:10:00' },
+        departure: { iataCode: 'SFO', terminal: '3', at: `${Y}-12-10T08:00:00` },
+        arrival: { iataCode: 'SEA', at: `${Y}-12-10T10:10:00` },
         numberOfStops: 0,
         blacklistedInEU: true,
         co2Emissions: [
@@ -2144,8 +2439,8 @@ describe('fromItinerary / fromSegment', () => {
       flightNumber: '4321',
       origin: { code: 'SFO', type: 'airport' },
       destination: { code: 'SEA', type: 'airport' },
-      departureAt: '2026-12-10T08:00:00',
-      arrivalAt: '2026-12-10T10:10:00',
+      departureAt: `${Y}-12-10T08:00:00`,
+      arrivalAt: `${Y}-12-10T10:10:00`,
       durationMinutes: 130,
       cabin: 'business',
       aircraft: { code: 'CR7', name: 'CR7' },
@@ -2171,6 +2466,61 @@ describe('fromItinerary / fromSegment', () => {
       cabin: 'economy',
       localTimeOnly: true,
     });
+  });
+
+  it('never reports a negative duration and keeps announced technical stops', () => {
+    // Tokyo → Honolulu lands "before" it leaves on the wall clock: without zones or a duration the
+    // flight time is unknown, never negative.
+    const dateline = {
+      id: '1',
+      carrierCode: 'JL',
+      number: '72',
+      departure: { iataCode: 'NRT', at: `${Y}-12-10T19:50:00` },
+      arrival: { iataCode: 'HNL', at: `${Y}-12-10T07:45:00` },
+      numberOfStops: 2,
+      stops: [{ iataCode: 'KIX', duration: 'PT50M' }],
+    };
+    const wall = fromSegment(dateline, undefined);
+    expect(wall.durationMinutes).toBe(0);
+    expect(wall.localTimeOnly).toBe(true);
+    // One stop is detailed, the second only announced by numberOfStops: both are kept.
+    expect(wall.technicalStops).toEqual([
+      {
+        airport: { code: 'KIX', type: 'airport' },
+        arrivalAt: '',
+        departureAt: '',
+        durationMinutes: 50,
+      },
+      { airport: { code: '' }, arrivalAt: '', departureAt: '', durationMinutes: 0 },
+    ]);
+    const exact = fromSegment(dateline, undefined, {
+      tz: { NRT: 'Asia/Tokyo', HNL: 'Pacific/Honolulu' },
+    });
+    expect(exact.departureAt).toBe(`${Y}-12-10T19:50:00+09:00`);
+    expect(exact.arrivalAt).toBe(`${Y}-12-10T07:45:00-10:00`);
+    expect(exact.durationMinutes).toBe(415);
+    expect(exact.localTimeOnly).toBeUndefined();
+    // A junk count is bounded; no stop at all leaves the field out.
+    expect(fromSegment({ numberOfStops: 1e9 }, undefined).technicalStops).toHaveLength(9);
+    expect(fromSegment({ numberOfStops: 0 }, undefined).technicalStops).toBeUndefined();
+    expect(fromSegment({ duration: '-PT2H' }, undefined).durationMinutes).toBe(0);
+
+    // An airport change across zones on the wall clock: the wait cannot come out negative either.
+    const slice = fromItinerary({
+      segments: [
+        { ...dateline, id: '1', numberOfStops: 0, stops: undefined, duration: 'PT6H55M' },
+        {
+          id: '2',
+          carrierCode: 'HA',
+          number: '11',
+          departure: { iataCode: 'HNL', at: `${Y}-12-10T07:15:00` },
+          arrival: { iataCode: 'OGG', at: `${Y}-12-10T07:55:00` },
+          duration: 'PT40M',
+        },
+      ],
+    });
+    expect(slice.layovers[0]).toMatchObject({ durationMinutes: 0, localTimeOnly: true });
+    expect(slice.durationMinutes).toBe(415 + 0 + 40);
   });
 });
 
@@ -2293,6 +2643,88 @@ describe('fromPrice', () => {
       taxes: { amount: '0', currency: '' },
       fees: { amount: '0', currency: '' },
       perPax: { amount: '0', currency: '' },
+    });
+  });
+
+  it('adds exactly when the price names no currency and beyond float precision', () => {
+    const bare = (amount) => ({ amount, currency: '' });
+    const breakdown = fromPrice({
+      total: '100.00',
+      base: '80.00',
+      fees: [
+        { amount: '10', type: 'SUPPLIER' },
+        { amount: '5.5', type: 'TICKETING' },
+        { amount: '.25' },
+      ],
+      discounts: [
+        { amount: '1.10', name: 'AGENT_DISCOUNT' },
+        { amount: '2.2', name: 'AGENT_DISCOUNT' },
+      ],
+    });
+    // Every fee counts, and the derived taxes follow: 100.00 − 80.00 − 15.75.
+    expect(breakdown.fees).toEqual(bare('15.75'));
+    expect(breakdown.taxes).toEqual(bare('4.25'));
+    expect(breakdown.discounts).toEqual(bare('3.30'));
+    expect(breakdown.items.map((i) => [i.code, i.label, i.amount.amount])).toEqual([
+      ['SUPPLIER', 'supplier fee', '10'],
+      ['TICKETING', 'ticketing fee', '5.5'],
+      ['FEE', 'fee', '.25'],
+      ['AGENT_DISCOUNT', 'agent discount', '1.10'],
+      ['AGENT_DISCOUNT', 'agent discount', '2.2'],
+    ]);
+    // 90071992547409931.10 − 90071992547409930.05 is 0 in floats; it is 1.05.
+    const huge = { total: '90071992547409931.10', base: '90071992547409930.05' };
+    expect(fromPrice({ ...huge, currency: 'INR' }).taxes).toEqual(inr('1.05'));
+    expect(fromPrice(huge).taxes).toEqual(bare('1.05'));
+    // Figures that do not add (verbatim text, another currency) keep the first readable amount.
+    expect(
+      fromPrice({ currency: 'EUR', fees: [{ amount: '5.00' }, { amount: 'N/A' }] }).fees
+    ).toEqual({ amount: '5.00', currency: 'EUR' });
+  });
+
+  it('counts additional services as charged only when a grand total says so', () => {
+    const eur = (amount) => ({ amount, currency: 'EUR' });
+    const additionalServices = [{ amount: '30', type: 'CHECKED_BAGS' }];
+    // A fare total alone never includes them: a quote, no ancillaries line.
+    const fareOnly = fromPrice({
+      currency: 'EUR',
+      total: '100.00',
+      base: '80.00',
+      additionalServices,
+    });
+    expect(fareOnly.total).toEqual(eur('100.00'));
+    expect(fareOnly.ancillaries).toBeUndefined();
+    expect(fareOnly.items).toBeUndefined();
+    expect(fareOnly.taxes).toEqual(eur('20.00'));
+    // A grand total alone includes them; the taxes are derived from the fare part only.
+    const grandOnly = fromPrice({
+      currency: 'EUR',
+      grandTotal: '130.00',
+      base: '80.00',
+      additionalServices,
+    });
+    expect(grandOnly.ancillaries).toEqual(eur('30.00'));
+    expect(grandOnly.taxes).toEqual(eur('20.00'));
+    // Equal totals are equal however they are written.
+    expect(
+      fromPrice({
+        currency: 'EUR',
+        total: '100',
+        grandTotal: '100.00',
+        base: '80',
+        additionalServices,
+      }).ancillaries
+    ).toBeUndefined();
+    expect(
+      fromPrice({ total: '100', grandTotal: '100.00', base: '80', additionalServices }).ancillaries
+    ).toBeUndefined();
+    // A base above the total cannot produce negative taxes.
+    expect(fromPrice({ currency: 'EUR', total: '100.00', base: '120.00' }).taxes).toEqual(
+      eur('0.00')
+    );
+    expect(fromPrice({ total: '100.00', base: '120.00' }).taxes).toEqual({
+      amount: '0',
+      currency: '',
     });
   });
 });
@@ -2489,6 +2921,43 @@ describe('fromFareRules', () => {
       fareRules: { summary: { refundable: false, changeable: false }, penalties: [] },
     });
   });
+
+  it('borrows the given currency when the rules name none and compares penalties exactly', () => {
+    const list = [
+      { category: 'REFUND', maxPenaltyAmount: '9007199254740992.00' },
+      {
+        category: 'REFUND',
+        maxPenaltyAmount: '9007199254740993.00',
+        circumstances: 'AFTER_DEPARTURE',
+      },
+      { category: 'EXCHANGE', isChargeable: true, maxPenaltyAmount: '25' },
+    ];
+    // 2^53 and 2^53 + 1 are one and the same float: only exact arithmetic picks the larger.
+    expect(fromFareRules({ rules: list }).conditions.cancelPenalty).toEqual({
+      amount: '9007199254740993.00',
+      currency: '',
+    });
+    const { conditions, fareRules } = fromFareRules({ rules: list }, undefined, {
+      currency: 'INR',
+    });
+    expect(conditions.cancelPenalty).toEqual(inr('9007199254740993.00'));
+    expect(conditions.changePenalty).toEqual(inr('25.00'));
+    expect(fareRules.penalties.map((p) => p.amount.currency)).toEqual(['INR', 'INR', 'INR']);
+    // The rules' own currency wins over the borrowed one.
+    expect(
+      fromFareRules({ currency: 'EUR', rules: list }, undefined, { currency: 'INR' }).conditions
+        .changePenalty
+    ).toEqual({ amount: '25.00', currency: 'EUR' });
+
+    const refundable = (rule) =>
+      fromFareRules({ currency: 'EUR', rules: [{ category: 'REFUND', ...rule }] }).conditions
+        .refundable;
+    expect(refundable({ isChargeable: true, maxPenaltyAmount: '150A' })).toBe('partial');
+    expect(refundable({ isChargeable: true, maxPenaltyAmount: '0.00' })).toBe(true);
+    expect(refundable({ isChargeable: true, maxPenaltyAmount: '0.001' })).toBe('partial');
+    expect(refundable({ isChargeable: true, maxPenaltyAmount: 'N/A' })).toBe(true);
+    expect(refundable({ isChargeable: true })).toBe(true);
+  });
 });
 
 describe('fromAmenities', () => {
@@ -2517,6 +2986,10 @@ describe('fromAmenities', () => {
       { type: 'other', value: 'NO TYPE', label: 'NO TYPE' },
       { type: 'meal', value: 'Dinner', label: 'Dinner' },
     ]);
+    // A leg space of 0 is no measurement: only the tilt describes the seat.
+    expect(
+      fromAmenities([{ amenityType: 'SEAT', amenitySeat: { legSpace: 0, tilt: 'ANGLE_FLAT' } }])
+    ).toEqual([{ type: 'seat_pitch', value: 'angle flat' }]);
     expect(fromAmenities(undefined)).toEqual([]);
     expect(fromAmenities('nope', 'nope')).toEqual([]);
   });
@@ -2536,16 +3009,16 @@ describe('toDateGrid', () => {
 
   it('places the cheapest offer of each date pair and leaves the gaps null', () => {
     const grid = toDateGrid([
-      flexOffer('1', '2026-11-20', '2026-11-27', '32000.00'),
-      flexOffer('2', '2026-11-20', '2026-11-27', '30500.00'),
-      flexOffer('3', '2026-11-19', '2026-11-28', '29000.00'),
-      flexOffer('4', '2026-11-21', '2026-11-27', '31000.50'),
+      flexOffer('1', `${Y}-11-20`, `${Y}-11-27`, '32000.00'),
+      flexOffer('2', `${Y}-11-20`, `${Y}-11-27`, '30500.00'),
+      flexOffer('3', `${Y}-11-19`, `${Y}-11-28`, '29000.00'),
+      flexOffer('4', `${Y}-11-21`, `${Y}-11-27`, '31000.50'),
       { id: '5', itineraries: [], price: { currency: 'INR', total: '1.00' } },
-      { id: '6', itineraries: flexOffer('6', '2026-11-22', '2026-11-27', '1').itineraries },
+      { id: '6', itineraries: flexOffer('6', `${Y}-11-22`, `${Y}-11-27`, '1').itineraries },
     ]);
     expect(grid).toEqual({
-      rows: ['2026-11-19', '2026-11-20', '2026-11-21'],
-      cols: ['2026-11-27', '2026-11-28'],
+      rows: [`${Y}-11-19`, `${Y}-11-20`, `${Y}-11-21`],
+      cols: [`${Y}-11-27`, `${Y}-11-28`],
       cells: [
         [null, { price: inr('29000.00'), offerId: '3' }],
         [{ price: inr('30500.00'), offerId: '2' }, null],
@@ -2556,12 +3029,12 @@ describe('toDateGrid', () => {
 
   it('builds a single row of cells per date for one-way offers', () => {
     const grid = toDateGrid([
-      flexOffer('1', '2026-11-21', undefined, '5200.00'),
-      flexOffer('2', '2026-11-20', undefined, '5600.00'),
-      flexOffer('3', '2026-11-20', undefined, '5100.00'),
+      flexOffer('1', `${Y}-11-21`, undefined, '5200.00'),
+      flexOffer('2', `${Y}-11-20`, undefined, '5600.00'),
+      flexOffer('3', `${Y}-11-20`, undefined, '5100.00'),
     ]);
     expect(grid).toEqual({
-      rows: ['2026-11-20', '2026-11-21'],
+      rows: [`${Y}-11-20`, `${Y}-11-21`],
       cells: [[{ price: inr('5100.00'), offerId: '3' }], [{ price: inr('5200.00'), offerId: '1' }]],
     });
     expect(grid.cols).toBeUndefined();
@@ -2570,15 +3043,46 @@ describe('toDateGrid', () => {
   it('accepts converted offers and keeps their scoped ids', () => {
     const session = fromSearchResponse(roundtripFx, { sessionId: 's1', places: INDIA_PLACES });
     expect(toDateGrid(session.offers)).toEqual({
-      rows: ['2026-11-20'],
-      cols: ['2026-11-27'],
+      rows: [`${Y}-11-20`],
+      cols: [`${Y}-11-27`],
       cells: [[{ price: inr('30489.00'), offerId: 's1:6' }]],
     });
     expect(toDateGrid(session.sliceOffers[1])).toEqual({
-      rows: ['2026-11-27'],
+      rows: [`${Y}-11-27`],
       cells: [[{ price: inr('15307.50'), offerId: 's1:14' }]],
     });
     expect(toDateGrid(undefined)).toEqual({ rows: [], cells: [] });
+  });
+
+  it('hands out price copies, keeps one-way strays out of a return grid and never mixes currencies', () => {
+    const session = fromSearchResponse(roundtripFx, { sessionId: 's1' });
+    const totals = () => snapshot(session.offers.map((o) => o.price.total));
+    const before = totals();
+    const grid = toDateGrid(session.offers);
+    grid.cells[0][0].price.amount = '0.00';
+    expect(totals()).toBe(before);
+
+    const out = `${Y}-11-20`;
+    const back = `${Y}-11-27`;
+    const euro = {
+      ...flexOffer('9', out, back, '10.00'),
+      price: { currency: 'EUR', total: '10.00', grandTotal: '10.00' },
+    };
+    expect(
+      toDateGrid([
+        flexOffer('1', out, back, '32000.00'),
+        // Cheaper as a number, but in another currency: it never takes the cell.
+        euro,
+        // No return date: no cell, and no empty row, in a grid of date pairs.
+        flexOffer('2', `${Y}-11-25`, undefined, '1.00'),
+        // The same price again: the first offer keeps the cell.
+        flexOffer('3', out, back, '32000'),
+      ])
+    ).toEqual({
+      rows: [out],
+      cols: [back],
+      cells: [[{ price: inr('32000.00'), offerId: '1' }]],
+    });
   });
 });
 
@@ -2606,11 +3110,43 @@ describe('matchOfferSignature', () => {
     // The combined offer is not its own outbound half.
     expect(matchOfferSignature(first.offers[0], first.sliceOffers[0][0])).toBe(false);
     const shifted = JSON.parse(snapshot(rawById(roundtripFx, '1')));
-    shifted.itineraries[0].segments[0].departure.at = '2026-11-21T06:10:00';
+    shifted.itineraries[0].segments[0].departure.at = `${Y}-11-21T06:10:00`;
     expect(matchOfferSignature(shifted, rawById(roundtripFx, '1'))).toBe(false);
     expect(matchOfferSignature(undefined, undefined)).toBe(false);
     expect(matchOfferSignature({}, {})).toBe(false);
     expect(matchOfferSignature({ itineraries: [] }, { itineraries: [] })).toBe(false);
+  });
+
+  it('never matches on segments that identify no flight', () => {
+    const anonymous = { itineraries: [{ segments: [{}] }] };
+    expect(matchOfferSignature(anonymous, anonymous)).toBe(false);
+    const noTime = { itineraries: [{ segments: [{ carrierCode: 'AI', number: '101' }] }] };
+    expect(matchOfferSignature(noTime, JSON.parse(snapshot(noTime)))).toBe(false);
+    const noNumber = {
+      slices: [
+        { segments: [{ marketingCarrier: { code: 'AI' }, departureAt: `${Y}-11-20T06:00:00` }] },
+      ],
+    };
+    expect(matchOfferSignature(noNumber, JSON.parse(snapshot(noNumber)))).toBe(false);
+    // One anonymous segment spoils the whole offer, however well the others match.
+    const flight = { carrierCode: 'AI', number: 101, departure: { at: `${Y}-11-20T06:00:00` } };
+    const mixed = { itineraries: [{ segments: [flight, {}] }] };
+    expect(matchOfferSignature(mixed, JSON.parse(snapshot(mixed)))).toBe(false);
+    // The number may be a string or an integer, the time with or without seconds.
+    expect(
+      matchOfferSignature(
+        { itineraries: [{ segments: [flight] }] },
+        {
+          itineraries: [
+            {
+              segments: [
+                { carrierCode: 'ai', number: '101', departure: { at: `${Y}-11-20T06:00` } },
+              ],
+            },
+          ],
+        }
+      )
+    ).toBe(true);
   });
 });
 
