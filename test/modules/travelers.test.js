@@ -5,7 +5,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { http, HttpResponse, delay } from 'msw';
 import { server } from '../setup.js';
-import { createTestContext, TEST_USER } from '../helpers/ctx.js';
+import { createTestClient, createTestContext, TEST_USER } from '../helpers/ctx.js';
 import { createTravelersModule } from '../../src/modules/travelers.js';
 import { createHandlers } from '../../src/mock/handlers/travelers.js';
 import { createMockDb } from '../../src/mock/db.js';
@@ -1875,6 +1875,47 @@ describe('session changes', () => {
     await pending.catch(() => undefined);
     expect(t.state()).toMatchObject({ profiles: [], loaded: false });
     expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+});
+
+// ── inside a client ──────────────────────────────────────────────────────────────────────────────
+
+describe('inside a client', () => {
+  it('is exposed as client.travelers, follows login / logout and is destroyed with the client', async () => {
+    server.use(
+      ...createHandlers({ now: () => NOW }),
+      http.post(`${BASE}/v1/auth/logout`, () => new HttpResponse(null, { status: 204 }))
+    );
+    const client = createTestClient({
+      modules: { travelers: createTravelersModule },
+      isolate: true,
+    });
+    try {
+      expect(await rejection(() => client.travelers.list())).toBeInstanceOf(AuthError);
+      expect(client.travelers.validate({ ...ADULT }).valid).toBe(true);
+      client.auth.setTokens({
+        accessToken: 'acc_client',
+        refreshToken: 'ref_client',
+        user: TEST_USER,
+      });
+      expect(await client.travelers.list()).toHaveLength(3);
+      client.travelers.drafts.save('s1', { firstName: 'Ro', documents: [{ ...PASSPORT }] });
+      expect(client.store.get('travelers.loaded')).toBe(true);
+
+      await client.auth.logout();
+      expect(client.store.get('travelers')).toEqual({
+        profiles: [],
+        loaded: false,
+        drafts: {},
+        draftSecrets: {},
+      });
+      expect(client.travelers.drafts.all()).toEqual({});
+    } finally {
+      client.destroy();
+    }
+    // the client destroyed the module: nothing is written any more
+    client.travelers.drafts.save('s1', { firstName: 'Ro' });
+    expect(client.travelers.drafts.all()).toEqual({});
   });
 });
 
