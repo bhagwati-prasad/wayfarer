@@ -851,6 +851,16 @@ export function createSearchModule(ctx) {
   }
 
   /**
+   * Whether the offers of two trip slices can be booked together (`filters.combinable`, the
+   * earlier slice first: the lists know the slice of an offer even when the offer object, replaced
+   * by a priced copy, no longer says).
+   * @param {number} i @param {SliceOffer} a @param {number} j @param {SliceOffer} b
+   */
+  function canCombine(i, a, j, b) {
+    return i < j ? combinable(a, b) : combinable(b, a);
+  }
+
+  /**
    * The slice the user is choosing now: the first one without a choice, else the last.
    * @param {string[][]} sliceIds @param {Map<number, SliceOffer>} chosen
    */
@@ -902,7 +912,7 @@ export function createSearchModule(ctx) {
     s.sliceOffers.forEach((ids, i) => {
       let list = narrow(pick(ids));
       for (const [j, other] of chosen) {
-        if (j !== i) list = list.filter((offer) => combinable(other, offer));
+        if (j !== i) list = list.filter((offer) => canCombine(j, other, i, offer));
       }
       for (const offer of sortOffers(list, s.sort)) visibleIds.push(offer.id);
     });
@@ -1951,7 +1961,13 @@ export function createSearchModule(ctx) {
       hadSelection: chosen.size > 0 || selection.offerId !== undefined,
       chosen,
       selected,
-      compare: s.compare.map((id) => s.offers.byId[id]).filter(isObj),
+      // each with the slice list it sits in (`-1`: the combined results)
+      compare: s.compare
+        .filter((id) => isObj(s.offers.byId[id]))
+        .map((id) => ({
+          offer: s.offers.byId[id],
+          sliceIndex: s.sliceOffers.findIndex((ids) => ids.includes(id)),
+        })),
     };
   }
 
@@ -1972,15 +1988,10 @@ export function createSearchModule(ctx) {
       const brand = isObj(old.fareFamily) ? old.fareFamily.code : undefined;
       return matches.find((m) => isObj(m.fareFamily) && m.fareFamily.code === brand) || matches[0];
     };
-    /** @param {any} old */
-    const pool = (old) =>
-      Number.isInteger(old.sliceIndex)
-        ? pick(s.sliceOffers[old.sliceIndex])
-        : pick(s.offers.allIds);
-
     const compare = [];
-    for (const old of snapshot.compare) {
-      const match = find(old, pool(old));
+    for (const { offer, sliceIndex } of snapshot.compare) {
+      const pool = sliceIndex >= 0 ? pick(s.sliceOffers[sliceIndex]) : pick(s.offers.allIds);
+      const match = find(offer, pool);
       if (match && !compare.includes(match.id)) compare.push(match.id);
     }
     if (!deepEqual(compare, s.compare)) store.set(SLICE, { compare }, { action: 'search/refresh' });
@@ -2222,9 +2233,10 @@ export function createSearchModule(ctx) {
     const list = s.visibleIds.map((id) => s.offers.byId[id]).filter(isObj);
     if (s.resultMode !== 'per_slice') return list;
     const index = Number.isInteger(sliceIndex)
-      ? sliceIndex
+      ? /** @type {number} */ (sliceIndex)
       : activeSlice(s.sliceOffers, chosenOffers(s, readSelection().bySlice));
-    return list.filter((offer) => /** @type {SliceOffer} */ (offer).sliceIndex === index);
+    const ofSlice = new Set(s.sliceOffers[index] || []);
+    return list.filter((offer) => ofSlice.has(offer.id));
   }
 
   /** @returns {Facets} facets of the current result set. Effects: none. */
@@ -2375,7 +2387,8 @@ export function createSearchModule(ctx) {
       throw new SearchExpiredError('Search session expired', { sessionId: s.sessionId });
     }
     for (const [index, other] of chosen) {
-      if (index === sliceIndex || combinable(other, /** @type {SliceOffer} */ (offer))) continue;
+      if (index === sliceIndex) continue;
+      if (canCombine(index, other, sliceIndex, /** @type {SliceOffer} */ (offer))) continue;
       throw invalid('sliceOfferId', 'not_combinable', 'these flights cannot be booked together', {
         sliceIndex: index,
         offerId: other.id,

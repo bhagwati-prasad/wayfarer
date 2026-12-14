@@ -1569,6 +1569,37 @@ describe('selectSliceOffer', () => {
     expect(search.visibleOffers(1)).toHaveLength(3);
   });
 
+  it('keeps working when a priced copy without slice fields replaces an offer in the slice', async () => {
+    const { t, search } = setup({ modules: { offers: offersStub() }, extra: [oddCurrency()] });
+    await search.create(RT);
+    // what offers.reprice does: the same id, a new object that no longer says which slice it flies
+    const strip = (id) =>
+      t.store.set('search', (s) => {
+        const bare = { ...s.offers.byId[id], tags: [] };
+        delete bare.sliceIndex;
+        delete bare.combinableWith;
+        return { ...s, offers: { ...s.offers, byId: { ...s.offers.byId, [id]: bare } } };
+      });
+    strip('odd_1:12');
+    strip('odd_1:9');
+    expect(
+      search
+        .visibleOffers(1)
+        .map((o) => o.id)
+        .sort()
+    ).toEqual(['odd_1:12', 'odd_1:13', 'odd_1:14']);
+    await search.selectSliceOffer(1, 'odd_1:12');
+    // the outbound list is still narrowed in the right direction (inbound after outbound)
+    expect(
+      search
+        .visibleOffers(0)
+        .map((o) => o.id)
+        .sort()
+    ).toEqual(['odd_1:10', 'odd_1:11', 'odd_1:9']);
+    const combined = await search.selectSliceOffer(0, 'odd_1:9');
+    expect(combined.id).toBe('combo:odd_1:9+odd_1:12');
+  });
+
   it('validates its arguments and needs the offers module to combine', async () => {
     const { search } = setup();
     expect((await rejection(search.selectSliceOffer(0, 'x'))).issues[0].code).toBe('not_per_slice');
@@ -2390,6 +2421,36 @@ describe('edge cases', () => {
     expect(calls).toHaveLength(3);
     // an auxiliary request never disturbs the search
     expect(search.status()).toBe('complete');
+  });
+
+  it('works through the MSW server with the real fetch and real timers', async () => {
+    vi.useRealTimers();
+    server.use(...createHandlers({ pending: 1, split: 'unsupported' }));
+    const t = createTestContext({
+      config: { search: { mode: 'poll', pollIntervalMs: 20, maxPollMs: 5000 } },
+    });
+    const search = createSearchModule(t.ctx);
+    cleanup.push({ destroy: () => (search.destroy(), t.destroy()) });
+    // the clock is real here: search a month ahead of today
+    const day = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+    const session = await search.create({
+      ...RT,
+      slices: [
+        { ...RT.slices[0], date: day(30) },
+        { ...RT.slices[1], date: day(37) },
+      ],
+    });
+    expect(session.meta.sessionMode).toBe('fanout');
+    expect(session.sliceOffers.map((l) => l.length)).toEqual([7, 7]);
+    await until(() => search.status() === 'complete', 'polling complete');
+    expect(types(t, 'search:complete')).toHaveLength(1);
+
+    const streamed = createTestContext({ config: { search: { mode: 'stream' } } });
+    const other = createSearchModule(streamed.ctx);
+    cleanup.push({ destroy: () => (other.destroy(), streamed.destroy()) });
+    await other.create({ ...OW, slices: session.params.slices.slice(0, 1) });
+    await until(() => other.status() === 'complete', 'stream complete');
+    expect(types(streamed, 'search:results').length).toBeGreaterThanOrEqual(2);
   });
 
   it('survives unusable limits and a corrupt stored history', () => {
