@@ -644,7 +644,7 @@ describe('fromPricingResponse — pricing.json (unchanged price)', () => {
     expect(bag1.raw).toBe(pricingFx.included.bags['1']);
     expect(bag2).toMatchObject({ id: '2', label: '1 × 15 KG', price: { amount: '2250.00' } });
     expect(priority).toMatchObject({
-      id: '1',
+      id: 'other-services:1',
       type: 'priority_boarding',
       code: 'PRIORITY_BOARDING',
       label: 'PRIORITY BOARDING',
@@ -654,7 +654,7 @@ describe('fromPricingResponse — pricing.json (unchanged price)', () => {
     });
     expect(checkin).toMatchObject({ type: 'airport_checkin', scope: 'per_passenger' });
     expect(fastTrack).toMatchObject({
-      id: '3',
+      id: 'other-services:3',
       type: 'fast_track',
       scope: 'per_passenger_slice',
       segmentId: 's1:1:2',
@@ -669,7 +669,7 @@ describe('fromPricingResponse — pricing.json (unchanged price)', () => {
       id: '3',
       brand: 'AMERICAN_EXPRESS',
       amount: { amount: '1250.00', currency: 'INR' },
-      offerId: '1',
+      offerId: 's1:1',
       raw: pricingFx.included['credit-card-fees']['3'],
     });
     expect(result.detailedFareRules).toHaveLength(4);
@@ -924,10 +924,10 @@ describe('fromBags / fromOtherServices / fromCreditCardFees / fromDetailedFareRu
       e: { name: 'NO_PRICE' },
     });
     expect(services.map((s) => [s.id, s.type, s.scope, s.label])).toEqual([
-      ['a', 'fast_track', 'per_passenger_slice', 'Fast track'],
-      ['b', 'priority_boarding', 'per_passenger', 'Priority boarding'],
-      ['c', 'airport_checkin', 'per_booking', 'Airport checkin'],
-      ['d', 'lounge_access', 'per_booking', 'Lounge access'],
+      ['other-services:a', 'fast_track', 'per_passenger_slice', 'Fast track'],
+      ['other-services:b', 'priority_boarding', 'per_passenger', 'Priority boarding'],
+      ['other-services:c', 'airport_checkin', 'per_booking', 'Airport checkin'],
+      ['other-services:d', 'lounge_access', 'per_booking', 'Lounge access'],
     ]);
     expect(fromOtherServices(null)).toEqual([]);
   });
@@ -1219,5 +1219,1480 @@ describe('combineOffers', () => {
     expect(combineOffers([outOffer], CTX)).toBe(outOffer);
     expect(combineOffers([], CTX)).toBeUndefined();
     expect(combineOffers(undefined)).toBeUndefined();
+  });
+});
+
+// ── review hardening: requests ──────────────────────────────────────────────────────────────────
+
+const OUT_3 = onewayOutFx.data.find((o) => o.id === '3'); // two segments: '3', '4'
+const IN_2 = onewayInFx.data.find((o) => o.id === '2'); // one segment: '2'
+const copy = (v) => JSON.parse(JSON.stringify(v));
+const INR = (amount) => ({ amount, currency: 'INR' });
+const servicesOf = (offer) =>
+  offer.travelerPricings.map((tp) => tp.fareDetailsBySegment.map((f) => f.additionalServices));
+
+describe('toPricingRequest — offers and payments as the caller holds them', () => {
+  const paidOffers = (flightOfferIds, offers = [OUT_2, IN_3]) =>
+    toPricingRequest(offers, { payments: [{ brand: 'visa', flightOfferIds }] }).body.data
+      .payments[0].flightOfferIds;
+
+  it('names the offers a payment covers by their input ids, not by the renumbered ones', () => {
+    // OUT_2 (wire id '2') and IN_3 ('3') travel as '1' and '2'.
+    expect(paidOffers(['2'])).toEqual(['1']);
+    expect(paidOffers(['s1:2'])).toEqual(['1']);
+    expect(paidOffers([3, 's1:2'])).toEqual(['2', '1']);
+    expect(paidOffers(['s1:2+3'])).toEqual(['1', '2']);
+    expect(paidOffers('3')).toEqual(['2']);
+    expect(paidOffers(['3', 's1:3'])).toEqual(['2']);
+    expect(paidOffers(undefined)).toEqual(['1', '2']);
+    // An id no input offer carries is left for the backend to judge.
+    expect(paidOffers(['9'])).toEqual(['9']);
+  });
+
+  it('covers every offer sharing the wire id a payment names (offers of separate searches)', () => {
+    expect(paidOffers(['2'], [OUT_2, IN_2])).toEqual(['1', '2']);
+  });
+
+  it('keeps at most six payments and drops the ones that name no card', () => {
+    const brands = ['visa', 'mc', 'amex', 'diners', 'maestro', 'visa debit', 'uatp', 'visa'];
+    const { body } = toPricingRequest(ROUNDTRIP_2, {
+      payments: brands.map((brand) => ({ brand })),
+    });
+    expect(body.data.payments.map((p) => p.brand)).toEqual([
+      'VISA',
+      'MASTERCARD',
+      'AMERICAN_EXPRESS',
+      'DINERS',
+      'MAESTRO',
+      'VISA_DEBIT',
+    ]);
+    const none = toPricingRequest(ROUNDTRIP_2, {
+      payments: [{ flightOfferIds: ['2'] }, { bin: '41111' }, null],
+      include: ['bags'],
+    });
+    expect(none.body.data.payments).toBeUndefined();
+    expect(none.query.include).toEqual(['bags']);
+  });
+
+  it('expands a combined offer to the offers it was made of', SLOW, () => {
+    const first = toPricingRequest([OUT_2, IN_3]);
+    const priced = fromPricingResponse(
+      { data: { flightOffers: copy(first.body.data.flightOffers) } },
+      { ctx: CTX, map: first.map }
+    );
+    expect(priced.combined.id).toBe('s1:2+3');
+    const again = toPricingRequest(priced.combined, {
+      payments: [{ brand: 'visa', flightOfferIds: [priced.combined.id] }],
+    });
+    expect(again.body.data.flightOffers.map((o) => [o.id, segmentIds(o)])).toEqual([
+      ['1', ['1']],
+      ['2', ['2']],
+    ]);
+    expect(again.map.offers).toEqual({ 1: { index: 0, id: '2' }, 2: { index: 1, id: '3' } });
+    expect(again.body.data.payments[0].flightOfferIds).toEqual(['1', '2']);
+    expectValid(PRICING, 'FlightOfferPricingIn', withRfcOffers(again.body.data));
+    // Mixed with a plain offer, and counted against the limit of six after expansion.
+    expect(
+      toPricingRequest([priced.combined, ROUNDTRIP_2]).body.data.flightOffers.map((o) => o.id)
+    ).toEqual(['1', '2', '3']);
+    const four = [priced.combined, priced.combined, priced.combined, priced.combined];
+    expect(() => toPricingRequest(four)).toThrow(ValidationError);
+  });
+
+  it('refuses an Offer that does not carry its raw FlightOffer', () => {
+    const offer = fromFlightOffer(ROUNDTRIP_2, CTX);
+    const rawless = { ...offer };
+    delete rawless.raw;
+    const attempts = [
+      [[offer, rawless], 'offers[1].raw'],
+      [rawless, 'offers[0].raw'],
+      [[{ ...offer, raw: { id: '2' } }], 'offers[0].raw'],
+      [[{ ...offer, raw: [] }], 'offers[0].raw'],
+      [[{ ...offer, raw: [ROUNDTRIP_2, { id: '9' }] }], 'offers[0].raw'],
+    ];
+    for (const [input, path] of attempts) {
+      let error;
+      try {
+        toPricingRequest(input);
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(ValidationError);
+      expect(error.issues).toEqual([{ path, code: 'raw_missing', message: expect.any(String) }]);
+    }
+  });
+
+  it('leaves the offers it was given untouched when it renumbers them', () => {
+    const before = snapshot([ROUNDTRIP_2, ROUNDTRIP_3]);
+    const { body } = toPricingRequest([ROUNDTRIP_2, ROUNDTRIP_3]);
+    expect(snapshot([ROUNDTRIP_2, ROUNDTRIP_3])).toBe(before);
+    expect(
+      body.data.flightOffers[1].travelerPricings[0].fareDetailsBySegment.map((f) => f.segmentId)
+    ).toEqual(['3', '4', '5']);
+  });
+
+  it('keeps unknown include values after the known ones, once each', () => {
+    const { query } = toPricingRequest(ROUNDTRIP_2, {
+      include: ['Seat Maps', 'BAGS', 'bags', 'card_fees', 'seat-maps', ' ', 7],
+    });
+    expect(query).toEqual({
+      forceClass: true,
+      include: ['credit-card-fees', 'bags', 'seat-maps', '7'],
+    });
+  });
+
+  it(
+    'sends SDK travelers within the pricing gender enum and resolves the emergency country',
+    SLOW,
+    () => {
+      const { body } = toPricingRequest([ROUNDTRIP_2], {
+        travelers: [
+          { type: 'ADT', firstName: 'Sam', lastName: 'Lee', gender: 'X', dob: '1990-01-01' },
+          { type: 'ADT', firstName: 'Kim', lastName: 'Lee', gender: 'f', dob: '1991-01-01' },
+        ],
+        contact: {
+          email: 'sam@example.com',
+          phone: { countryCode: '44', number: '+44 7911 123456' },
+          emergency: { name: 'Jo Lee', phone: { countryCode: '+44', number: '7911 123457' } },
+        },
+        countryFor: (dial) => (dial === '+44' ? 'gb' : undefined),
+      });
+      const [sam, kim] = body.data.travelers;
+      expect(sam).not.toHaveProperty('gender');
+      expect(kim.gender).toBe('FEMALE');
+      expect(sam.contact.phones).toEqual([
+        { deviceType: 'MOBILE', countryCallingCode: '44', number: '7911123456' },
+      ]);
+      expect(sam.emergencyContact).toEqual({
+        addresseeName: 'Jo Lee',
+        countryCode: 'GB',
+        number: '7911123457',
+      });
+      for (const t of body.data.travelers) expectValid(PRICING, 'Traveler', t);
+      expectValid(PRICING, 'FlightOfferPricingIn', withRfcOffers(body.data));
+    }
+  );
+});
+
+// ── review hardening: travelers ─────────────────────────────────────────────────────────────────
+
+describe('toTravelers — ids, enums and phones', () => {
+  const person = (over) => ({ type: 'ADT', firstName: 'A', lastName: 'A', ...over });
+
+  it('never hands a slot another traveler declares, or is named by, to one listed earlier', () => {
+    const slots = [
+      { id: '1', type: 'ADT', index: 0 },
+      { id: '2', type: 'ADT', index: 1, travelerId: 'tp_2' },
+      { id: '3', type: 'ADT', index: 2 },
+    ];
+    const out = toTravelers(
+      [
+        person({ firstName: 'First' }),
+        person({ firstName: 'Named', id: 'tp_2' }),
+        person({ firstName: 'Declared', slotId: '1' }),
+      ],
+      undefined,
+      slots
+    );
+    expect(out.map((t) => [t.name.firstName, t.id])).toEqual([
+      ['First', '3'],
+      ['Named', '2'],
+      ['Declared', '1'],
+    ]);
+    // Two travelers claiming one slot still get distinct ids.
+    const twice = toTravelers([person({ slotId: '1' }), person({ slotId: '1' })], undefined, slots);
+    expect(twice.map((t) => t.id)).toEqual(['1', '2']);
+    // Without slots a declared id is skipped by the positional numbering.
+    expect(toTravelers([person({}), person({ slotId: '1' }), person({})]).map((t) => t.id)).toEqual(
+      ['2', '1', '3']
+    );
+  });
+
+  it('sends associatedAdultId for lap infants only, as the wire id of the adult it names', () => {
+    const slots = [
+      { id: '5', type: 'ADT' },
+      { id: '6', type: 'ADT' },
+      { id: '7', type: 'INF' },
+      { id: '8', type: 'INF' },
+      { id: '9', type: 'CHD' },
+    ];
+    const out = toTravelers(
+      [
+        person({ id: 'tp_a', associatedAdultId: '6' }),
+        person({ id: 'tp_b', slotId: '6' }),
+        person({ type: 'INF', associatedAdultId: 'tp_a' }),
+        person({ type: 'INF', associatedAdultId: '6' }),
+        person({ type: 'CHD', id: 'tp_c' }),
+      ],
+      undefined,
+      slots
+    );
+    expect(out.map((t) => [t.id, t.associatedAdultId])).toEqual([
+      ['5', undefined],
+      ['6', undefined],
+      ['7', '5'],
+      ['8', '6'],
+      ['9', undefined],
+    ]);
+    for (const t of out) expect('associatedAdultId' in t).toBe(t.associatedAdultId !== undefined);
+  });
+
+  it('drops an associatedAdultId that cannot be an adult and keeps one outside the list', () => {
+    const out = toTravelers([
+      person({ type: 'CHD', id: 'tp_c' }),
+      person({ type: 'INF', associatedAdultId: 'tp_c' }),
+      person({ type: 'INF', slotId: '3', associatedAdultId: '3' }),
+      person({ type: 'INF', associatedAdultId: '12' }),
+      person({ type: 'INS', associatedAdultId: '1' }),
+    ]);
+    expect(out.map((t) => [t.id, t.associatedAdultId])).toEqual([
+      ['1', undefined],
+      ['2', undefined],
+      ['3', undefined],
+      ['4', '12'],
+      ['5', undefined],
+    ]);
+  });
+
+  it('writes phones as digits and never repeats the calling code in the number', SLOW, () => {
+    const phoneOf = (phone) => toTravelers([person({ phone })])[0].contact?.phones?.[0];
+    const phones = [
+      phoneOf({ countryCode: '91', number: '+91 98765 43210' }),
+      phoneOf({ countryCode: '0091', number: '0091-98765-43210', type: 'landline' }),
+      phoneOf({ countryCode: '+1', number: '+1 (415) 555-0101', type: 'FAX' }),
+      phoneOf({ countryCode: '1868', number: '555 0100' }),
+    ];
+    expect(phones).toEqual([
+      { deviceType: 'MOBILE', countryCallingCode: '91', number: '9876543210' },
+      { deviceType: 'LANDLINE', countryCallingCode: '91', number: '9876543210' },
+      { deviceType: 'FAX', countryCallingCode: '+1', number: '4155550101' },
+      { deviceType: 'MOBILE', countryCallingCode: '1868', number: '5550100' },
+    ]);
+    for (const phone of phones) {
+      expect(phone.number).toMatch(/^[0-9]{1,15}$/);
+      expect(phone.countryCallingCode).toMatch(/^[0-9+]{2,5}$/);
+      expectValid(PRICING, 'Phone', phone);
+    }
+    // A national number that merely starts with the digits of the code is not shortened …
+    expect(phoneOf({ countryCode: '91', number: '91234 56789' }).number).toBe('9123456789');
+    // … nor is the international prefix of another country.
+    expect(phoneOf({ countryCode: '91', number: '+44 7911 123456' }).number).toBe('447911123456');
+    // An ISO code is not a calling code; a number without digits is no phone at all.
+    expect(phoneOf({ countryCode: 'IN', number: '98765 43210' })).toEqual({
+      deviceType: 'MOBILE',
+      number: '9876543210',
+    });
+    expect(phoneOf({ countryCode: '91', number: 'n/a' })).toBeUndefined();
+    expect(phoneOf({ countryCode: '91', number: '1234567890123456789' }).number).toBe(
+      '123456789012345'
+    );
+  });
+
+  it('sends a gender only when it is a value of the target enum', () => {
+    const gender = (over, options) =>
+      toTravelers([person(over)], undefined, undefined, options)[0].gender;
+    expect(gender({ gender: 'm' })).toBe('MALE');
+    expect(gender({ gender: 'Female' })).toBe('FEMALE');
+    expect(gender({ gender: 'x' })).toBe('UNSPECIFIED');
+    expect(gender({ gender: 'x', genderDetail: 'Undisclosed' })).toBe('UNDISCLOSED');
+    expect(gender({ gender: 'other' })).toBeUndefined();
+    expect(gender({})).toBeUndefined();
+    expect(gender({ gender: 'X' }, { target: 'pricing' })).toBeUndefined();
+    expect(
+      gender({ gender: 'X', genderDetail: 'undisclosed' }, { target: 'pricing' })
+    ).toBeUndefined();
+    expect(gender({ gender: 'F' }, { target: 'pricing' })).toBe('FEMALE');
+    expect(gender({ gender: 'X' }, { target: 'orders' })).toBe('UNSPECIFIED');
+  });
+
+  it(
+    'lists a known traveler or redress number once and transliterates the Latin-only fields',
+    SLOW,
+    () => {
+      const [t] = toTravelers(
+        [
+          person({
+            firstName: 'Søren',
+            lastName: 'Müller',
+            documents: [
+              { type: 'known_traveler', number: 'KTN1' },
+              { type: 'REDRESS', number: 'RD1' },
+            ],
+            knownTravelerNumber: 'KTN1',
+            redressNumber: 'RD2',
+            loyalty: Array.from({ length: 12 }, (_, i) => ({
+              airline: 'lh',
+              number: `L${i}`,
+            })).concat([{ airline: 'ai' }]),
+            discountEligibility: [
+              {
+                subType: 'spanish_resident',
+                travelerType: 'spanish_citizen',
+                cityName: 'Cádiz',
+                cardNumber: '12568215z',
+              },
+            ],
+          }),
+        ],
+        {
+          email: 'a@b.c',
+          phone: { countryCode: '45', number: '12 34 56 78' },
+          address: {
+            line1: 'Rynek 1',
+            city: 'Kraków – Śródmieście, Małopolskie Voivodeship',
+            postalCode: '31-001',
+            countryCode: 'pl',
+          },
+          emergency: {
+            name: 'Søren Østergård-Straße',
+            phone: { countryCode: 'dk', number: '87 65 43 21' },
+          },
+        }
+      );
+      expect(t.documents.map((d) => [d.documentType, d.number])).toEqual([
+        ['KNOWN_TRAVELER', 'KTN1'],
+        ['REDRESS', 'RD1'],
+        ['REDRESS', 'RD2'],
+      ]);
+      // Names travel as given (the modules validate them against nameRules); free-text Latin fields do not.
+      expect(t.name).toEqual({ firstName: 'Søren', lastName: 'Müller' });
+      expect(t.contact.address.cityName).toBe('Krakow Srodmiescie Malopolskie Voiv');
+      expect(t.contact.address.cityName).toMatch(/^[a-zA-Z -]{1,35}$/);
+      expect(t.emergencyContact).toEqual({
+        addresseeName: 'Soren Ostergard-Strasse',
+        countryCode: 'DK',
+        number: '87654321',
+      });
+      expect(t.loyaltyPrograms).toHaveLength(10);
+      expect(t.loyaltyPrograms[0]).toEqual({ programOwner: 'LH', id: 'L0' });
+      expect(t.discountEligibility).toEqual([
+        {
+          subType: 'SPANISH_RESIDENT',
+          travelerType: 'SPANISH_CITIZEN',
+          cityName: 'CADIZ',
+          cardNumber: '12568215Z',
+        },
+      ]);
+      expectValid(ORDERS, 'Traveler', t);
+    }
+  );
+});
+
+describe('fromIdentityDocument — letter case', () => {
+  it('reads a document type whatever its letter case', () => {
+    expect(fromIdentityDocument({ documentType: 'passport', number: 'P1' }).type).toBe('passport');
+    expect(fromIdentityDocument({ documentType: 'Identity_Card', number: 'I1' }).type).toBe(
+      'national_id'
+    );
+    expect(fromIdentityDocument({ documentType: 'visa' }).type).toBe('visa');
+    expect(fromIdentityDocument({ number: 'N' }).type).toBe('other');
+  });
+});
+
+// ── review hardening: priced response ───────────────────────────────────────────────────────────
+
+describe('fromPricingResponse — ids restored through the renumbering map (C-3)', () => {
+  // OUT_3 (wire id '3', segments '3' + '4') and IN_2 ('2', segment '2') travel as offers '1' / '2'
+  // with segments '1' + '2' / '3'; the response echoes those ids, as does `included`.
+  const request = toPricingRequest([OUT_3, IN_2]);
+  const price = { amount: '900.00', currencyCode: 'INR' };
+  const envelope = {
+    data: { type: 'flight-offers-pricing', flightOffers: copy(request.body.data.flightOffers) },
+    included: {
+      bags: {
+        1: {
+          quantity: 1,
+          weight: 15,
+          weightUnit: 'KG',
+          name: 'CHECKED_BAG',
+          price,
+          bookableByItinerary: true,
+          segmentIds: ['1', '2'],
+          travelerIds: ['1', '2', '3'],
+        },
+        2: {
+          quantity: 2,
+          name: 'CHECKED_BAG',
+          price: { amount: '1700' },
+          bookableByItinerary: true,
+          segmentIds: ['3'],
+          travelerIds: ['1'],
+        },
+        3: {
+          quantity: 1,
+          name: 'CHECKED_BAG',
+          price,
+          bookableByItinerary: false,
+          segmentIds: ['1', '2', '3'],
+          travelerIds: ['1', '2', '3'],
+        },
+      },
+      'other-services': {
+        1: {
+          name: 'FAST_TRACK',
+          price,
+          bookableByTraveler: true,
+          bookableByItinerary: true,
+          segmentIds: ['3'],
+          travelerIds: ['1', '2'],
+        },
+      },
+      'credit-card-fees': { 1: { brand: 'VISA', amount: '10', flightOfferId: '2' } },
+      'detailed-fare-rules': {
+        1: {
+          fareBasis: 'UU1YXSII',
+          name: 'ECONOMY VALUE',
+          segmentId: '3',
+          fareNotes: { descriptions: [{ descriptionType: 'PENALTIES', text: 'NONE' }] },
+        },
+      },
+    },
+    warnings: [
+      { code: 10151, title: 'NOT PRICED', source: { pointer: '/data/flightOffers/1/price' } },
+    ],
+    dictionaries: onewayOutFx.dictionaries,
+  };
+  const before = snapshot(envelope);
+  const result = fromPricingResponse(envelope, {
+    ctx: CTX,
+    previous: [OUT_3, IN_2],
+    map: request.map,
+  });
+
+  it('gives the priced offers the ids of the offers that were sent, on a copy of the wire object', () => {
+    expect(snapshot(envelope)).toBe(before);
+    expect(result.offers.map((o) => o.id)).toEqual(['s1:3', 's1:2']);
+    // The echoed offers are the request offers, so restoring their ids gives the search offers back.
+    expect(result.offers[0].raw).toEqual(OUT_3);
+    expect(result.offers[1].raw).toEqual(IN_2);
+    expect(result.offers[0].raw).not.toBe(envelope.data.flightOffers[0]);
+    expect(envelope.data.flightOffers.map((o) => [o.id, segmentIds(o)])).toEqual([
+      ['1', ['1', '2']],
+      ['2', ['3']],
+    ]);
+    expect(result.offers[0].slices[0].segments.map((s) => s.id)).toEqual(['s1:3:3', 's1:3:4']);
+    expect(result.offers[1].slices[0].id).toBe('s1:2:0');
+    expect(result.offers[1].warnings).toEqual(envelope.warnings);
+    expect(result.offers[0].warnings).toBeUndefined();
+    expect(result.raw).toBe(envelope);
+  });
+
+  it('names and fills the combined offer with the restored offers', () => {
+    expect(result.combined.id).toBe('s1:3+2');
+    expect(result.combined.raw).toEqual([OUT_3, IN_2]);
+    expect(result.combined.slices.map((s) => s.id)).toEqual(['s1:3:0', 's1:2:0']);
+    expect(result.combined.price.total).toEqual(INR('31188.94'));
+    expect(result.changed).toBe(false);
+    expect(result.changes).toEqual([]);
+    expect(result.from).toEqual(INR('31188.94'));
+    expect(result.to).toEqual(INR('31188.94'));
+  });
+
+  it('reports the catalogue, card fees and fare rules in the restored id space', () => {
+    const [outBag, inBag, tripBag, fastTrack] = result.catalog.services;
+    expect(outBag).toMatchObject({ id: '1', sliceId: 's1:3:0', scope: 'per_passenger_slice' });
+    expect(outBag.segmentId).toBeUndefined();
+    expect(outBag.meta).toMatchObject({
+      segmentIds: ['3', '4'],
+      offerId: '3',
+      sdkOfferId: 's1:3',
+      quantity: 1,
+      weight: 15,
+      weightUnit: 'KG',
+    });
+    expect(inBag).toMatchObject({
+      id: '2',
+      segmentId: 's1:2:2',
+      sliceId: 's1:2:0',
+      // No currency on the wire: the currency of the offer the bag belongs to.
+      price: INR('1700.00'),
+      eligiblePassengerTypes: ['ADT'],
+    });
+    expect(inBag.meta).toMatchObject({
+      segmentIds: ['2'],
+      offerId: '2',
+      sdkOfferId: 's1:2',
+      quantity: 2,
+    });
+    // A bag sold for the whole trip belongs to no single offer.
+    expect(tripBag.segmentId).toBeUndefined();
+    expect(tripBag.sliceId).toBeUndefined();
+    expect(tripBag.meta.segmentIds).toEqual(['3', '4', '2']);
+    expect(tripBag.meta).not.toHaveProperty('offerId');
+    expect(fastTrack).toMatchObject({
+      id: 'other-services:1',
+      segmentId: 's1:2:2',
+      sliceId: 's1:2:0',
+    });
+    expect(fastTrack.raw).toBe(envelope.included['other-services']['1']);
+    expect(result.cardFees).toEqual([
+      {
+        id: '1',
+        brand: 'VISA',
+        amount: INR('10.00'),
+        offerId: 's1:2',
+        raw: envelope.included['credit-card-fees']['1'],
+      },
+    ]);
+    expect(result.detailedFareRules).toEqual([
+      {
+        title: 'ECONOMY VALUE — Penalties',
+        text: 'NONE',
+        fareBasis: 'UU1YXSII',
+        segmentId: '2',
+        offerId: 's1:2',
+        category: 'PENALTIES',
+      },
+    ]);
+  });
+
+  it('accepts the whole request in place of its map, or the map on the context', () => {
+    const viaRequest = fromPricingResponse(envelope, { ctx: CTX, map: request });
+    const viaCtx = fromPricingResponse(envelope, { ctx: { ...CTX, map: request.map } });
+    expect(viaRequest.offers.map((o) => o.id)).toEqual(['s1:3', 's1:2']);
+    expect(viaCtx.offers.map((o) => o.id)).toEqual(['s1:3', 's1:2']);
+    expect(viaCtx.combined.id).toBe('s1:3+2');
+  });
+
+  it('takes the ids as the response carries them when no map is given', () => {
+    const plain = fromPricingResponse(envelope, { ctx: CTX, previous: [OUT_3, IN_2] });
+    expect(plain.offers.map((o) => o.id)).toEqual(['s1:1', 's1:2']);
+    expect(plain.offers[0].raw).toBe(envelope.data.flightOffers[0]);
+    expect(plain.combined.id).toBe('s1:3+2');
+    expect(plain.catalog.services[1]).toMatchObject({ segmentId: 's1:2:3', sliceId: 's1:2:0' });
+    expect(plain.catalog.services[1].meta).toMatchObject({ segmentIds: ['3'], offerId: '2' });
+    expect(plain.cardFees[0].offerId).toBe('s1:2');
+  });
+
+  it('keeps the very wire object when the map changes nothing (single offer)', () => {
+    const single = toPricingRequest([PRICED]);
+    const priced = fromPricingResponse(pricingFx, {
+      ctx: CTX,
+      previous: [PRICED],
+      map: single.map,
+    });
+    expect(priced.offers[0].raw).toBe(PRICED);
+    expect(priced.offers[0].id).toBe('s1:1');
+    expect(priced.catalog.services[4]).toMatchObject({ segmentId: 's1:1:2', sliceId: 's1:1:0' });
+  });
+
+  it('scopes every offer under its own session in fan-out mode, where wire ids collide', () => {
+    // Two separate one-way searches both call their offer '2' and its segment '2'.
+    const fanout = toPricingRequest([OUT_2, IN_2]);
+    const body = {
+      data: { flightOffers: copy(fanout.body.data.flightOffers) },
+      included: {
+        bags: {
+          1: {
+            quantity: 1,
+            name: 'CHECKED_BAG',
+            price,
+            bookableByItinerary: true,
+            segmentIds: ['2'],
+            travelerIds: ['1'],
+          },
+        },
+        'credit-card-fees': {
+          1: { brand: 'VISA', amount: '5.00', currency: 'INR', flightOfferId: '1' },
+        },
+      },
+    };
+    const priced = fromPricingResponse(body, {
+      ctx: { sessionId: 's1', sessionIds: ['s1-0', 's1-1'] },
+      map: fanout.map,
+    });
+    expect(priced.offers.map((o) => o.id)).toEqual(['s1-0:2', 's1-1:2']);
+    expect(priced.offers.map((o) => o.raw.id)).toEqual(['2', '2']);
+    expect(priced.combined.id).toBe('s1:2+2');
+    const [bag] = priced.catalog.services;
+    expect(bag).toMatchObject({ segmentId: 's1-1:2:2', sliceId: 's1-1:2:0' });
+    expect(bag.meta).toMatchObject({ offerId: '2', sdkOfferId: 's1-1:2', segmentIds: ['2'] });
+    expect(priced.cardFees[0].offerId).toBe('s1-0:2');
+    // The SDK id tells the two offers apart when the bag is folded back in.
+    const selection = [
+      { id: 'sel', serviceId: '1', type: 'baggage', passengerId: '1', quantity: 1 },
+    ];
+    const fold = (offer) =>
+      servicesOf(toAdditionalServices(selection, offer, { services: priced.catalog.services }))[0];
+    expect(fold(priced.offers[0])).toEqual([undefined]);
+    expect(fold(priced.offers[1])).toEqual([{ chargeableCheckedBags: { id: '1', quantity: 1 } }]);
+    // The combined offer goes back out renumbered.
+    expect(toPricingRequest(priced.combined).body.data.flightOffers.map((o) => o.id)).toEqual([
+      '1',
+      '2',
+    ]);
+  });
+});
+
+describe('fromPricingResponse — what changed (C-21)', () => {
+  const quiet = (fx = pricingFx) => ({ ...copy(fx), warnings: [] });
+
+  it('lists every difference with its offer, traveler, segment and both values', () => {
+    const result = fromPricingResponse(changedFx, { ctx: CTX, previous: [PRICED] });
+    expect(result.changes).toHaveLength(13);
+    expect(result.changes[0]).toEqual({
+      reason: 'grandTotal',
+      offerIndex: 0,
+      offerId: 's1:1',
+      from: INR('32017.54'),
+      to: INR('34411.54'),
+    });
+    expect(
+      result.changes
+        .filter((c) => c.reason === 'travelerTotal')
+        .map((c) => [c.travelerId, c.from.amount, c.to.amount])
+    ).toEqual([
+      ['1', '11186.75', '12026.75'],
+      ['2', '11186.75', '12026.75'],
+      ['3', '8615.56', '9245.56'],
+      ['4', '1028.48', '1112.48'],
+    ]);
+    const classes = result.changes.filter((c) => c.reason === 'class');
+    expect(classes).toHaveLength(8);
+    expect(classes[1]).toEqual({
+      reason: 'class',
+      offerIndex: 0,
+      offerId: 's1:1',
+      travelerId: '1',
+      segmentId: 's1:1:11',
+      from: 'U',
+      to: 'W',
+    });
+    expect([...new Set(result.changes.map((c) => c.reason))]).toEqual(
+      result.changeReasons.filter((reason) => reason !== 'warning')
+    );
+  });
+
+  it('counts a traveler priced on one side only', () => {
+    const fewer = quiet();
+    fewer.data.flightOffers[0].travelerPricings.pop();
+    const lost = fromPricingResponse(fewer, { ctx: CTX, previous: [PRICED] });
+    expect(lost.changed).toBe(true);
+    expect(lost.changeReasons).toEqual(['travelerTotal']);
+    expect(lost.changes).toEqual([
+      {
+        reason: 'travelerTotal',
+        offerIndex: 0,
+        offerId: 's1:1',
+        travelerId: '4',
+        from: INR('1028.48'),
+      },
+    ]);
+    const gained = fromPricingResponse(quiet(), {
+      ctx: CTX,
+      previous: [fewer.data.flightOffers[0]],
+    });
+    expect(gained.changes).toEqual([
+      {
+        reason: 'travelerTotal',
+        offerIndex: 0,
+        offerId: 's1:1',
+        travelerId: '4',
+        to: INR('1028.48'),
+      },
+    ]);
+  });
+
+  it('reports a price that went down, and equal amounts written differently as no change', () => {
+    const cheaper = quiet();
+    cheaper.data.flightOffers[0].price.grandTotal = '30000';
+    const down = fromPricingResponse(cheaper, { ctx: CTX, previous: [PRICED] });
+    expect(down.changed).toBe(true);
+    expect(down.changeReasons).toEqual(['grandTotal']);
+    expect(down.from).toEqual(INR('32017.54'));
+    expect(down.to).toEqual(INR('30000.00'));
+
+    const rewritten = quiet();
+    rewritten.data.flightOffers[0].price.grandTotal = '32017.540';
+    rewritten.data.flightOffers[0].travelerPricings[0].price.total = '11186.750';
+    expect(fromPricingResponse(rewritten, { ctx: CTX, previous: [PRICED] }).changed).toBe(false);
+  });
+
+  it('flags a currency switch as a currency and a grand-total change', () => {
+    const usd = quiet();
+    usd.data.flightOffers[0].price.currency = 'USD';
+    const result = fromPricingResponse(usd, { ctx: CTX, previous: [PRICED] });
+    expect(result.changeReasons).toEqual(['currency', 'grandTotal']);
+    expect(result.changes[0]).toEqual({
+      reason: 'currency',
+      offerIndex: 0,
+      offerId: 's1:1',
+      from: 'INR',
+      to: 'USD',
+    });
+    expect(result.from).toEqual(INR('32017.54'));
+    expect(result.to).toEqual({ amount: '32017.54', currency: 'USD' });
+  });
+
+  it('counts a different number of offers as a change', () => {
+    const result = fromPricingResponse(quiet(), { ctx: CTX, previous: [PRICED, OUT_2] });
+    expect(result.changed).toBe(true);
+    expect(result.changeReasons).toEqual(['grandTotal']);
+    expect(result.changes).toEqual([]);
+    expect(result.from).toEqual(INR('47605.39'));
+    expect(result.to).toEqual(INR('32017.54'));
+  });
+
+  it('has nothing to compare an unpriced previous offer with', () => {
+    const unpriced = { ...PRICED, price: undefined, travelerPricings: undefined };
+    const result = fromPricingResponse(quiet(), { ctx: CTX, previous: [unpriced] });
+    expect(result.changed).toBe(false);
+    expect(result.changes).toEqual([]);
+    expect(result.from).toBeUndefined();
+    expect(result.to).toEqual(INR('32017.54'));
+  });
+
+  it('takes a combined Offer as the previous state of the offers it was made of', () => {
+    const request = toPricingRequest([OUT_2, IN_3]);
+    const body = { data: { flightOffers: copy(request.body.data.flightOffers) } };
+    const first = fromPricingResponse(body, { ctx: CTX, map: request.map });
+    const dearer = copy(body);
+    dearer.data.flightOffers[1].price.grandTotal = '17000.00';
+    const second = fromPricingResponse(dearer, {
+      ctx: CTX,
+      previous: first.combined,
+      map: request.map,
+    });
+    expect(second.changed).toBe(true);
+    expect(second.changes).toEqual([
+      {
+        reason: 'grandTotal',
+        offerIndex: 1,
+        offerId: 's1:3',
+        from: INR('16863.60'),
+        to: INR('17000.00'),
+      },
+    ]);
+    expect(second.from).toEqual(INR('32451.45'));
+    expect(second.to).toEqual(INR('32587.85'));
+  });
+
+  it('refuses offers that come back priced in different currencies', () => {
+    const request = toPricingRequest([OUT_2, IN_3]);
+    const mixed = { data: { flightOffers: copy(request.body.data.flightOffers) } };
+    mixed.data.flightOffers[1].price.currency = 'EUR';
+    let error;
+    try {
+      fromPricingResponse(mixed, { ctx: CTX, previous: [OUT_2, IN_3] });
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error.issues[0]).toMatchObject({
+      path: 'offers[1].price.total.currency',
+      code: 'currency_mismatch',
+      params: { expected: 'INR', actual: 'EUR' },
+    });
+  });
+
+  it('reads dictionaries and warnings from meta when the envelope was unwrapped without raw', () => {
+    const result = fromPricingResponse(
+      {
+        data: pricingFx.data,
+        meta: {
+          dictionaries: { carriers: { AI: 'AIR INDIA TEST' } },
+          warnings: pricingFx.warnings,
+        },
+      },
+      { ctx: CTX }
+    );
+    expect(result.offers[0].owner).toEqual({ code: 'AI', name: 'AIR INDIA TEST' });
+    expect(result.warnings).toEqual(pricingFx.warnings);
+    expect(result.offers[0].warnings).toEqual(pricingFx.warnings);
+  });
+
+  it('lists the segments a seat was requested on as seatMapsAvailable', () => {
+    const seated = toAdditionalServices(
+      [
+        {
+          id: 'a',
+          type: 'seat',
+          passengerId: '1',
+          segmentId: 's1:1:11',
+          detail: '12A',
+          quantity: 1,
+        },
+        {
+          id: 'b',
+          type: 'seat',
+          passengerId: '2',
+          segmentId: 's1:1:11',
+          detail: '12B',
+          quantity: 1,
+        },
+      ],
+      PRICED
+    );
+    const result = fromPricingResponse(
+      { ...pricingFx, data: { ...pricingFx.data, flightOffers: [seated] } },
+      { ctx: CTX }
+    );
+    expect(result.catalog.seatMapsAvailable).toEqual(['s1:1:11']);
+  });
+
+  it('gives every catalogue service an id of its own', () => {
+    const { services } = fromPricingResponse(pricingFx, { ctx: CTX }).catalog;
+    expect(services.map((s) => s.id)).toEqual([
+      '1',
+      '2',
+      'other-services:1',
+      'other-services:2',
+      'other-services:3',
+    ]);
+    expect(new Set(services.map((s) => s.id)).size).toBe(services.length);
+  });
+});
+
+// ── review hardening: requirements and catalogue ────────────────────────────────────────────────
+
+describe('fromBookingRequirements — merging', () => {
+  const tps = [
+    { travelerId: '1', travelerType: 'ADULT' },
+    { travelerId: '2', travelerType: 'ADULT' },
+    { travelerId: '3', travelerType: 'CHILD' },
+  ];
+  const DOCUMENT_TYPES = ['passport', 'national_id', 'visa'];
+
+  it('ORs a traveler listed twice instead of keeping its last entry, and reads numeric ids', () => {
+    const out = fromBookingRequirements(
+      {
+        travelerRequirements: [
+          { travelerId: 1, documentRequired: true, genderRequired: true },
+          {
+            travelerId: '1',
+            documentRequired: false,
+            genderRequired: false,
+            dateOfBirthRequired: true,
+          },
+        ],
+        threeDomainSecureRequirements: [
+          { flightOfferIds: ['1'], is3dsAuthenticationRequired: false },
+          { flightOfferIds: ['2'], is3dsAuthenticationRequired: true },
+        ],
+      },
+      tps
+    );
+    const merged = {
+      fields: [
+        { path: 'gender', required: true, options: ['M', 'F'] },
+        { path: 'dob', required: true },
+      ],
+      documents: [{ types: DOCUMENT_TYPES, required: true }],
+    };
+    expect(out.perTraveler).toEqual({ 1: merged });
+    expect(out.perType.ADT).toEqual(merged);
+    expect(out.perType.CHD).toEqual({ fields: [], documents: [] });
+    expect(out.apis).toBe(true);
+    expect(out.threeDsRequired).toBe(true);
+  });
+
+  it('keeps one traveler optional while the type as a whole is required', () => {
+    const out = fromBookingRequirements(
+      {
+        travelerRequirements: [
+          { travelerId: '1', documentRequired: false, dateOfBirthRequired: false },
+          { travelerId: '2', documentRequired: true, dateOfBirthRequired: true },
+        ],
+      },
+      tps
+    );
+    expect(out.perType.ADT.documents).toEqual([{ types: DOCUMENT_TYPES, required: true }]);
+    expect(out.perType.ADT.fields).toEqual([{ path: 'dob', required: true }]);
+    expect(out.perTraveler['1']).toEqual({
+      fields: [{ path: 'dob', required: false }],
+      documents: [{ types: DOCUMENT_TYPES, required: false }],
+    });
+    expect(out.perTraveler['2'].documents[0].required).toBe(true);
+    // The per-type rule is its own object: tightening it did not touch the traveler's.
+    expect(out.perTraveler['1'].documents[0]).not.toBe(out.perType.ADT.documents[0]);
+  });
+
+  it('unites the discount programmes and lets a required residence require the address', () => {
+    const out = fromBookingRequirements(
+      {
+        phoneNumberRequired: true,
+        mobilePhoneNumberRequired: false,
+        mailingAddressRequired: false,
+        travelerRequirements: [
+          {
+            travelerId: '3',
+            spanishResidentDiscountRequired: true,
+            airFranceDiscountRequired: true,
+            residenceRequired: true,
+          },
+        ],
+      },
+      tps
+    );
+    expect(out.perType.CHD.fields).toEqual([
+      { path: 'contact.address', required: true },
+      {
+        path: 'discountEligibility',
+        required: true,
+        options: [
+          'SPANISH_RESIDENT',
+          'AIR_FRANCE_DOMESTIC',
+          'AIR_FRANCE_COMBINED',
+          'AIR_FRANCE_METROPOLITAN',
+        ],
+      },
+    ]);
+    expect(out.perType.ADT).toEqual({ fields: [], documents: [] });
+    expect(out.contact).toEqual([
+      { path: 'phone.number', required: true, pattern: '^[0-9]{1,15}$' },
+      { path: 'phone.type', required: false, options: ['mobile'] },
+      { path: 'address', required: true },
+    ]);
+    expect(out.apis).toBe(false);
+  });
+});
+
+describe('fromBags / fromOtherServices / fromCreditCardFees — currency and locators', () => {
+  it('gives a price without a currency the currency of the offer it belongs to', () => {
+    const [bag] = fromBags(
+      { 1: { name: 'CHECKED_BAG', quantity: 1, price: { amount: '10' }, segmentIds: ['2'] } },
+      { rawOffers: [PRICED] }
+    );
+    expect(bag.price).toEqual(INR('10.00'));
+    // The currency on the wire wins, under either key and in any letter case.
+    expect(
+      fromOtherServices(
+        { 1: { name: 'FAST_TRACK', price: { amount: '7', currency: 'eur' } } },
+        { rawOffers: [PRICED] }
+      )[0].price
+    ).toEqual({ amount: '7.00', currency: 'EUR' });
+    // Without any offer the figure is kept as written rather than dropped.
+    expect(fromBags({ 1: { name: 'CHECKED_BAG', price: { amount: '10' } } })[0].price).toEqual({
+      amount: '10',
+      currency: '',
+    });
+    const fee = { brand: 'VISA', amount: '3', flightOfferId: '1' };
+    expect(fromCreditCardFees({ 1: fee }, { sessionId: 's9', rawOffers: [PRICED] })).toEqual([
+      { id: '1', brand: 'VISA', amount: INR('3.00'), offerId: 's9:1', raw: fee },
+    ]);
+    expect(fromCreditCardFees({ 1: fee })[0]).toMatchObject({
+      amount: { amount: '3', currency: '' },
+      offerId: '1',
+    });
+  });
+
+  it('reads a bare id where the spec example writes one instead of a list (C-35)', () => {
+    const [service] = fromOtherServices(
+      {
+        1: {
+          name: 'FAST_TRACK',
+          price: { amount: '350.00', currencyCode: 'INR' },
+          bookableByTraveler: true,
+          bookableByItinerary: true,
+          segmentIds: '11',
+          travelerIds: 4,
+        },
+      },
+      { sessionId: 's1', rawOffers: [PRICED], travelerPricings: PRICED.travelerPricings }
+    );
+    expect(service).toMatchObject({
+      id: 'other-services:1',
+      segmentId: 's1:1:11',
+      sliceId: 's1:1:1',
+      scope: 'per_passenger_slice',
+      eligiblePassengerTypes: ['INF'],
+    });
+    expect(service.meta).toEqual({
+      segmentIds: ['11'],
+      travelerIds: ['4'],
+      offerId: '1',
+      sdkOfferId: 's1:1',
+      bookableByItinerary: true,
+      bookableByTraveler: true,
+    });
+  });
+
+  it('locates a bag covering one whole itinerary as a slice, not as a segment', () => {
+    const [bag] = fromBags(
+      {
+        5: {
+          name: 'CHECKED_BAG',
+          quantity: 1,
+          price: { amount: '1', currencyCode: 'INR' },
+          bookableByItinerary: true,
+          segmentIds: ['3', '4'],
+        },
+      },
+      { sessionId: 's1', rawOffers: [ROUNDTRIP_3] }
+    );
+    expect(bag).toMatchObject({ id: '5', sliceId: 's1:3:0', scope: 'per_passenger_slice' });
+    expect(bag.segmentId).toBeUndefined();
+    expect(bag.eligiblePassengerTypes).toBeUndefined();
+  });
+});
+
+// ── review hardening: folding ancillaries ───────────────────────────────────────────────────────
+
+describe('toAdditionalServices — what the wire can carry', () => {
+  const bag = (over) => ({ id: 'sel', type: 'baggage', passengerId: '1', quantity: 1, ...over });
+  const seat = (over) => ({ id: 'sel', type: 'seat', segmentId: 's1:1:2', quantity: 1, ...over });
+  const firstOf = (offer, travelerId) => fdbsOf(offer, travelerId)[0].additionalServices;
+
+  it('adds up one bag and replaces it by a different one, never mixing the two', () => {
+    const same = toAdditionalServices(
+      [bag({ serviceId: '1' }), bag({ serviceId: '1', quantity: 2 })],
+      PRICED
+    );
+    expect(firstOf(same, '1')).toEqual({ chargeableCheckedBags: { id: '1', quantity: 3 } });
+    const other = toAdditionalServices(
+      [bag({ serviceId: '1', quantity: 2 }), bag({ serviceId: '2' })],
+      PRICED
+    );
+    expect(firstOf(other, '1')).toEqual({ chargeableCheckedBags: { id: '2', quantity: 1 } });
+    const anonymous = toAdditionalServices([bag({}), bag({})], PRICED);
+    expect(firstOf(anonymous, '1')).toEqual({ chargeableCheckedBags: { quantity: 2 } });
+    // Checked and cabin bags live side by side.
+    const both = toAdditionalServices(
+      [bag({ serviceId: '1' }), bag({ serviceId: '4', type: 'cabin_baggage' })],
+      PRICED
+    );
+    expect(firstOf(both, '1')).toEqual({
+      chargeableCheckedBags: { id: '1', quantity: 1 },
+      chargeableCabinBags: { id: '4', quantity: 1 },
+    });
+  });
+
+  it('floors odd quantities at one unit', () => {
+    const quantityOf = (quantity) =>
+      firstOf(toAdditionalServices([bag({ serviceId: '1', quantity })], PRICED), '1')
+        .chargeableCheckedBags.quantity;
+    expect([0, -2, 2.9, '3', undefined, 'many'].map(quantityOf)).toEqual([1, 1, 2, 3, 1, 1]);
+  });
+
+  it(
+    'writes the seat number in the schema spelling and sends nothing that is not one',
+    SLOW,
+    () => {
+      const seatOf = (detail, over = {}) =>
+        firstOf(toAdditionalServices([seat({ passengerId: '2', detail, ...over })], PRICED), '2');
+      expect(seatOf('12a')).toEqual({ chargeableSeat: { number: '12A' } });
+      expect(seatOf(' 12 a ')).toEqual({ chargeableSeat: { number: '12A' } });
+      expect(seatOf('012A')).toEqual({ chargeableSeat: { number: '12A' } });
+      expect(seatOf('Seat 7 c (window)')).toEqual({ chargeableSeat: { number: '7C' } });
+      expect(seatOf('window')).toBeUndefined();
+      expect(seatOf('row 12 exit')).toBeUndefined();
+      expect(seatOf(undefined)).toBeUndefined();
+      expect(seatOf('window', { serviceId: 'st_1' })).toEqual({ chargeableSeat: { id: 'st_1' } });
+      const out = toAdditionalServices(
+        [seat({ passengerId: '2', detail: 'Seat 33d', serviceId: 'st_9' })],
+        PRICED
+      );
+      expect(firstOf(out, '2')).toEqual({ chargeableSeat: { id: 'st_9', number: '33D' } });
+      expectValid(PRICING, 'FlightOffer', rfc(out));
+    }
+  );
+
+  it('gives a seat to one seated traveler only, never to a lap infant', () => {
+    const nobody = [
+      [undefined, undefined],
+      [undefined, undefined],
+      [undefined, undefined],
+      [undefined, undefined],
+    ];
+    // Four travelers and no passenger named: whose seat would it be?
+    expect(servicesOf(toAdditionalServices([seat({ detail: '12A' })], PRICED))).toEqual(nobody);
+    // Traveler 4 is the HELD_INFANT.
+    expect(
+      servicesOf(toAdditionalServices([seat({ detail: '12A', passengerId: '4' })], PRICED))
+    ).toEqual(nobody);
+    // An adult with a lap infant: the seat can only be the adult's.
+    const pair = {
+      ...PRICED,
+      travelerPricings: [PRICED.travelerPricings[0], PRICED.travelerPricings[3]],
+    };
+    expect(servicesOf(toAdditionalServices([seat({ detail: '12A' })], pair))).toEqual([
+      [{ chargeableSeat: { number: '12A' } }, undefined],
+      [undefined, undefined],
+    ]);
+  });
+
+  it('ignores a selection for a traveler, segment or slice the offer does not have', () => {
+    const out = toAdditionalServices(
+      [
+        bag({ serviceId: '1', passengerId: '9' }),
+        bag({ serviceId: '1', segmentId: 's1:1:99' }),
+        bag({ serviceId: '1', sliceId: 's1:1:5' }),
+        { id: 'x', serviceId: 'ins', type: 'insurance', quantity: 1 },
+        { id: 'y', serviceId: 'z', quantity: 1 },
+        null,
+      ],
+      PRICED
+    );
+    expect(servicesOf(out).flat()).toEqual(new Array(8).fill(undefined));
+  });
+
+  it(
+    'folds a bag the way its catalogue entry prices it, and a service only where it is sold',
+    SLOW,
+    () => {
+      // pricing.json: bag '2' = 1 × 15 KG for travelers 1–3 (not the infant); fast track on segment '2'.
+      const { catalog } = fromPricingResponse(pricingFx, { ctx: CTX });
+      const selections = [
+        { id: 'a', serviceId: '2', type: 'baggage', quantity: 1 },
+        { id: 'b', serviceId: 'other-services:3', type: 'fast_track', quantity: 1 },
+      ];
+      const before = snapshot([selections, catalog.services.map((s) => s.meta)]);
+      const out = toAdditionalServices(selections, PRICED, { services: catalog.services });
+      expect(snapshot([selections, catalog.services.map((s) => s.meta)])).toBe(before);
+      const wireBag = { id: '2', quantity: 1, weight: 15, weightUnit: 'KG' };
+      const sold = [
+        { chargeableCheckedBags: wireBag, otherServices: ['FAST_TRACK'] },
+        { chargeableCheckedBags: wireBag },
+      ];
+      expect(servicesOf(out)).toEqual([sold, sold, sold, [undefined, undefined]]);
+      expectValid(PRICING, 'FlightOffer', rfc(out));
+      // The catalogue itself is accepted too; without it the selection goes everywhere, bare.
+      expect(toAdditionalServices(selections, PRICED, { catalog })).toEqual(out);
+      expect(servicesOf(toAdditionalServices(selections, PRICED))[3]).toEqual([
+        { chargeableCheckedBags: { id: '2', quantity: 1 }, otherServices: ['FAST_TRACK'] },
+        { chargeableCheckedBags: { id: '2', quantity: 1 }, otherServices: ['FAST_TRACK'] },
+      ]);
+    }
+  );
+
+  it('multiplies the selected units by the pieces of the bag option', () => {
+    const services = [
+      {
+        id: '7',
+        type: 'baggage',
+        label: '2 bags',
+        price: INR('3000.00'),
+        scope: 'per_passenger',
+        meta: { quantity: 2 },
+      },
+      {
+        id: '8',
+        type: 'cabin_baggage',
+        label: '8 KG',
+        price: INR('500.00'),
+        scope: 'per_passenger',
+        meta: { weight: 18, weightUnit: 'lb' },
+      },
+    ];
+    const out = toAdditionalServices(
+      [bag({ serviceId: '7', quantity: 2 }), bag({ serviceId: '8', type: 'cabin_baggage' })],
+      PRICED,
+      { services }
+    );
+    expect(firstOf(out, '1')).toEqual({
+      chargeableCheckedBags: { id: '7', quantity: 4 },
+      chargeableCabinBags: { id: '8', quantity: 1, weight: 18, weightUnit: 'LB' },
+    });
+    // An entry of another kind under the same id is not this selection's service.
+    const mismatch = toAdditionalServices([bag({ serviceId: '8' })], PRICED, { services });
+    expect(firstOf(mismatch, '1')).toEqual({ chargeableCheckedBags: { id: '8', quantity: 1 } });
+  });
+
+  it('leaves out a service that belongs to another offer, by wire id and by SDK id', () => {
+    const selection = [bag({ serviceId: '1' })];
+    const folded = (offer, meta) =>
+      servicesOf(
+        toAdditionalServices(selection, offer, {
+          services: [
+            {
+              id: '1',
+              type: 'baggage',
+              label: 'Bag',
+              price: INR('1.00'),
+              scope: 'per_passenger',
+              meta,
+            },
+          ],
+        })
+      )[0][0];
+    expect(folded(PRICED, { offerId: '1' })).toEqual({
+      chargeableCheckedBags: { id: '1', quantity: 1 },
+    });
+    expect(folded(PRICED, { offerId: '2' })).toBeUndefined();
+    const offer = fromFlightOffer(PRICED, CTX);
+    expect(folded(offer, { offerId: '1', sdkOfferId: 's1:1' })).toBeDefined();
+    expect(folded(offer, { offerId: '1', sdkOfferId: 's2:1' })).toBeUndefined();
+    // A bare wire object has no SDK id to be told apart by.
+    expect(folded(PRICED, { offerId: '1', sdkOfferId: 's2:1' })).toBeDefined();
+  });
+
+  it('reads the example spelling fareDetailBySegment (C-35)', () => {
+    const misspelt = copy(PRICED);
+    for (const tp of misspelt.travelerPricings) {
+      tp.fareDetailBySegment = tp.fareDetailsBySegment;
+      delete tp.fareDetailsBySegment;
+    }
+    const out = toAdditionalServices([bag({ serviceId: '2', segmentId: '11' })], misspelt);
+    expect(out.travelerPricings[0].fareDetailBySegment.map((f) => f.additionalServices)).toEqual([
+      undefined,
+      { chargeableCheckedBags: { id: '2', quantity: 1 } },
+    ]);
+    expect(out.travelerPricings[1].fareDetailBySegment[0].additionalServices).toBeUndefined();
+  });
+});
+
+// ── review hardening: combined offers ───────────────────────────────────────────────────────────
+
+describe('combineOffers — merging', () => {
+  const request = toPricingRequest([OUT_2, IN_3]);
+  const [rawOut, rawIn] = request.body.data.flightOffers;
+  const ctx = { ...CTX, dictionaries: onewayOutFx.dictionaries };
+  const outOffer = fromFlightOffer(rawOut, ctx);
+  const inOffer = fromFlightOffer(rawIn, ctx);
+  const withConditions = (offer, conditions) => ({ ...offer, conditions });
+  const bare = (offer) => {
+    const out = { ...offer };
+    delete out.raw;
+    return out;
+  };
+
+  it('does not repeat the session in ids that already are SDK ids', () => {
+    expect(combineOffers([outOffer, inOffer], { ...CTX, ids: ['s1:2', 's1:3'] }).id).toBe('s1:2+3');
+    expect(combineOffers([outOffer, inOffer], { ...CTX, ids: ['2', 3] }).id).toBe('s1:2+3');
+    // Ids of another session are kept whole; a list of the wrong length is ignored.
+    expect(combineOffers([outOffer, inOffer], { ...CTX, ids: ['s7:2', '3'] }).id).toBe('s1:s7:2+3');
+    expect(combineOffers([outOffer, inOffer], { ...CTX, ids: ['2'] }).id).toBe('s1:1+2');
+    // Offers without a raw payload are named by their own ids, unscoped.
+    expect(combineOffers([bare(outOffer), bare(inOffer)], CTX).id).toBe('s1:1+2');
+    expect(combineOffers([bare(outOffer), bare(inOffer)]).id).toBe('1+2');
+  });
+
+  it('flattens an offer that is already combined', () => {
+    const pair = combineOffers([outOffer, inOffer], CTX);
+    const third = fromFlightOffer({ ...rawOut, id: '7' }, ctx);
+    const triple = combineOffers([pair, third], CTX);
+    expect(triple.id).toBe('s1:1+2+7');
+    expect(triple.raw).toEqual([rawOut, rawIn, { ...rawOut, id: '7' }]);
+    expect(triple.slices).toHaveLength(3);
+    expect(triple.tickets.map((t) => t.id)).toEqual(['s1:1:t1', 's1:2:t1', 's1:7:t1']);
+    expect(triple.price.total).toEqual(INR('48039.30'));
+  });
+
+  it('never mutates the offers it combines', () => {
+    const before = snapshot([outOffer, inOffer]);
+    const combined = combineOffers([outOffer, inOffer], CTX);
+    combined.passengers[0].travelerIds.push('99');
+    combined.passengers[0].unit.total.amount = '0';
+    expect(snapshot([outOffer, inOffer])).toBe(before);
+  });
+
+  it('counts unknown conditions as restrictive and keeps a yes only when every offer says so', () => {
+    const flexible = { refundable: true, changeable: true, holdAllowed: true };
+    expect(
+      combineOffers([withConditions(outOffer, flexible), withConditions(inOffer, flexible)], CTX)
+        .conditions
+    ).toEqual(flexible);
+    expect(
+      combineOffers([withConditions(outOffer, flexible), withConditions(inOffer, undefined)], CTX)
+        .conditions
+    ).toEqual({ refundable: false, changeable: false, holdAllowed: true });
+    expect(
+      combineOffers(
+        [
+          withConditions(outOffer, { refundable: 'partial', changeable: true }),
+          withConditions(inOffer, { refundable: true, changeable: true, holdAllowed: false }),
+        ],
+        CTX
+      ).conditions
+    ).toEqual({ refundable: 'partial', changeable: true, holdAllowed: false });
+    // Penalties in different currencies cannot be ranked: the first one stands.
+    expect(
+      combineOffers(
+        [
+          withConditions(outOffer, { ...flexible, changePenalty: INR('100.00') }),
+          withConditions(inOffer, {
+            ...flexible,
+            changePenalty: { amount: '50.00', currency: 'EUR' },
+          }),
+        ],
+        CTX
+      ).conditions.changePenalty
+    ).toEqual(INR('100.00'));
+  });
+
+  it('orders deadlines by instant when they state their offset, by text otherwise', () => {
+    // 23:30 at +05:30 is 18:00Z, before 20:00Z — although it sorts after it as text.
+    const early = '2027-10-20T23:30:00+05:30';
+    const late = '2027-10-20T20:00:00Z';
+    const combined = combineOffers(
+      [
+        {
+          ...withConditions(outOffer, { refundable: true, changeable: true, voidUntil: late }),
+          expiresAt: late,
+        },
+        {
+          ...withConditions(inOffer, { refundable: true, changeable: true, voidUntil: early }),
+          expiresAt: early,
+        },
+      ],
+      CTX
+    );
+    expect(combined.expiresAt).toBe(early);
+    expect(combined.conditions.voidUntil).toBe(early);
+    const local = combineOffers(
+      [
+        { ...outOffer, expiresAt: '2027-10-20T23:30:00', lastTicketingDate: '2027-10-21' },
+        { ...inOffer, expiresAt: '2027-10-20T20:00:00', lastTicketingDate: '2027-10-20' },
+      ],
+      CTX
+    );
+    expect(local.expiresAt).toBe('2027-10-20T20:00:00');
+    expect(local.lastTicketingDate).toBe('2027-10-20');
+  });
+
+  it('sums emissions only when every offer states them', () => {
+    const emissions = (a, b) =>
+      combineOffers(
+        [
+          { ...outOffer, emissionsKg: a },
+          { ...inOffer, emissionsKg: b },
+        ],
+        CTX
+      ).emissionsKg;
+    expect(emissions(95.3, 104.9)).toBe(200.2);
+    expect(emissions(95.3, undefined)).toBeUndefined();
+    expect(emissions(undefined, undefined)).toBeUndefined();
+  });
+
+  it('merges passenger groups by type and sums every price member', () => {
+    const unit = (total) => ({
+      total: INR(total),
+      base: INR(total),
+      taxes: INR('0.00'),
+      fees: INR('0.00'),
+      perPax: INR(total),
+    });
+    const a = {
+      ...outOffer,
+      price: {
+        ...outOffer.price,
+        discounts: INR('10.00'),
+        ancillaries: INR('5.00'),
+        billing: { amount: '100.00', currency: 'EUR' },
+      },
+      passengers: [
+        {
+          type: 'ADT',
+          count: 2,
+          unit: unit('100.00'),
+          fareOption: 'STANDARD',
+          travelerIds: ['1', '2'],
+        },
+      ],
+    };
+    const b = {
+      ...inOffer,
+      price: {
+        ...inOffer.price,
+        ancillaries: INR('7.50'),
+        billing: { amount: '80.00', currency: 'EUR' },
+      },
+      passengers: [
+        { type: 'ADT', count: 1, unit: unit('50.00'), travelerIds: ['2', '5'] },
+        { type: 'CHD', count: 1, unit: unit('30.00') },
+      ],
+    };
+    const combined = combineOffers([a, b], CTX);
+    expect(combined.passengers).toEqual([
+      {
+        type: 'ADT',
+        count: 2,
+        unit: unit('150.00'),
+        fareOption: 'STANDARD',
+        travelerIds: ['1', '2', '5'],
+      },
+      { type: 'CHD', count: 1, unit: unit('30.00') },
+    ]);
+    expect(combined.price.discounts).toEqual(INR('10.00'));
+    expect(combined.price.ancillaries).toEqual(INR('12.50'));
+    expect(combined.price.billing).toEqual({ amount: '180.00', currency: 'EUR' });
+    expect(combined.price.perPax.amount).toBe(
+      (Number(outOffer.price.perPax.amount) + Number(inOffer.price.perPax.amount)).toFixed(2)
+    );
+    // Billing figures in different currencies are not added up.
+    const usd = { ...b, price: { ...b.price, billing: { amount: '90.00', currency: 'USD' } } };
+    expect(combineOffers([a, usd], CTX).price.billing).toBeUndefined();
+  });
+
+  it('compares currencies whatever their letter case and refuses an unpriced offer', () => {
+    const lower = {
+      ...inOffer,
+      price: { ...inOffer.price, total: { ...inOffer.price.total, currency: 'inr' } },
+    };
+    expect(combineOffers([outOffer, lower], CTX).price.total).toEqual(INR('32451.45'));
+    let error;
+    try {
+      combineOffers([outOffer, { ...inOffer, price: undefined }], CTX);
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error.issues[0]).toMatchObject({
+      path: 'offers[1].price.total.currency',
+      code: 'currency_mismatch',
+      params: { expected: 'INR', actual: '' },
+    });
+  });
+});
+
+describe('fromPricingResponse — chargeable bags already on the offer', () => {
+  it('prices the bag rule from the bag option it names in included.bags', () => {
+    const before = snapshot(pricingFx);
+    const result = fromPricingResponse(pricingFx, { ctx: CTX });
+    const itemOf = (offer, paxType, segmentId) =>
+      offer.baggage.items.find((i) => i.paxType === paxType && i.segmentId === segmentId);
+    // Travelers 1–3 carry bag option '1' (10 KG, INR 1500) on both segments; the infant carries none.
+    const adult = itemOf(result.offers[0], 'ADT', 's1:1:11');
+    expect(adult.checked).toEqual([
+      { included: true, weightKg: 15 },
+      { included: false, weightKg: 10, price: INR('1500.00') },
+    ]);
+    expect(itemOf(result.offers[0], 'CHD', 's1:1:2').checked[1].price).toEqual(INR('1500.00'));
+    expect(itemOf(result.offers[0], 'INF', 's1:1:2').checked).toEqual([
+      { included: true, weightKg: 15 },
+    ]);
+    // The price is the rule's own object, and nothing of the envelope moved.
+    expect(adult.checked[1].price).not.toBe(result.catalog.services[0].price);
+    expect(snapshot(pricingFx)).toBe(before);
+    // Without `included` there is no option to read a price from.
+    const bare = fromPricingResponse(pricingFx.data, { ctx: CTX });
+    expect(itemOf(bare.offers[0], 'ADT', 's1:1:11').checked[1]).toEqual({
+      included: false,
+      weightKg: 10,
+    });
+  });
+
+  it('follows the restored segment ids of a renumbered request', () => {
+    const carrying = toAdditionalServices(
+      [{ id: 'sel', serviceId: '2', type: 'baggage', passengerId: '1', quantity: 1 }],
+      IN_2
+    );
+    const request = toPricingRequest([OUT_3, carrying]);
+    const body = {
+      data: { flightOffers: copy(request.body.data.flightOffers) },
+      included: {
+        bags: {
+          2: {
+            quantity: 1,
+            name: 'CHECKED_BAG',
+            price: { amount: '1700.00', currencyCode: 'INR' },
+            bookableByItinerary: true,
+            segmentIds: ['3'],
+            travelerIds: ['1'],
+          },
+        },
+      },
+    };
+    const { offers } = fromPricingResponse(body, { ctx: CTX, map: request.map });
+    const adult = offers[1].baggage.items.find((i) => i.paxType === 'ADT');
+    expect(adult.segmentId).toBe('s1:2:2');
+    expect(adult.checked.find((rule) => rule.included === false)).toEqual({
+      included: false,
+      quantity: 1,
+      price: INR('1700.00'),
+    });
+    expect(offers[0].baggage.items.every((i) => i.checked.every((rule) => rule.included))).toBe(
+      true
+    );
   });
 });

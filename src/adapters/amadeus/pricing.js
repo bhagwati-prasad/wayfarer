@@ -14,8 +14,11 @@
  * never merges them). Pure functions only: no I/O, no state, no timers, no DOM, no logging; inputs are
  * never mutated; every converted object keeps the untouched wire payload on `raw`; ids are scoped with
  * `common.scopeId`; places come from the optional `places` lookup or partial `Place`s built from
- * `dictionaries.locations` (C‑19). The only errors constructed are `ValidationError`s for a request that
- * cannot be built (no offer, more than six) and for offers that cannot be combined (mixed currencies).
+ * `dictionaries.locations` (C‑19). A multi‑offer request renumbers offer and segment ids; handing its
+ * `map` back to `fromPricingResponse` restores the ids the offers had before, so priced offers keep the
+ * SDK ids of the offers they replace (C‑3). The only errors constructed are `ValidationError`s for a
+ * request that cannot be built (no offer, more than six, an `Offer` without its raw `FlightOffer`) and
+ * for offers that cannot be combined (mixed currencies).
  */
 
 import { ValidationError } from '../../errors/index.js';
@@ -66,14 +69,21 @@ import { fromFlightOffer } from './search.js';
  * Conversion context handed to every `from*` function here and through to `fromFlightOffer`: the search
  * session the ids are scoped under, the response `dictionaries`, the optional `Place` hydration source
  * and, for the catalogue builders, the raw offers / traveler pricings the services refer to.
- * `ids` lets `combineOffers` name the combined offer after the original slice offer ids.
+ * `ids` lets `combineOffers` name the combined offer after the original slice offer ids; `map` (the
+ * renumbering map `toPricingRequest` returned) makes the catalogue builders report offer and segment
+ * ids as they were before the request renumbered them.
  * @typedef {Object} ConversionContext
  * @property {string} [sessionId]
+ * @property {string[]} [sessionIds]  Session id per offer, in the order of the response — fan‑out mode,
+ *   where every slice was searched under its own session (C‑8); `sessionId` covers the gaps
  * @property {Dictionaries} [dictionaries]
  * @property {PlacesLookup} [places]
  * @property {Record<string, unknown>[]} [rawOffers]  Raw `FlightOffer`s the services / ids belong to
+ *   (as the response carries them)
  * @property {Record<string, unknown>[]} [travelerPricings]  `travelerPricings[]` across those offers
- * @property {(string|number)[]} [ids]  Wire ids to join with `'+'` for a combined offer
+ * @property {(string|number)[]} [ids]  Wire ids (or SDK ids of this session) to join with `'+'` for a
+ *   combined offer
+ * @property {RenumberResult['map']} [map]  Renumbering map of the request the response answers
  */
 
 /**
@@ -94,6 +104,8 @@ import { fromFlightOffer } from './search.js';
  * @property {(string)[]|string} [include]  Sub‑resources: `bags`, `other-services`,
  *   `detailed-fare-rules`, `credit-card-fees` (SDK aliases accepted; csv string accepted)
  * @property {boolean} [forceClass=true]  Price the booking classes as given (C‑21)
+ * @property {(dialCode: string) => string|undefined} [countryFor]  Dial code → ISO alpha‑2, for the
+ *   emergency contact of SDK travelers (see `toTravelers`)
  */
 
 /**
@@ -107,13 +119,31 @@ import { fromFlightOffer } from './search.js';
  */
 
 /**
- * Card fee of `included['credit-card-fees']`.
+ * Card fee of `included['credit-card-fees']`. `offerId` is the SDK id of the offer the fee applies to
+ * (scoped under the context's `sessionId`; the wire `flightOfferId` without one).
  * @typedef {{ id: string, brand: string, amount: Money, offerId?: string, raw: Record<string, unknown> }} CardFee
  */
 
 /**
- * One detailed fare rule text (`FareRules.raw[]` entry plus its locators).
- * @typedef {{ title: string, text: string, fareBasis?: string, segmentId?: string, category?: string }} FareRuleText
+ * One detailed fare rule text (`FareRules.raw[]` entry plus its locators). `segmentId` is the wire
+ * segment id (restored through the renumbering map when the context has one); `offerId` the SDK id of
+ * the offer that segment belongs to, when the context knows the offers.
+ * @typedef {{ title: string, text: string, fareBasis?: string, segmentId?: string, offerId?: string, category?: string }} FareRuleText
+ */
+
+/**
+ * One difference `fromPricingResponse` found between a previous offer and its priced version (C‑21):
+ * `reason` as in `changeReasons`, the SDK id and position of the priced offer, the traveler (wire
+ * `travelerId` = slot id) and SDK segment id when the difference is that specific, and both values —
+ * `Money` for totals, the booking class / brand code for fares; a side that does not exist is left out.
+ * @typedef {Object} PricingChange
+ * @property {'grandTotal'|'currency'|'travelerTotal'|'class'|'brandedFare'} reason
+ * @property {number} offerIndex
+ * @property {string} [offerId]
+ * @property {string} [travelerId]
+ * @property {string} [segmentId]
+ * @property {Money|string} [from]
+ * @property {Money|string} [to]
  */
 
 /**
@@ -125,6 +155,7 @@ import { fromFlightOffer } from './search.js';
  * @property {Money} [from]  Previous grand total (sum over offers), when `previous` was given
  * @property {Money} [to]  New grand total (sum over offers)
  * @property {string[]} changeReasons  What moved: `grandTotal`, `currency`, `travelerTotal`, `class`, `brandedFare`, `warning`
+ * @property {PricingChange[]} changes  Every single difference behind `changeReasons` (empty without `previous`)
  * @property {TravelerRequirements} requirements
  * @property {AncillaryCatalog} catalog  Services seeded from `included.bags` / `included['other-services']`
  * @property {CardFee[]} cardFees
@@ -137,6 +168,7 @@ import { fromFlightOffer } from './search.js';
 // ── small helpers ───────────────────────────────────────────────────────────────────────────────
 
 const MAX_OFFERS = 6;
+const MAX_PAYMENTS = 6;
 const WIRE_TYPE = 'flight-offers-pricing';
 
 /** @param {unknown} v @returns {v is Record<string, any>} */
@@ -202,13 +234,37 @@ function titleize(code) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-/** Latin‑only text for GDS name / city fields (`[a-zA-Z -]`): diacritics stripped, the rest spaced. */
+/** Latin letters that NFKD does not decompose → their customary ASCII spelling. */
+const LATIN_SPELLINGS = Object.freeze({
+  'ß': 'ss',
+  'æ': 'ae',
+  'Æ': 'AE',
+  'ø': 'o',
+  'Ø': 'O',
+  'œ': 'oe',
+  'Œ': 'OE',
+  'đ': 'd',
+  'Đ': 'D',
+  'ð': 'd',
+  'Ð': 'D',
+  'þ': 'th',
+  'Þ': 'Th',
+  'ł': 'l',
+  'Ł': 'L',
+  'ı': 'i',
+});
+
+/**
+ * Latin‑only text for GDS name / city fields (`[a-zA-Z -]`): diacritics stripped (`é` → `e`), the
+ * letters without a decomposition spelt out (`ß` → `ss`, `ø` → `o`), anything else spaced.
+ */
 function latin(text, max) {
   const value = str(text);
   if (!value) return undefined;
   const ascii = value
     .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^ -~]/g, (ch) => own(LATIN_SPELLINGS, ch) ?? ' ')
     .replace(/[^a-zA-Z -]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -233,9 +289,33 @@ function digits(v) {
  * reaches the two‑character minimum (C‑25).
  */
 function callingCode(v) {
-  const d = digits(v);
+  // Leading zeros are an international access prefix (`0091`), never part of a calling code.
+  const d = digits(v)?.replace(/^0+/, '');
   if (!d) return undefined;
   return d.length === 1 ? `+${d}` : d.slice(0, 5);
+}
+
+/**
+ * Digits of a phone number for Amadeus `Phone.number` (`[0-9]{1,15}`, C‑25). A number written in
+ * international form (`+91 98765 43210`, `0091…`) that repeats the calling code given next to it loses
+ * that prefix, so the code is not sent twice; anything else is the digits as written.
+ */
+function nationalNumber(v, code) {
+  const text = str(v);
+  const all = digits(text);
+  if (!all) return undefined;
+  const cc = digits(code);
+  const international = /^\s*\(?\s*(\+|00)/.exec(text ?? '');
+  if (cc && international) {
+    const rest = international[1] === '+' ? all : all.slice(2);
+    if (rest.length > cc.length && rest.startsWith(cc)) return rest.slice(cc.length);
+  }
+  return all;
+}
+
+/** True for something shaped like a wire `FlightOffer` (as opposed to an SDK `Offer`). */
+function isWireOffer(v) {
+  return isObject(v) && (Array.isArray(v.itineraries) || Array.isArray(v.travelerPricings));
 }
 
 /** Raw `FlightOffer` out of an `Offer` (`.raw`) or a wire object. */
@@ -245,10 +325,17 @@ function rawOf(offer) {
   return offer;
 }
 
-/** Raw `FlightOffer[]` out of an array (or one) of raw offers / `Offer`s. */
+/**
+ * Raw `FlightOffer[]` out of an array (or one) of raw offers / `Offer`s. A combined `Offer`
+ * (`combineOffers`: its `raw` is the array of the offers it was made of) expands to all of them.
+ */
 function rawOffersOf(input) {
   const list = Array.isArray(input) ? input : input ? [input] : [];
-  return list.map(rawOf).filter(isObject);
+  return list
+    .flatMap((entry) =>
+      isObject(entry) && Array.isArray(entry.raw) ? entry.raw.map(rawOf) : [rawOf(entry)]
+    )
+    .filter(isObject);
 }
 
 /** Segments of a raw offer in itinerary order, each with its itinerary index. */
@@ -272,6 +359,89 @@ function grandTotalOf(raw) {
   return toMoney(price.grandTotal ?? price.total, price);
 }
 
+/** Currency a raw offer is priced in (`price.currency`, upper‑cased), else `undefined`. */
+function offerCurrency(raw) {
+  const price = isObject(raw?.price) ? raw.price : {};
+  const code = str(price.currency);
+  return code && /^[A-Za-z]{3}$/.test(code) ? code.toUpperCase() : undefined;
+}
+
+// ── renumbering map (C‑3) ───────────────────────────────────────────────────────────────────────
+
+/**
+ * The renumbering map out of what a caller hands over: the `map` itself (`{ offers, segments,
+ * byIndex }`) or the object that carries it (a `PricingRequest`, a `RenumberResult`).
+ * @param {unknown} v
+ * @returns {RenumberResult['map']|undefined}
+ */
+function mapOf(v) {
+  if (!isObject(v)) return undefined;
+  if (isObject(v.map) && isObject(v.map.offers)) return v.map;
+  return isObject(v.offers) && isObject(v.segments) ? /** @type {any} */ (v) : undefined;
+}
+
+/** Id an offer of the response carried before the request renumbered it (its own without a map). */
+function originalOfferId(id, map) {
+  const text = str(id);
+  if (text === undefined || !map) return text;
+  const entry = own(map.offers, text);
+  return (isObject(entry) ? str(entry.id) : undefined) ?? text;
+}
+
+/**
+ * Id a segment of the response carried before the request renumbered it. `offerId` (the id the owning
+ * offer has in the response) guards against an entry that belongs to another offer.
+ */
+function originalSegmentId(segmentId, offerId, map) {
+  const text = str(segmentId);
+  if (text === undefined || !map) return text;
+  const entry = own(map.segments, text);
+  if (!isObject(entry)) return text;
+  if (offerId !== undefined && str(entry.offerId) !== str(offerId)) return text;
+  return str(entry.id) ?? text;
+}
+
+/**
+ * A priced `FlightOffer` with the ids of the request input restored through the renumbering map
+ * (C‑3): the offer id, the segment ids and every reference to them (`fareDetailsBySegment[].segmentId`,
+ * `fareRules.rules[].applicability.segmentIds`). The very same object when nothing changes, a deep
+ * copy otherwise — the wire payload is never mutated.
+ */
+function restoreOffer(fo, map) {
+  if (!map) return fo;
+  const responseId = str(fo.id);
+  const offerId = originalOfferId(responseId, map);
+  /** @type {Map<string, string>} */
+  const renamed = new Map();
+  for (const { segment } of rawSegments(fo)) {
+    const id = str(segment.id);
+    if (id === undefined || renamed.has(id)) continue;
+    const original = originalSegmentId(id, responseId, map);
+    if (original !== undefined && original !== id) renamed.set(id, original);
+  }
+  if (offerId === responseId && renamed.size === 0) return fo;
+  const offer = /** @type {Record<string, any>} */ (clone(fo));
+  if (offerId !== undefined) offer.id = offerId;
+  const rename = (v) => renamed.get(String(v)) ?? v;
+  for (const { segment } of rawSegments(offer)) {
+    if (segment.id !== undefined && segment.id !== null) segment.id = rename(segment.id);
+  }
+  for (const tp of objects(offer.travelerPricings)) {
+    for (const detail of fareDetails(tp)) {
+      if (detail.segmentId !== undefined && detail.segmentId !== null) {
+        detail.segmentId = rename(detail.segmentId);
+      }
+    }
+  }
+  for (const rule of objects(isObject(offer.fareRules) ? offer.fareRules.rules : undefined)) {
+    const applicability = rule.applicability;
+    if (isObject(applicability) && Array.isArray(applicability.segmentIds)) {
+      applicability.segmentIds = applicability.segmentIds.map(rename);
+    }
+  }
+  return offer;
+}
+
 /** `Money` equality by value and currency (`'1.0'` equals `'1.00'`); `undefined`s compare by presence. */
 function sameMoney(a, b) {
   if (!a || !b) return !a && !b;
@@ -291,6 +461,15 @@ function sumMoney(list) {
     total = total ? addMoney(total, m) : { amount: m.amount, currency: m.currency };
   }
   return total;
+}
+
+/**
+ * Session the offer at `index` is scoped under: its own (`ctx.sessionIds`, fan‑out mode), else
+ * `ctx.sessionId`.
+ */
+function sessionOf(ctx, index) {
+  const mine = Array.isArray(ctx.sessionIds) ? str(ctx.sessionIds[index]) : undefined;
+  return mine ?? ctx.sessionId;
 }
 
 /** `PaxType` of a raw `travelerPricings[]` entry. */
@@ -382,8 +561,8 @@ function toBrand(v) {
 }
 
 /**
- * `payments[]` of the body: brand mapped, `binNumber` as the integer the schema declares (first six
- * digits), `flightOfferIds` translated through the renumbering map (defaults to every offer).
+ * `payments[]` of the body (at most six): brand mapped, `binNumber` as the integer the schema declares
+ * (first six digits), `flightOfferIds` translated through the renumbering map (defaults to every offer).
  */
 function toPayments(payments, map, offerIds) {
   /** @type {Record<string, unknown>[]} */
@@ -393,28 +572,38 @@ function toPayments(payments, map, offerIds) {
     put(entry, 'brand', toBrand(p.brand));
     const bin = digits(p.binNumber ?? p.bin);
     if (bin && bin.length >= 6) entry.binNumber = Number(bin.slice(0, 6));
-    const ids = Array.isArray(p.flightOfferIds)
-      ? uniq(
-          p.flightOfferIds
-            .map((id) => translateOfferId(id, map, offerIds))
-            .filter((id) => id !== undefined)
-        )
-      : offerIds;
+    // A bare id is a list of one (the spec's own example writes `flightOfferIds: "1"`, C‑35).
+    const named = p.flightOfferIds === undefined || p.flightOfferIds === null ? undefined : p.flightOfferIds;
+    const ids =
+      named === undefined
+        ? offerIds
+        : uniq((Array.isArray(named) ? named : [named]).flatMap((id) => translateOfferId(id, map)));
+    // Without a brand or a BIN there is no card to quote a fee for.
+    if (entry.brand === undefined && entry.binNumber === undefined) continue;
     if (ids.length) entry.flightOfferIds = ids;
-    if (Object.keys(entry).length) out.push(entry);
+    out.push(entry);
   }
-  return out;
+  return out.slice(0, MAX_PAYMENTS);
 }
 
-/** An input / SDK offer id → the id it carries in the request body (via the renumbering map). */
-function translateOfferId(id, map, offerIds) {
-  const wire = tail(unscopeId(id).id ?? id);
-  if (wire === undefined) return undefined;
-  if (offerIds.includes(wire)) return wire;
-  for (const [newId, entry] of Object.entries(map.offers)) {
-    if (entry.id === wire) return newId;
+/**
+ * An offer id as the caller knows it — the wire id of an input offer, its SDK id (`"<session>:<id>"`)
+ * or the id of a combined offer (`"<session>:<a>+<b>"`) — → the id(s) those offers carry in the request
+ * body. The ids of the input win over the renumbered ones: after renumbering `'2'` names the offer that
+ * was `'2'` when it came in, not the one that happens to be second in the body. An id nothing matches
+ * passes through for the backend to judge.
+ */
+function translateOfferId(id, map) {
+  const wire = tail(id);
+  if (wire === undefined || wire === '') return [];
+  const renumbered = Object.entries(map.offers)
+    .filter(([, entry]) => isObject(entry) && str(entry.id) === wire)
+    .map(([newId]) => newId);
+  if (renumbered.length) return renumbered;
+  if (wire.includes('+')) {
+    return wire.split('+').flatMap((part) => translateOfferId(part, map));
   }
-  return wire;
+  return [wire];
 }
 
 /** True when offer ids and segment ids are already unique across the offers (no renumbering needed). */
@@ -461,23 +650,54 @@ function isSdkTravelers(list) {
 }
 
 /**
+ * Position of the first entry that is an SDK `Offer` whose raw `FlightOffer` is missing or unusable
+ * (pricing needs the whole wire object, C‑3), else `-1`. Bare wire‑like objects are not judged here.
+ */
+function rawlessIndex(input) {
+  const list = Array.isArray(input) ? input : input ? [input] : [];
+  return list.findIndex((entry) => {
+    if (!isObject(entry)) return false;
+    if (Array.isArray(entry.raw)) return entry.raw.length === 0 || !entry.raw.every(isWireOffer);
+    if (isWireOffer(rawOf(entry))) return false;
+    return Array.isArray(entry.slices) || entry.raw !== undefined;
+  });
+}
+
+/**
  * Build the `POST /v1/shopping/flight-offers/pricing` request (§2.3 `offers.reprice` / `offers.combine`,
  * §2.4): `{ body: { data: { type: 'flight-offers-pricing', flightOffers, travelers?, payments?,
  * additionalInformation: { fareRules } } }, query: { forceClass, include? }, map }`. `rawOffers` are raw
- * `FlightOffer`s or `Offer`s (their `raw` is used), one or up to six. Several offers — or offers whose
- * ids collide — are renumbered with `renumberOffers` (offers `'1'..'n'`, segments unique across the body,
- * `fareDetailsBySegment[].segmentId` remapped, C‑3 / C‑8) and `map` says how; a single offer with unique
- * ids is sent as it is (deep copy, identity `map`) so its SDK ids survive the round trip. `travelers`
- * may be SDK `Traveler`s (converted through `toTravelers` with `contact` / `slots`) or Amadeus ones.
- * `payments` add `include=credit-card-fees` automatically. The request `type` is `'flight-offers-pricing'`
- * (C‑21). `forceClass` defaults to `true` (a fare has been chosen); `fareRules` to `true`.
+ * `FlightOffer`s or `Offer`s (their `raw` is used; a combined `Offer` expands to the offers it was made
+ * of), one or up to six. Several offers — or offers whose ids collide — are renumbered with
+ * `renumberOffers` (offers `'1'..'n'`, segments unique across the body,
+ * `fareDetailsBySegment[].segmentId` remapped, C‑3 / C‑8) and `map` says how — hand it to
+ * `fromPricingResponse` to get the priced offers back under the ids they had; a single offer with unique
+ * ids is sent as it is (deep copy, identity `map`) so its SDK ids survive the round trip. Ancillaries
+ * are folded in beforehand with `toAdditionalServices` (while the offers still carry their own ids).
+ * `travelers` may be SDK `Traveler`s (converted through `toTravelers` with `contact` / `slots`, limited
+ * to the pricing gender enum MALE | FEMALE, C‑24) or Amadeus ones (sent as given). `payments` (at most
+ * six; `flightOfferIds` name input offers by wire or SDK id and default to all) add
+ * `include=credit-card-fees` automatically. The request `type` is `'flight-offers-pricing'` (C‑21).
+ * `forceClass` defaults to `true` (a fare has been chosen); `fareRules` to `true`.
  * @param {Record<string, unknown>[]|Record<string, unknown>|Offer[]|Offer} rawOffers
  * @param {PricingRequestOptions} [options]
  * @returns {PricingRequest}
- * @throws {ValidationError} when no offer is given or more than six
+ * @throws {ValidationError} when no offer is given, more than six, or an `Offer` has no raw `FlightOffer`
  */
 export function toPricingRequest(rawOffers, options = {}) {
   const o = isObject(options) ? options : {};
+  const rawless = rawlessIndex(rawOffers);
+  if (rawless >= 0) {
+    throw new ValidationError('An offer can only be priced from its raw flight offer', {
+      issues: [
+        {
+          path: `offers[${rawless}].raw`,
+          code: 'raw_missing',
+          message: 'the offer does not carry the provider flight offer it was built from',
+        },
+      ],
+    });
+  }
   const offers = rawOffersOf(rawOffers);
   if (offers.length === 0) {
     throw new ValidationError('At least one flight offer is required to price', {
@@ -504,7 +724,10 @@ export function toPricingRequest(rawOffers, options = {}) {
 
   const travelerInput = objects(o.travelers);
   const travelers = isSdkTravelers(travelerInput)
-    ? toTravelers(/** @type {Traveler[]} */ (travelerInput), o.contact, o.slots)
+    ? toTravelers(/** @type {Traveler[]} */ (travelerInput), o.contact, o.slots, {
+        target: 'pricing',
+        countryFor: typeof o.countryFor === 'function' ? o.countryFor : undefined,
+      })
     : travelerInput.map((t) => clone(t));
   if (travelers.length) data.travelers = travelers;
 
@@ -575,7 +798,7 @@ export function fromIdentityDocument(doc) {
   if (!isObject(doc)) return undefined;
   const wireType = str(doc.documentType);
   const mapped = wireType ? fromWire(DOCUMENT_TYPE, wireType) : undefined;
-  const type = mapped && mapped !== wireType ? mapped : 'other';
+  const type = mapped !== undefined && own(DOCUMENT_TYPE.toWire, mapped) !== undefined ? mapped : 'other';
   /** @type {TravelDocument & { raw: Record<string, unknown> }} */
   const out = {
     type: /** @type {TravelDocument['type']} */ (type),
@@ -597,11 +820,12 @@ export function fromIdentityDocument(doc) {
 /** SDK `Phone` → Amadeus `Phone` (digits only, C‑25); `undefined` without a number. */
 function toPhone(phone) {
   if (!isObject(phone)) return undefined;
-  const number = digits(phone.number)?.slice(0, 15);
+  const code = callingCode(phone.countryCode);
+  const number = nationalNumber(phone.number, code)?.slice(0, 15);
   if (!number) return undefined;
   /** @type {Record<string, unknown>} */
   const out = { deviceType: own(PHONE_TYPES, str(phone.type)?.toLowerCase()) ?? 'MOBILE' };
-  put(out, 'countryCallingCode', callingCode(phone.countryCode));
+  put(out, 'countryCallingCode', code);
   out.number = number;
   return out;
 }
@@ -632,11 +856,21 @@ function toName(t) {
   return Object.keys(out).length ? out : undefined;
 }
 
-/** `Traveler.gender` (+ `genderDetail`) → `StakeholderGender` (C‑24). */
-function toGender(t) {
+/** `StakeholderGender` of Create Orders / order management, and the narrower pricing enum (C‑24). */
+const ORDER_GENDERS = new Set(['MALE', 'FEMALE', 'UNSPECIFIED', 'UNDISCLOSED']);
+const PRICING_GENDERS = new Set(['MALE', 'FEMALE']);
+
+/**
+ * `Traveler.gender` (+ `genderDetail`) → `StakeholderGender` (C‑24). Only values of the target enum are
+ * produced: the pricing `Traveler` knows MALE | FEMALE, so `X` is left out of a pricing body (the gender
+ * is then simply not transmitted) while orders get UNSPECIFIED / UNDISCLOSED; anything else is dropped.
+ */
+function toGender(t, pricing) {
+  const gender = str(t.gender);
   const detail = str(t.genderDetail)?.toLowerCase();
-  if (str(t.gender) === 'X' && detail === 'undisclosed') return 'UNDISCLOSED';
-  return toWire(GENDER, str(t.gender));
+  const wire =
+    gender?.toUpperCase() === 'X' && detail === 'undisclosed' ? 'UNDISCLOSED' : toWire(GENDER, gender);
+  return wire !== undefined && (pricing ? PRICING_GENDERS : ORDER_GENDERS).has(wire) ? wire : undefined;
 }
 
 /** Documents of an SDK traveler, KTN / redress included (C‑24). */
@@ -644,10 +878,13 @@ function toDocuments(t) {
   const out = objects(t.documents)
     .map((doc) => toIdentityDocument(doc, { nationality: str(t.nationality) }))
     .filter((doc) => doc !== undefined);
-  const ktn = str(t.knownTravelerNumber);
-  if (ktn) out.push({ documentType: 'KNOWN_TRAVELER', number: ktn, holder: true });
-  const redress = str(t.redressNumber);
-  if (redress) out.push({ documentType: 'REDRESS', number: redress, holder: true });
+  // A number already listed among the documents is not sent twice.
+  const add = (documentType, number) => {
+    if (!number || out.some((doc) => doc.documentType === documentType && doc.number === number)) return;
+    out.push({ documentType, number, holder: true });
+  };
+  add('KNOWN_TRAVELER', str(t.knownTravelerNumber));
+  add('REDRESS', str(t.redressNumber));
   return out;
 }
 
@@ -715,67 +952,108 @@ function leadIndex(travelers) {
 }
 
 /**
- * Wire id of a traveler: its `slotId`, the slot that names it, the first free slot of its type, the
- * first free slot, else its position.
+ * Wire ids of the travelers, by decreasing strength of the claim so that an explicit assignment is
+ * never taken by a traveler listed earlier: declared `slotId`s first, then the slots that name a
+ * traveler (`slot.travelerId === traveler.id`), then — in list order — the first free slot of the
+ * traveler's type, the first free slot, and finally the position (`'1'..`, skipping ids in use).
+ * @param {Record<string, any>[]} travelers
+ * @param {Record<string, any>[]} slots
+ * @returns {string[]}
  */
-function travelerWireId(t, index, slots, used) {
+function assignWireIds(travelers, slots) {
+  const used = new Set();
+  /** @type {(string|undefined)[]} */
+  const ids = travelers.map(() => undefined);
   const claim = (id) => {
     if (id === undefined || used.has(id)) return undefined;
     used.add(id);
     return id;
   };
-  const declared = claim(str(t.slotId));
-  if (declared) return declared;
-  const byTravelerId = slots.find((s) => str(s.travelerId) !== undefined && s.travelerId === t.id);
-  const named = claim(str(byTravelerId?.id));
-  if (named) return named;
+  const free = (slot) => str(slot.id) !== undefined && !used.has(str(slot.id));
+  travelers.forEach((t, i) => {
+    ids[i] = claim(str(t.slotId));
+  });
+  travelers.forEach((t, i) => {
+    const sdkId = str(t.id);
+    if (ids[i] !== undefined || sdkId === undefined) return;
+    ids[i] = claim(str(slots.find((s) => free(s) && str(s.travelerId) === sdkId)?.id));
+  });
+  travelers.forEach((t, i) => {
+    if (ids[i] !== undefined) return;
+    const type = str(t.type);
+    ids[i] =
+      claim(str(slots.find((s) => free(s) && (!type || s.type === type))?.id)) ??
+      claim(str(slots.find(free)?.id));
+    if (ids[i] !== undefined) return;
+    let candidate = i + 1;
+    while (used.has(String(candidate))) candidate++;
+    ids[i] = claim(String(candidate));
+  });
+  return /** @type {string[]} */ (ids);
+}
+
+/**
+ * Wire `associatedAdultId` of traveler `index` (§3.10): only a lap infant (`INF`) shares an adult's seat,
+ * so other passenger types never carry one. The SDK value may name the adult by its `Traveler.id`, its
+ * `slotId` or its wire id; it is rewritten to the wire id that adult received here. A reference to the
+ * infant itself, or to a child / infant, is dropped; one that names nobody in the list passes through
+ * (the adult may be outside a partial list).
+ */
+function associatedAdultId(travelers, ids, index) {
+  const t = travelers[index];
+  const ref = str(t.associatedAdultId);
   const type = str(t.type);
-  const byType = slots.find((s) => !used.has(str(s.id)) && (!type || s.type === type));
-  const typed = claim(str(byType?.id));
-  if (typed) return typed;
-  const free = slots.find((s) => !used.has(str(s.id)));
-  const any = claim(str(free?.id));
-  if (any) return any;
-  let candidate = index + 1;
-  while (used.has(String(candidate))) candidate++;
-  used.add(String(candidate));
-  return String(candidate);
+  if (ref === undefined || (type !== undefined && type !== 'INF')) return undefined;
+  const others = travelers.map((_, i) => i).filter((i) => i !== index);
+  const at =
+    others.find((i) => str(travelers[i].id) === ref) ??
+    others.find((i) => str(travelers[i].slotId) === ref) ??
+    others.find((i) => ids[i] === ref);
+  if (at === undefined) return ref === ids[index] ? undefined : ref;
+  const adultType = str(travelers[at].type);
+  return adultType === undefined || LEAD_TYPES.has(adultType) ? ids[at] : undefined;
 }
 
 /**
  * SDK `Traveler[]` + booking `Contact` → Amadeus `Traveler[]` (`data.travelers` of pricing, `travelers`
  * of Create Orders; §3.10, C‑24 … C‑26). Ids are the `slotId`s (else matched to `slots` by `travelerId`,
- * order + type, or the position); `gender` M/F/X → MALE/FEMALE/UNSPECIFIED (`genderDetail:
- * 'undisclosed'` → UNDISCLOSED); `dob` → `dateOfBirth`; `name` from first / middle / last / second last;
+ * order + type, or the position; a declared `slotId` always wins over a traveler listed earlier);
+ * `gender` M/F/X → MALE/FEMALE/UNSPECIFIED (`genderDetail: 'undisclosed'` → UNDISCLOSED) — with
+ * `options.target: 'pricing'` only MALE / FEMALE, the pricing enum, are sent; values outside the enum
+ * are never sent; `dob` → `dateOfBirth`; `name` from first / middle / last / second last;
  * `documents[]` through `toIdentityDocument` (traveler `nationality` filled in) plus `knownTravelerNumber`
  * / `redressNumber` as KNOWN_TRAVELER / REDRESS documents; `loyalty[]` → `loyaltyPrograms[] {
  * programOwner, id }`; `discountEligibility[]`; `contact` from the traveler's own email / phone, the lead
  * traveler (first adult) also carrying the booking contact's email, phone, address and `emergencyContact`
  * (`countryCode` ISO alpha‑2: alpha‑2 input kept, a dial code resolved with `options.countryFor`, else
- * the address country). Phones are digits only, a one‑digit calling code keeps its `'+'`.
+ * the address country). Phones are digits only: a one‑digit calling code keeps its `'+'`, leading zeros
+ * of a calling code are dropped, and a number written with the international prefix of that same code
+ * (`+91 98765 43210`) is sent without it. `associatedAdultId` is sent for lap infants (`INF`) only and
+ * rewritten to the wire id of the adult it names (by `Traveler.id`, `slotId` or wire id).
  * `title`, `mealPref`, `seatPref`, `assistance` have no Amadeus field and are dropped.
  * @param {Traveler[]|null|undefined} travelers
  * @param {Contact} [contact]
  * @param {PassengerSlot[]} [slots]
- * @param {{ countryFor?: (dialCode: string) => string|undefined }} [options]
+ * @param {{ countryFor?: (dialCode: string) => string|undefined, target?: 'orders'|'pricing' }} [options]
  * @returns {Record<string, unknown>[]}
  */
 export function toTravelers(travelers, contact, slots, options = {}) {
+  const o = isObject(options) ? options : {};
   const list = objects(travelers);
-  const slotList = objects(slots);
   const lead = leadIndex(list);
-  const used = new Set();
+  const ids = assignWireIds(list, objects(slots));
+  const pricing = str(o.target)?.toLowerCase() === 'pricing';
   return list.map((t, index) => {
     /** @type {Record<string, unknown>} */
-    const out = { id: travelerWireId(t, index, slotList, used) };
+    const out = { id: ids[index] };
     put(out, 'dateOfBirth', normalizeDate(t.dob));
-    put(out, 'gender', toGender(t));
+    put(out, 'gender', toGender(t, pricing));
     put(out, 'name', toName(t));
     const documents = toDocuments(t);
     if (documents.length) out.documents = documents;
     put(out, 'contact', toTravelerContact(t, index === lead ? contact : undefined));
     if (index === lead && isObject(contact)) {
-      put(out, 'emergencyContact', toEmergencyContact(contact.emergency, contact, options));
+      put(out, 'emergencyContact', toEmergencyContact(contact.emergency, contact, o));
     }
     const loyalty = objects(t.loyalty)
       .map((l) => put(put({}, 'programOwner', str(l.airline)?.toUpperCase()), 'id', str(l.number)))
@@ -783,7 +1061,7 @@ export function toTravelers(travelers, contact, slots, options = {}) {
     if (loyalty.length) out.loyaltyPrograms = loyalty.slice(0, 10);
     const discounts = toDiscounts(t.discountEligibility);
     if (discounts.length) out.discountEligibility = discounts.slice(0, 10);
-    put(out, 'associatedAdultId', str(t.associatedAdultId));
+    put(out, 'associatedAdultId', associatedAdultId(list, ids, index));
     return out;
   });
 }
@@ -974,8 +1252,9 @@ export function fromBookingRequirements(br, travelerPricings, options = {}) {
   for (const type of uniq([...types.values()])) {
     perTypeTables.set(type, { fields: new Map(), documents: new Map() });
   }
-  /** @type {Record<string, { fields: FieldRule[], documents: DocumentRule[] }>} */
-  const perTraveler = {};
+  /** One table per traveler: an id listed twice (several offers) is OR‑ed, not overwritten. */
+  /** @type {Map<string, { fields: Map<string, FieldRule>, documents: Map<string, DocumentRule> }>} */
+  const perTravelerTables = new Map();
   let apis = false;
   let residence = false;
 
@@ -992,11 +1271,24 @@ export function fromBookingRequirements(br, travelerPricings, options = {}) {
     if (pc.documentRequired === true) apis = true;
     if (pc.residenceRequired === true) residence = true;
     if (travelerId) {
-      perTraveler[travelerId] = {
-        fields: rulesOf(rules.fields),
-        documents: [...rules.documents.values()],
-      };
+      if (!perTravelerTables.has(travelerId)) {
+        perTravelerTables.set(travelerId, { fields: new Map(), documents: new Map() });
+      }
+      const mine = /** @type {NonNullable<ReturnType<typeof perTravelerTables.get>>} */ (
+        perTravelerTables.get(travelerId)
+      );
+      for (const rule of rules.fields.values()) mergeField(mine.fields, rule);
+      for (const rule of rules.documents.values()) mergeDocument(mine.documents, rule);
     }
+  }
+
+  /** @type {Record<string, { fields: FieldRule[], documents: DocumentRule[] }>} */
+  const perTraveler = {};
+  for (const [travelerId, tables] of perTravelerTables) {
+    put(perTraveler, travelerId, {
+      fields: rulesOf(tables.fields),
+      documents: [...tables.documents.values()],
+    });
   }
 
   /** @type {Record<string, { fields: FieldRule[], documents: DocumentRule[] }>} */
@@ -1062,26 +1354,60 @@ export function fromBookingRequirements(br, travelerPricings, options = {}) {
 
 // ── response: ancillary catalogue (§2.3 `offers.baggageOptions`, §3.7) ───────────────────────────
 
+/** Ids out of a wire id list; a bare scalar (the spec's own examples, C‑35) counts as a list of one. */
+function idList(list) {
+  const values = Array.isArray(list) ? list : list === undefined || list === null ? [] : [list];
+  return uniq(values.map((id) => str(id)).filter((id) => id !== undefined));
+}
+
 /**
- * Locate wire segment ids in the raw offers of `ctx`: the owning offer (SDK‑scoped id), the itinerary
- * index when all ids sit in one, and the single segment when there is just one.
+ * Locate wire segment ids (as the response carries them) in the raw offers of `ctx`: the owning offer
+ * (wire id and SDK id), the SDK ids of the itinerary when all ids sit in one and of the segment when
+ * there is just one, and the currency that offer is priced in. With `ctx.map` every id is reported as
+ * it was before the request renumbered it, so it matches the offers `fromPricingResponse` hands back.
  */
 function locateSegments(segmentIds, ctx) {
-  const ids = uniq(segmentIds.map((id) => str(id)).filter((id) => id !== undefined));
-  /** @type {{ segmentId?: string, sliceId?: string }} */
-  const out = {};
+  const map = mapOf(ctx.map);
+  const ids = idList(segmentIds);
+  /** @type {{ segmentIds: string[], offerId?: string, sdkOfferId?: string, segmentId?: string, sliceId?: string, currency?: string }} */
+  const out = { segmentIds: ids.map((id) => originalSegmentId(id, undefined, map) ?? id) };
   if (ids.length === 0) return out;
-  for (const raw of objects(ctx.rawOffers)) {
+  const offers = objects(ctx.rawOffers);
+  for (let index = 0; index < offers.length; index++) {
+    const raw = offers[index];
     const found = rawSegments(raw).filter(({ segment }) => ids.includes(String(segment.id)));
     if (found.length !== ids.length) continue;
-    const offerId = scopeId(ctx.sessionId, String(raw.id));
+    const responseId = str(raw.id);
+    const wireOfferId = originalOfferId(responseId, map);
+    const offerId = scopeId(sessionOf(ctx, index), wireOfferId ?? '');
+    if (wireOfferId !== undefined) out.sdkOfferId = offerId;
+    out.segmentIds = ids.map((id) => originalSegmentId(id, responseId, map) ?? id);
+    put(out, 'offerId', wireOfferId);
+    put(out, 'currency', offerCurrency(raw));
     const itineraries = uniq(found.map((f) => f.itinerary));
-    if (itineraries.length === 1) out.sliceId = `${offerId}:${itineraries[0]}`;
-    if (ids.length === 1) out.segmentId = `${offerId}:${ids[0]}`;
+    if (itineraries.length === 1) out.sliceId = scopeId(offerId, itineraries[0]);
+    if (ids.length === 1) out.segmentId = scopeId(offerId, out.segmentIds[0]);
     return out;
   }
-  if (ids.length === 1) out.segmentId = ids[0];
+  if (ids.length === 1) out.segmentId = out.segmentIds[0];
   return out;
+}
+
+/**
+ * `Money` of a wire figure whose currency sits on `holder` (`currency` / `currencyCode`); a figure that
+ * names no currency takes `fallback` (the currency of the offer it belongs to) rather than none.
+ */
+function priceOf(amount, holder, fallback) {
+  const money = toMoney(amount, holder);
+  if (money && money.currency === '' && fallback) return toMoney(amount, fallback) ?? money;
+  return money;
+}
+
+/** Currency of the first offer of `ctx` that names one. */
+function contextCurrency(ctx) {
+  return objects(ctx.rawOffers)
+    .map(offerCurrency)
+    .find((code) => code !== undefined);
 }
 
 /** `PaxType[]` eligible for a service, from its `travelerIds` through the traveler pricings of `ctx`. */
@@ -1107,28 +1433,30 @@ function allowanceLabel(bag) {
   return undefined;
 }
 
-/** Shared `Service` skeleton of bags and other services. */
-function serviceBase(key, entry, ctx) {
+/** Shared `Service` skeleton of bags and other services (`id` as the caller wants it published). */
+function serviceBase(id, entry, ctx) {
   const price = isObject(entry.price) ? entry.price : {};
-  const money = toMoney(price.amount, price);
+  const travelerIds = idList(entry.travelerIds);
+  const location = locateSegments(entry.segmentIds, ctx);
+  const money = priceOf(price.amount, price, location.currency ?? contextCurrency(ctx));
   if (!money) return undefined;
-  const segmentIds = Array.isArray(entry.segmentIds) ? entry.segmentIds.map(String) : [];
-  const travelerIds = Array.isArray(entry.travelerIds) ? entry.travelerIds.map(String) : [];
   const descriptions = Array.isArray(entry.descriptions)
     ? entry.descriptions.map((d) => str(d)).filter((d) => d !== undefined)
     : [];
   const { additionalCollection, ...amount } = money;
   /** @type {Record<string, unknown>} */
-  const meta = { segmentIds, travelerIds };
+  const meta = { segmentIds: location.segmentIds, travelerIds };
+  put(meta, 'offerId', location.offerId);
+  put(meta, 'sdkOfferId', location.sdkOfferId);
   if (typeof entry.bookableByItinerary === 'boolean') meta.bookableByItinerary = entry.bookableByItinerary;
   if (typeof entry.bookableByTraveler === 'boolean') meta.bookableByTraveler = entry.bookableByTraveler;
   if (additionalCollection) meta.additionalCollection = true;
   if (descriptions.length) meta.descriptions = descriptions;
   return {
-    id: String(key),
+    id,
     price: amount,
     descriptions,
-    location: locateSegments(segmentIds, ctx),
+    location,
     eligible: eligibleTypes(travelerIds, ctx),
     meta,
   };
@@ -1158,12 +1486,16 @@ function finishService(base, fields, raw) {
  * `included.bags` (map `id → Bags`) → `Service[]` (§2.3 `offers.baggageOptions`, §3.7): `id` = map key,
  * `type` `'baggage'` (`'cabin_baggage'` when the name says CABIN), `code` = `name` (`CHECKED_BAG`),
  * `label` = `descriptions[0]` else quantity × weight + unit, `price` = `{ amount, currencyCode }` with
- * a trailing `'A'` stripped (additional collection, flagged in `meta`), `scope` = `bookableByItinerary`
- * ? `'per_passenger_slice'` : `'per_passenger'`, `eligiblePassengerTypes` ← `travelerIds` resolved
- * through `ctx.travelerPricings`, `segmentId` / `sliceId` ← `segmentIds` located in `ctx.rawOffers`
- * (SDK‑scoped under `ctx.sessionId`; a single wire id passes through unscoped when no offer is known),
- * `meta` = `{ quantity, weightKg, weightUnit, segmentIds, travelerIds, bookableByItinerary }`, the wire
- * entry on `raw`. Entries without a price are skipped; a non‑map input gives `[]`.
+ * a trailing `'A'` stripped (additional collection, flagged in `meta`) — a price that names no currency
+ * takes the one of the offer it belongs to — `scope` = `bookableByItinerary` ? `'per_passenger_slice'` :
+ * `'per_passenger'`, `eligiblePassengerTypes` ← `travelerIds` resolved through `ctx.travelerPricings`,
+ * `segmentId` / `sliceId` ← `segmentIds` located in `ctx.rawOffers` (SDK‑scoped under `ctx.sessionId`; a
+ * single wire id passes through unscoped when no offer is known), `meta` = `{ quantity, weight,
+ * weightUnit, weightKg, segmentIds, travelerIds, offerId, sdkOfferId, bookableByItinerary }` — `offerId`
+ * / `sdkOfferId` are the wire and SDK ids of the offer that owns every listed segment (absent for a
+ * service spanning several offers), and with `ctx.map` all of these ids are the ones the offers had
+ * before the request renumbered them — the wire entry on `raw`. `toAdditionalServices` reads `meta`
+ * back when it is handed the catalogue. Entries without a price are skipped; a non‑map input gives `[]`.
  * @param {Record<string, Record<string, unknown>>|null|undefined} includedBags
  * @param {ConversionContext} [ctx]
  * @returns {(Service & { raw: Record<string, unknown> })[]}
@@ -1173,7 +1505,7 @@ export function fromBags(includedBags, ctx = {}) {
   /** @type {(Service & { raw: Record<string, unknown> })[]} */
   const out = [];
   for (const [key, bag] of mapEntries(includedBags)) {
-    const base = serviceBase(key, bag, c);
+    const base = serviceBase(String(key), bag, c);
     if (!base) continue;
     const name = str(bag.name);
     const cabin = /CABIN/i.test(name ?? '');
@@ -1205,13 +1537,18 @@ export function fromBags(includedBags, ctx = {}) {
   return out;
 }
 
+/** Namespace of the ids `fromOtherServices` publishes. */
+const OTHER_SERVICE_PREFIX = 'other-services';
+
 /**
- * `included['other-services']` (map `id → OtherServices`) → `Service[]` (§3.7): `type` ←
- * `SERVICE_NAME` (`PRIORITY_BOARDING` → `priority_boarding`, `AIRPORT_CHECKIN` → `airport_checkin`,
- * `FAST_TRACK` → `fast_track`, others lower‑cased), `code` = `name`, `label` = `descriptions[0]` else the
- * titleised name, `price` as for bags, `scope` from `bookableByTraveler` × `bookableByItinerary`
- * (`per_passenger_slice` / `per_passenger` / `per_booking`), `eligiblePassengerTypes`, `segmentId` /
- * `sliceId` and `meta` as for bags, the wire entry on `raw`.
+ * `included['other-services']` (map `id → OtherServices`) → `Service[]` (§3.7): `id` =
+ * `"other-services:<map key>"` — bags and other services are numbered independently on the wire
+ * (`'1'`, `'2'`, … in both maps), so the bare key would collide with a bag in the same catalogue —
+ * `type` ← `SERVICE_NAME` (`PRIORITY_BOARDING` → `priority_boarding`, `AIRPORT_CHECKIN` →
+ * `airport_checkin`, `FAST_TRACK` → `fast_track`, others lower‑cased), `code` = `name`, `label` =
+ * `descriptions[0]` else the titleised name, `price` as for bags, `scope` from `bookableByTraveler` ×
+ * `bookableByItinerary` (`per_passenger_slice` / `per_passenger` / `per_booking`),
+ * `eligiblePassengerTypes`, `segmentId` / `sliceId` and `meta` as for bags, the wire entry on `raw`.
  * @param {Record<string, Record<string, unknown>>|null|undefined} map
  * @param {ConversionContext} [ctx]
  * @returns {(Service & { raw: Record<string, unknown> })[]}
@@ -1221,7 +1558,7 @@ export function fromOtherServices(map, ctx = {}) {
   /** @type {(Service & { raw: Record<string, unknown> })[]} */
   const out = [];
   for (const [key, entry] of mapEntries(map)) {
-    const base = serviceBase(key, entry, c);
+    const base = serviceBase(`${OTHER_SERVICE_PREFIX}:${key}`, entry, c);
     if (!base) continue;
     const name = str(entry.name);
     const perTraveler = entry.bookableByTraveler === true;
@@ -1249,21 +1586,32 @@ export function fromOtherServices(map, ctx = {}) {
 
 /**
  * `included['credit-card-fees']` (map `id → CreditCardFee`) → `CardFee[]` (§2.4 `itinerary.reprice`,
- * §3.5 items): `{ id: key, brand (wire `PaymentBrand`), amount: { amount, currency }, offerId:
- * flightOfferId, raw }`; entries without an amount are skipped; a non‑map input gives `[]`.
+ * §3.5 items): `{ id: key, brand (wire `PaymentBrand`), amount: { amount, currency }, offerId, raw }`.
+ * `offerId` ← `flightOfferId`, SDK‑scoped under `ctx.sessionId` (the wire id without a context) and,
+ * with `ctx.map`, the id the offer had before the request renumbered it. A fee that names no currency
+ * takes the one of its offer (`ctx.rawOffers`). Entries without an amount are skipped; a non‑map input
+ * gives `[]`.
  * @param {Record<string, Record<string, unknown>>|null|undefined} map
+ * @param {ConversionContext} [ctx]
  * @returns {CardFee[]}
  */
-export function fromCreditCardFees(map) {
+export function fromCreditCardFees(map, ctx = {}) {
+  const c = isObject(ctx) ? ctx : {};
+  const renumbering = mapOf(c.map);
   /** @type {CardFee[]} */
   const out = [];
   for (const [key, fee] of mapEntries(map)) {
-    const amount = toMoney(fee.amount, fee);
+    const flightOfferId = str(fee.flightOfferId);
+    const at = objects(c.rawOffers).findIndex((raw) => str(raw.id) === flightOfferId);
+    const offer = at < 0 ? undefined : objects(c.rawOffers)[at];
+    const amount = priceOf(fee.amount, fee, offerCurrency(offer) ?? contextCurrency(c));
     if (!amount) continue;
     const { additionalCollection: _ignored, ...money } = amount;
     /** @type {CardFee} */
     const entry = { id: String(key), brand: str(fee.brand) ?? 'UNKNOWN', amount: money, raw: fee };
-    put(entry, 'offerId', str(fee.flightOfferId));
+    if (flightOfferId !== undefined) {
+      entry.offerId = scopeId(sessionOf(c, at), originalOfferId(flightOfferId, renumbering));
+    }
     out.push(entry);
   }
   return out;
@@ -1273,12 +1621,16 @@ export function fromCreditCardFees(map) {
  * `included['detailed-fare-rules']` → `FareRules.raw[]` texts (§2.3 `offers.fareRules`, §3.8). The spec
  * declares one `DetailedFareRules` object but describes a map keyed by fare basis: both are parsed (an
  * array too). Every `fareNotes.descriptions[]` entry becomes `{ title: "<name ?? fareBasis> — <Type>",
- * text, fareBasis, segmentId, category: descriptionType }`; exact duplicates across segments are
- * dropped. Non‑object input gives `[]`.
+ * text, fareBasis, segmentId, offerId, category: descriptionType }`; exact duplicates across segments
+ * are dropped. `segmentId` is the wire segment id (with `ctx.map`, the id it had before the request
+ * renumbered it) and `offerId` the SDK id of the offer that segment belongs to when `ctx.rawOffers`
+ * tells. Non‑object input gives `[]`.
  * @param {Record<string, unknown>|Record<string, unknown>[]|null|undefined} included
+ * @param {ConversionContext} [ctx]
  * @returns {FareRuleText[]}
  */
-export function fromDetailedFareRules(included) {
+export function fromDetailedFareRules(included, ctx = {}) {
+  const c = isObject(ctx) ? ctx : {};
   /** @type {FareRuleText[]} */
   const out = [];
   const seen = new Set();
@@ -1289,7 +1641,7 @@ export function fromDetailedFareRules(included) {
   for (const [, rule] of entries) {
     const fareBasis = str(rule.fareBasis);
     const name = str(rule.name) ?? fareBasis ?? 'Fare rules';
-    const segmentId = str(rule.segmentId);
+    const location = locateSegments(rule.segmentId, c);
     const notes = isObject(rule.fareNotes) ? rule.fareNotes : {};
     const descriptions = objects(notes.descriptions);
     for (const description of descriptions) {
@@ -1302,7 +1654,8 @@ export function fromDetailedFareRules(included) {
       /** @type {FareRuleText} */
       const entry = { title: category ? `${name} — ${titleize(category)}` : name, text };
       put(entry, 'fareBasis', fareBasis);
-      put(entry, 'segmentId', segmentId);
+      put(entry, 'segmentId', location.segmentIds[0]);
+      put(entry, 'offerId', location.sdkOfferId);
       put(entry, 'category', category);
       out.push(entry);
     }
@@ -1333,22 +1686,42 @@ function travelerTotals(raw) {
   return out;
 }
 
-/** `class` / `brandedFare` per traveler and segment position. */
+/** `class` / `brandedFare` (and the segment they are for) per traveler and segment position. */
 function fareSignature(raw) {
-  /** @type {Map<string, { cls: string|undefined, brand: string|undefined }[]>} */
+  /** @type {Map<string, { cls: string|undefined, brand: string|undefined, segmentId: string|undefined }[]>} */
   const out = new Map();
   objects(raw.travelerPricings).forEach((tp, i) => {
     out.set(
       str(tp.travelerId) ?? `#${i}`,
-      fareDetails(tp).map((f) => ({ cls: str(f.class), brand: str(f.brandedFare) }))
+      fareDetails(tp).map((f) => ({
+        cls: str(f.class),
+        brand: str(f.brandedFare),
+        segmentId: str(f.segmentId),
+      }))
     );
   });
   return out;
 }
 
-/** The C‑21 diff between previous and priced raw offers. */
+/**
+ * The C‑21 diff between previous and priced raw offers, offer by offer in request order: the reasons
+ * (in order of first appearance), every single difference, and the summed grand totals (`undefined`
+ * when a side is empty, mixes currencies or holds an unpriced offer). Travelers are matched by
+ * `travelerId`, fares by position (segment ids differ once a request was renumbered); a traveler
+ * present on one side only counts as a `travelerTotal` difference.
+ */
 function diffOffers(previous, current, warnings) {
   const reasons = new Set();
+  /** @type {Record<string, unknown>[]} */
+  const changes = [];
+  const note = (reason, offerIndex, details) => {
+    reasons.add(reason);
+    const change = { reason, offerIndex };
+    for (const [key, value] of Object.entries(details)) put(change, key, value);
+    changes.push(change);
+  };
+  /** A positional key (`#0`) stands in for a traveler without an id: not something to report. */
+  const travelerOf = (key) => (key.startsWith('#') ? undefined : key);
   const count = Math.min(previous.length, current.length);
   if (previous.length && previous.length !== current.length) reasons.add('grandTotal');
   for (let i = 0; i < count; i++) {
@@ -1356,12 +1729,24 @@ function diffOffers(previous, current, warnings) {
     const after = current[i];
     const totalBefore = grandTotalOf(before);
     const totalAfter = grandTotalOf(after);
-    if (totalBefore?.currency !== totalAfter?.currency) reasons.add('currency');
-    if (!sameMoney(totalBefore, totalAfter)) reasons.add('grandTotal');
+    // An offer that came in without a price (an availability result) has nothing to move from.
+    if (totalBefore) {
+      if (totalBefore.currency !== totalAfter?.currency) {
+        note('currency', i, { from: totalBefore.currency, to: totalAfter?.currency });
+      }
+      if (!sameMoney(totalBefore, totalAfter)) {
+        note('grandTotal', i, { from: totalBefore, to: totalAfter });
+      }
+    }
     const travelersBefore = travelerTotals(before);
-    for (const [id, total] of travelerTotals(after)) {
-      if (!travelersBefore.has(id) || !sameMoney(travelersBefore.get(id), total)) {
-        reasons.add('travelerTotal');
+    const travelersAfter = travelerTotals(after);
+    // Likewise per traveler: a side without any traveler pricing cannot be compared.
+    const comparable = travelersBefore.size > 0 && travelersAfter.size > 0;
+    for (const id of comparable ? uniq([...travelersBefore.keys(), ...travelersAfter.keys()]) : []) {
+      const from = travelersBefore.get(id);
+      const to = travelersAfter.get(id);
+      if (travelersBefore.has(id) !== travelersAfter.has(id) || !sameMoney(from, to)) {
+        note('travelerTotal', i, { travelerId: travelerOf(id), from, to });
       }
     }
     const faresBefore = fareSignature(before);
@@ -1370,17 +1755,23 @@ function diffOffers(previous, current, warnings) {
       fares.forEach((fare, j) => {
         const prior = other[j];
         if (!prior) return;
-        if (prior.cls !== fare.cls) reasons.add('class');
-        if (prior.brand !== fare.brand) reasons.add('brandedFare');
+        const where = { travelerId: travelerOf(id), segmentId: fare.segmentId };
+        if (prior.cls !== fare.cls) note('class', i, { ...where, from: prior.cls, to: fare.cls });
+        if (prior.brand !== fare.brand) {
+          note('brandedFare', i, { ...where, from: prior.brand, to: fare.brand });
+        }
       });
     }
   }
   if (warnings.some((w) => num(w.code) === 37200)) reasons.add('warning');
+  // A sum over some of the offers only, or across currencies, would not be the price of anything.
   const sumOf = (list) => {
+    const totals = list.map(grandTotalOf);
+    if (totals.some((total) => !total)) return undefined;
     try {
-      return sumMoney(list.map(grandTotalOf));
+      return sumMoney(totals);
     } catch {
-      return grandTotalOf(list[0]);
+      return undefined;
     }
   };
   return {
@@ -1388,6 +1779,7 @@ function diffOffers(previous, current, warnings) {
     from: previous.length ? sumOf(previous) : undefined,
     to: current.length ? sumOf(current) : undefined,
     reasons: [...reasons],
+    changes,
   };
 }
 
@@ -1399,35 +1791,124 @@ function warningOfferIndex(warning) {
 }
 
 /**
+ * SDK ids of the segments a seat was requested on (`additionalServices.chargeableSeat`, or the
+ * deprecated `chargeableSeatNumber`) — the only seat signal a priced offer carries (§2.6
+ * `seatMapsAvailable`, an indicator: no seat‑map API backs it).
+ */
+function seatSegments(rawOffers, ctx) {
+  /** @type {string[]} */
+  const out = [];
+  for (let index = 0; index < rawOffers.length; index++) {
+    const raw = rawOffers[index];
+    const offerId = scopeId(sessionOf(ctx, index), str(raw.id) ?? '');
+    for (const tp of objects(raw.travelerPricings)) {
+      for (const detail of fareDetails(tp)) {
+        const services = isObject(detail.additionalServices) ? detail.additionalServices : {};
+        const segmentId = str(detail.segmentId);
+        if (segmentId === undefined) continue;
+        if (!isObject(services.chargeableSeat) && str(services.chargeableSeatNumber) === undefined) {
+          continue;
+        }
+        const id = scopeId(offerId, segmentId);
+        if (!out.includes(id)) out.push(id);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Price the chargeable `BagRule`s of a priced offer from the catalogue (§3.7 `checked[] { included:
+ * false, price }` ← `included.bags[id].price`): the bag a traveler pricing carries on a segment
+ * (`additionalServices.chargeableCheckedBags` / `chargeableCabinBags`) names its bag option by id, and
+ * that option's unit price is what the rule costs — more telling than the offer‑level aggregate
+ * `price.additionalServices[]`, the only figure `fromFlightOffer` has. `offer` is the freshly converted
+ * `Offer` (its `baggage` is completed in place), `raw` the `FlightOffer` it was built from.
+ */
+function priceChargeableBags(offer, raw, services) {
+  const bags = services.filter((s) => s.type === 'baggage' || s.type === 'cabin_baggage');
+  if (bags.length === 0 || !isObject(offer.baggage)) return;
+  // `fromBaggage` describes each passenger type by its first traveler pricing.
+  /** @type {Map<string, Record<string, unknown>>} */
+  const firstOfType = new Map();
+  for (const tp of objects(raw.travelerPricings)) {
+    const type = paxTypeOf(tp) ?? 'ADT';
+    if (!firstOfType.has(type)) firstOfType.set(type, tp);
+  }
+  for (const item of objects(offer.baggage.items)) {
+    const tp = firstOfType.get(item.paxType);
+    const segmentId = tail(item.segmentId);
+    const detail = tp ? fareDetails(tp).find((f) => str(f.segmentId) === segmentId) : undefined;
+    const carried = isObject(detail?.additionalServices) ? detail.additionalServices : {};
+    for (const [rules, key, type] of [
+      [item.checked, 'chargeableCheckedBags', 'baggage'],
+      [item.cabin, 'chargeableCabinBags', 'cabin_baggage'],
+    ]) {
+      const id = str(isObject(carried[key]) ? carried[key].id : undefined);
+      const option = id === undefined ? undefined : bags.find((s) => s.id === id && s.type === type);
+      const rule = objects(rules).find((r) => r.included === false);
+      if (option && rule) rule.price = { ...option.price };
+    }
+  }
+}
+
+/**
  * `Success_Pricing` envelope (`{ warnings, data: { flightOffers, bookingRequirements }, included,
  * dictionaries }` — also accepted: the unwrapped `HttpResponse` whose `raw` is the envelope, or a bare
  * `FlightOfferPricingOut`) → `PricingResult` (§2.3 `offers.reprice` / `offers.combine`, §2.4
  * `itinerary.create` / `reprice`, C‑21). `offers` come from `fromFlightOffer(fo, { ...ctx, dictionaries })`,
  * so the priced `FlightOffer` replaces `raw` (Create Orders needs it); warnings pointing at
- * `/data/flightOffers/<i>` are attached to that offer's `warnings`. `changed` / `from` / `to` are the
- * SDK's own diff against `previous` (the raw offers that were sent, or `Offer`s), offer by offer in
- * request order: `grandTotal` (value or currency), every per‑traveler `price.total`, every
- * `fareDetailsBySegment[].class` and `brandedFare` by position; a 37200 warning also counts. `from` /
- * `to` sum the grand totals (one currency). `requirements` ← `fromBookingRequirements`, `catalog` ←
- * `fromBags` + `fromOtherServices`, `cardFees`, `detailedFareRules`, `threeDsRequired`, the verbatim
- * `warnings`, and `combined` (`combineOffers`, named after the previous offers' ids) when several offers
- * were priced. The envelope stays on `raw`.
+ * `/data/flightOffers/<i>` are attached to that offer's `warnings`, and a chargeable bag an offer already
+ * carries is priced from `included.bags` (`baggage.items[].checked[] { included: false, price }`, §3.7).
+ *
+ * `options.map` is the renumbering map `toPricingRequest` returned (C‑3): a multi‑offer request
+ * renumbers offers `'1'..'n'` and their segments, and the response echoes those ids — which belong to
+ * other offers of the search session. With the map every priced offer gets the ids it had before (offer
+ * id, segment ids and the references to them, on a copy of the wire object — the same object when the
+ * map changes nothing), so `offers[i].id` is the SDK id of the offer that was sent, and the catalogue,
+ * card fees and fare rule locators follow. Without it the ids are taken as the response carries them.
+ *
+ * `changed` / `from` / `to` are the SDK's own diff against `previous` (the raw offers that were sent,
+ * or `Offer`s — a combined `Offer` counts for the offers it was made of), offer by offer in request
+ * order: `grandTotal` (value or currency), every per‑traveler `price.total` (matched by `travelerId`; a
+ * traveler on one side only counts), every `fareDetailsBySegment[].class` and `brandedFare` by position;
+ * a 37200 warning also counts. A previous offer without a price (an availability result) or without
+ * traveler pricings has nothing to be compared with and is no change. `changeReasons` names what moved,
+ * `changes` lists each difference with its offer, traveler, segment and both values. `from` / `to` sum
+ * the grand totals (left out when a side mixes currencies or holds an offer without a price).
+ * `requirements` ← `fromBookingRequirements`, `catalog` ← `fromBags` +
+ * `fromOtherServices` (+ `seatMapsAvailable` ← segments carrying a `chargeableSeat`), `cardFees`,
+ * `detailedFareRules`, `threeDsRequired`, the verbatim `warnings`, and `combined` (`combineOffers`, named
+ * after the offers that were sent) when several offers were priced. The envelope stays on `raw`.
  * @param {Record<string, unknown>|null|undefined} envelope
- * @param {{ ctx?: ConversionContext, previous?: (Record<string, unknown>|Offer)[]|Record<string, unknown>|Offer, requirements?: { ageRules?: Partial<AgeRules>, nameRules?: Partial<TravelerRequirements['nameRules']>, gstAvailable?: boolean } }} [options]
+ * @param {{ ctx?: ConversionContext, previous?: (Record<string, unknown>|Offer)[]|Record<string, unknown>|Offer, map?: RenumberResult['map']|PricingRequest, requirements?: { ageRules?: Partial<AgeRules>, nameRules?: Partial<TravelerRequirements['nameRules']>, gstAvailable?: boolean } }} [options]
  * @returns {PricingResult}
+ * @throws {ValidationError} when several offers come back priced in different currencies (`combineOffers`)
  */
 export function fromPricingResponse(envelope, options = {}) {
   const o = isObject(options) ? options : {};
   const ctx = isObject(o.ctx) ? o.ctx : {};
   const env = unwrapEnvelope(envelope);
   const data = isObject(env.data) ? env.data : {};
-  const rawOffers = objects(data.flightOffers);
-  const dictionaries = isObject(env.dictionaries) ? env.dictionaries : ctx.dictionaries;
+  const meta = isObject(env.meta) ? env.meta : {};
+  const map = mapOf(o.map) ?? mapOf(ctx.map);
+  /** The offers as the response carries them, and with the ids of the request input restored. */
+  const pricedOffers = objects(data.flightOffers);
+  const rawOffers = pricedOffers.map((fo) => restoreOffer(fo, map));
+  const dictionaries = isObject(env.dictionaries)
+    ? env.dictionaries
+    : isObject(meta.dictionaries)
+      ? meta.dictionaries
+      : ctx.dictionaries;
   const offerCtx = { ...ctx, dictionaries };
-  const warnings = /** @type {Issue[]} */ (objects(env.warnings));
+  const warnings = /** @type {Issue[]} */ (
+    objects(Array.isArray(env.warnings) ? env.warnings : meta.warnings)
+  );
 
   const offers = rawOffers.map((fo, index) => {
-    const offer = /** @type {Offer} */ (fromFlightOffer(fo, offerCtx));
+    const offer = /** @type {Offer} */ (
+      fromFlightOffer(fo, { ...offerCtx, sessionId: sessionOf(ctx, index) })
+    );
     const mine = warnings.filter((w) => warningOfferIndex(w) === index);
     if (mine.length) offer.warnings = [...(Array.isArray(offer.warnings) ? offer.warnings : []), ...mine];
     return offer;
@@ -1435,24 +1916,41 @@ export function fromPricingResponse(envelope, options = {}) {
 
   const previous = rawOffersOf(o.previous);
   const diff = diffOffers(previous, rawOffers, warnings);
+  const changes = /** @type {PricingChange[]} */ (
+    diff.changes.map((change) => {
+      const offerId = str(offers[/** @type {number} */ (change.offerIndex)]?.id);
+      const located = { ...change };
+      put(located, 'offerId', offerId);
+      if (change.segmentId !== undefined) located.segmentId = scopeId(offerId, change.segmentId);
+      return located;
+    })
+  );
   const travelerPricings = rawOffers.flatMap((fo) => objects(fo.travelerPricings));
   const requirements = fromBookingRequirements(data.bookingRequirements, travelerPricings, o.requirements);
   const included = isObject(env.included) ? env.included : {};
-  const serviceCtx = { ...offerCtx, rawOffers, travelerPricings };
+  // The `included` maps speak the ids of the response: they are located in the offers as returned and
+  // reported through the map.
+  const serviceCtx = { ...offerCtx, rawOffers: pricedOffers, travelerPricings, map };
   const services = [
     ...fromBags(included.bags, serviceCtx),
     ...fromOtherServices(included['other-services'], serviceCtx),
   ];
+  offers.forEach((offer, index) => priceChargeableBags(offer, rawOffers[index], services));
 
   /** @type {PricingResult} */
   const result = {
     offers,
     changed: diff.changed,
     changeReasons: diff.reasons,
+    changes,
     requirements,
-    catalog: { services, seatMapsAvailable: [], protections: [] },
-    cardFees: fromCreditCardFees(included['credit-card-fees']),
-    detailedFareRules: fromDetailedFareRules(included['detailed-fare-rules']),
+    catalog: {
+      services,
+      seatMapsAvailable: seatSegments(rawOffers, ctx),
+      protections: [],
+    },
+    cardFees: fromCreditCardFees(included['credit-card-fees'], serviceCtx),
+    detailedFareRules: fromDetailedFareRules(included['detailed-fare-rules'], serviceCtx),
     threeDsRequired: requirements.threeDsRequired === true,
     warnings,
     raw: env,
@@ -1460,7 +1958,9 @@ export function fromPricingResponse(envelope, options = {}) {
   put(result, 'from', diff.from);
   put(result, 'to', diff.to);
   if (offers.length > 1) {
-    const ids = previous.length === offers.length ? previous.map((p) => String(p.id)) : undefined;
+    // With the map the offers carry the ids that were sent; without it the previous offers name them.
+    const ids =
+      !map && previous.length === offers.length ? previous.map((p) => str(p.id) ?? '') : undefined;
     result.combined = combineOffers(offers, ids ? { ...offerCtx, ids } : offerCtx);
   }
   return result;
@@ -1468,24 +1968,75 @@ export function fromPricingResponse(envelope, options = {}) {
 
 // ── request: toAdditionalServices (§2.4 `itinerary.reprice`) ─────────────────────────────────────
 
+/** `ChargeableSeat.number` as the schema spells it. */
+const SEAT_NUMBER_RE = /^[1-9][0-9]{0,2}[A-Z]?$/;
+
+/**
+ * Seat number in wire spelling (`[1-9][0-9]{0,2}[A-Z]?`) out of a selection detail: `'12a'` → `'12A'`,
+ * `'012A'` → `'12A'`, `'Seat 12 A'` / `'Seat 12A (window)'` → `'12A'`; `undefined` when there is none.
+ */
+function seatNumber(v) {
+  const text = str(v)?.toUpperCase();
+  if (!text) return undefined;
+  const compact = text.replace(/\s+/g, '').replace(/^0+(?=[1-9])/, '');
+  if (SEAT_NUMBER_RE.test(compact)) return compact;
+  const m = /(?:^|[^0-9A-Z])0*([1-9][0-9]{0,2})\s?([A-Z])(?![0-9A-Z])/.exec(text);
+  return m ? `${m[1]}${m[2]}` : undefined;
+}
+
+/**
+ * Catalogue entry a selection refers to: the service with its id and kind, else — for ids that only
+ * differ by a namespace — the one of that kind whose id ends alike.
+ */
+function catalogueService(selection, services) {
+  const id = str(selection.serviceId);
+  if (id === undefined) return undefined;
+  const type = str(selection.type);
+  const sameKind = (s) => type === undefined || str(s.type) === undefined || s.type === type;
+  return (
+    services.find((s) => str(s.id) === id && sameKind(s)) ??
+    services.find((s) => str(s.id) !== undefined && tail(s.id) === tail(id) && s.type === type)
+  );
+}
+
 /**
  * Fold the selected ancillaries into a copy of `rawOffer` (§2.4 `itinerary.reprice`, §3.7): every
  * `travelerPricings[].fareDetailsBySegment[].additionalServices` is rebuilt from scratch so the next
  * pricing / order carries exactly the selection — `baggage` → `chargeableCheckedBags { id, quantity }`,
- * `cabin_baggage` → `chargeableCabinBags { id, quantity }`, `seat` → `chargeableSeat { id, number:
- * detail }`, `priority_boarding` / `airport_checkin` / `fast_track` (or any `SERVICE_NAME`) →
+ * `cabin_baggage` → `chargeableCabinBags { id, quantity }`, `seat` → `chargeableSeat { id, number }`
+ * (`number` read from `detail` in the schema's spelling; a detail that holds no seat number is not
+ * sent), `priority_boarding` / `airport_checkin` / `fast_track` (or any `SERVICE_NAME`) →
  * `otherServices[]`; kinds without an Amadeus field (meals, insurance, protections) are ignored. A
  * selection applies to the traveler named by `passengerId` (slot / traveler id, SDK‑scoped or not) or
  * to all, and to the segment of `segmentId`, the segments of the slice `sliceId` (`…:<itinerary index>`)
- * or all segments. `rawOffer` may be an `Offer` (its `raw` is used). Returns the new wire object; the
- * input is never mutated.
+ * or all segments. The wire has one bag entry per traveler and segment: selections of the same bag add
+ * up, a different bag replaces the earlier one. A seat is never given to a lap infant, and one that
+ * names no passenger is only folded in when a single seated traveler can take it.
+ *
+ * `options.services` (or `options.catalog`) is the catalogue the selections were made from
+ * (`fromBags` / `fromOtherServices`). With it a selection is confined to what its service allows — the
+ * offer (`meta.offerId`; for an `Offer` also `meta.sdkOfferId`, which tells apart offers of different
+ * searches that share a wire id), the segments (`meta.segmentIds`) and the travelers
+ * (`meta.travelerIds`) it is sold for — and a bag is sent as Amadeus prices it: `quantity` = selected
+ * units × the pieces of the bag option, plus its `weight` / `weightUnit`.
+ *
+ * `rawOffer` may be an `Offer` (its `raw` is used). Fold before `toPricingRequest` renumbers the ids.
+ * Returns the new wire object; the input is never mutated.
  * @param {SelectedAncillary[]|null|undefined} selectedAncillaries
  * @param {Record<string, unknown>|Offer} rawOffer
+ * @param {{ services?: Service[], catalog?: AncillaryCatalog }} [options]
  * @returns {Record<string, unknown>}
  */
-export function toAdditionalServices(selectedAncillaries, rawOffer) {
+export function toAdditionalServices(selectedAncillaries, rawOffer, options = {}) {
+  const o = isObject(options) ? options : {};
+  const catalogue = objects(
+    Array.isArray(o.services) ? o.services : isObject(o.catalog) ? o.catalog.services : undefined
+  );
   const source = rawOf(rawOffer);
   const offer = /** @type {Record<string, any>} */ (isObject(source) ? clone(source) : {});
+  const offerId = str(offer.id);
+  // Only an `Offer` knows its SDK id (the wire object is what it wraps).
+  const sdkOfferId = isObject(rawOffer) && source !== rawOffer ? str(rawOffer.id) : undefined;
   const segments = rawSegments(offer);
   const allSegmentIds = segments.map(({ segment }) => String(segment.id));
   const pricings = objects(offer.travelerPricings);
@@ -1495,10 +2046,24 @@ export function toAdditionalServices(selectedAncillaries, rawOffer) {
   for (const selection of objects(selectedAncillaries)) {
     const type = str(selection.type);
     if (!type) continue;
+    const service = catalogueService(selection, catalogue);
+    const meta = isObject(service?.meta) ? service.meta : {};
+    const owner = str(meta.offerId);
+    if (owner !== undefined && offerId !== undefined && owner !== offerId) continue;
+    const sdkOwner = str(meta.sdkOfferId);
+    if (sdkOwner !== undefined && sdkOfferId !== undefined && sdkOwner !== sdkOfferId) continue;
+
     const travelerId = tail(selection.passengerId);
-    const targets = travelerId
+    let targets = travelerId
       ? pricings.filter((tp) => String(tp.travelerId) === travelerId)
       : pricings;
+    const soldTo = idList(meta.travelerIds);
+    if (soldTo.length) targets = targets.filter((tp) => soldTo.includes(String(tp.travelerId)));
+    if (type === 'seat') {
+      targets = targets.filter((tp) => str(tp.travelerType)?.toUpperCase() !== 'HELD_INFANT');
+      if (travelerId === undefined && targets.length > 1) continue;
+    }
+
     let segmentIds = allSegmentIds;
     const segmentId = tail(selection.segmentId);
     const sliceIndex = num(tail(selection.sliceId));
@@ -1506,7 +2071,10 @@ export function toAdditionalServices(selectedAncillaries, rawOffer) {
     else if (sliceIndex !== undefined) {
       segmentIds = segments.filter((s) => s.itinerary === sliceIndex).map((s) => String(s.segment.id));
     }
-    const quantity = Math.max(1, Math.trunc(num(selection.quantity) ?? 1));
+    const soldOn = idList(meta.segmentIds);
+    if (soldOn.length) segmentIds = segmentIds.filter((id) => soldOn.includes(id));
+
+    const units = Math.max(1, Math.trunc(num(selection.quantity) ?? 1));
     const serviceId = tail(selection.serviceId);
     for (const tp of targets) {
       for (const detail of fareDetails(tp)) {
@@ -1515,15 +2083,27 @@ export function toAdditionalServices(selectedAncillaries, rawOffer) {
         detail.additionalServices = services;
         if (type === 'baggage' || type === 'cabin_baggage') {
           const key = type === 'baggage' ? 'chargeableCheckedBags' : 'chargeableCabinBags';
+          const pieces = num(meta.quantity);
+          const quantity = units * (pieces !== undefined && pieces >= 1 ? Math.trunc(pieces) : 1);
           const existing = isObject(services[key]) ? services[key] : undefined;
-          const bag = existing ?? {};
-          put(bag, 'id', serviceId ?? bag.id);
-          bag.quantity = (existing ? num(existing.quantity) ?? 0 : 0) + quantity;
-          services[key] = bag;
+          if (existing && str(existing.id) === serviceId) {
+            existing.quantity = (num(existing.quantity) ?? 0) + quantity;
+          } else {
+            /** @type {Record<string, unknown>} */
+            const bag = {};
+            put(bag, 'id', serviceId);
+            bag.quantity = quantity;
+            const weight = num(meta.weight);
+            if (weight !== undefined) {
+              bag.weight = weight;
+              bag.weightUnit = str(meta.weightUnit)?.toUpperCase() ?? 'KG';
+            }
+            services[key] = bag;
+          }
         } else if (type === 'seat') {
           const seat = {};
           put(seat, 'id', serviceId);
-          put(seat, 'number', str(selection.detail)?.toUpperCase());
+          put(seat, 'number', seatNumber(selection.detail));
           if (Object.keys(seat).length) services.chargeableSeat = seat;
         } else {
           const wire = toWire(SERVICE_NAME, type);
@@ -1618,10 +2198,15 @@ function maxPenalty(a, b) {
   }
 }
 
-/** Most restrictive `Conditions` across offers. */
+/**
+ * Most restrictive `Conditions` across offers: an offer whose conditions are unknown counts as neither
+ * refundable nor changeable, so it can only tighten the result.
+ */
 function combineConditions(offers) {
-  const all = offers.map((o) => (isObject(o.conditions) ? o.conditions : undefined)).filter(Boolean);
-  if (all.length === 0) return { refundable: false, changeable: false };
+  /** @type {Conditions[]} */
+  const all = offers.map((o) =>
+    isObject(o.conditions) ? o.conditions : { refundable: false, changeable: false }
+  );
   /** @type {Conditions} */
   const out = {
     refundable: all.some((c) => c.refundable === false)
@@ -1641,8 +2226,7 @@ function combineConditions(offers) {
   put(out, 'cancelPenalty', cancel);
   const holds = all.map((c) => c.holdAllowed).filter((h) => typeof h === 'boolean');
   if (holds.length) out.holdAllowed = holds.every(Boolean);
-  const voids = all.map((c) => str(c.voidUntil)).filter((v) => v !== undefined);
-  if (voids.length) out.voidUntil = voids.sort()[0];
+  put(out, 'voidUntil', earliest(all.map((c) => c.voidUntil)));
   const notes = uniq(all.flatMap((c) => (Array.isArray(c.notes) ? c.notes : [])));
   if (notes.length) out.notes = notes;
   return out;
@@ -1657,10 +2241,39 @@ function offerSegmentIds(offer) {
   );
 }
 
-/** Earliest of the given date / date‑time strings. */
+/**
+ * Instant (epoch ms) of a date‑time that states its UTC offset, else `NaN`: local wall‑clock strings
+ * and bare dates are never read as instants (C‑1).
+ */
+function instantOf(text) {
+  return /T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(text) ? Date.parse(text) : NaN;
+}
+
+/**
+ * Earliest of the given date / date‑time strings: by instant when every one of them states its offset
+ * (so `…T23:00:00-05:00` is later than `…T23:30:00+05:30`), by text otherwise (bare dates, or local
+ * times that share a notation).
+ */
 function earliest(values) {
   const list = values.map((v) => str(v)).filter((v) => v !== undefined);
-  return list.length ? list.sort()[0] : undefined;
+  if (list.length === 0) return undefined;
+  const instants = list.map(instantOf);
+  if (instants.every((ms) => Number.isFinite(ms))) {
+    return list[instants.indexOf(Math.min(...instants))];
+  }
+  return [...list].sort()[0];
+}
+
+/**
+ * Wire id an `Offer` stands for when naming a combined offer: the id of its raw `FlightOffer` (the ids
+ * of all of them, joined, for an offer that is itself combined), else its SDK id without the session.
+ */
+function wireIdOf(offer, unscoped) {
+  if (Array.isArray(offer.raw)) {
+    const parts = offer.raw.map((raw) => str(isObject(raw) ? raw.id : undefined));
+    if (parts.length && parts.every((part) => part !== undefined)) return parts.join('+');
+  }
+  return str(isObject(offer.raw) ? offer.raw.id : undefined) ?? unscoped(offer.id ?? '');
 }
 
 /** Smallest defined number. */
@@ -1672,16 +2285,20 @@ function smallest(values) {
 /**
  * Synthesise the combined `Offer` of split mode out of the per‑slice offers Amadeus priced side by side
  * (§2.3 `offers.combine`, §3.2 tickets, C‑8): `id` = `scopeId(ctx.sessionId, ids.join('+'))` with `ids`
- * = `ctx.ids` or each offer's wire id; `slices` concatenated in order; `price` = the sums of every
- * `PriceBreakdown` member (one currency); `passengers` merged by type (unit prices summed, traveler ids
- * united); `conditions` the most restrictive (refundable false < partial < true, penalties the larger,
- * `holdAllowed` only when all allow it, notes united); `tickets` one `TicketGroup` per offer (`{ id:
- * offer id, segmentIds, carrier: owner }`, an offer's own groups kept when it has them);
- * `lastTicketingDate` / `ticketingDeadline` / `expiresAt` the earliest; `seatsLeft` / `bookableSeats` the
- * smallest; `emissionsKg` summed; `validatingAirlines` united; `owner` / `source` from the first offer;
- * `oneWayCombinable: false`; `baggage.items` concatenated with `bySegment: true`; `warnings` concatenated;
- * `raw` = the array of raw `FlightOffer`s. A single offer is returned as it is; an empty list gives
- * `undefined`.
+ * = `ctx.ids` (wire ids, or SDK ids of `ctx.sessionId` — the session prefix is not repeated) or each
+ * offer's wire id; `slices` concatenated in order; `price` = the sums of every `PriceBreakdown` member
+ * (one currency); `passengers` merged by type (unit prices summed, traveler ids united); `conditions`
+ * the most restrictive (refundable false < partial < true, changeable only when every offer is, the
+ * larger penalty of each kind — each offer is its own ticket, so cancelling or changing all of them
+ * costs up to the sum — `holdAllowed` only when all allow it, `voidUntil` the earliest, notes united; an
+ * offer without conditions counts as not refundable and not changeable); `tickets` one `TicketGroup`
+ * per offer (`{ id: offer id, segmentIds, carrier: owner }`, an offer's own groups kept when it has
+ * them); `lastTicketingDate` / `ticketingDeadline` / `expiresAt` the earliest; `seatsLeft` /
+ * `bookableSeats` the smallest; `emissionsKg` summed when every offer states it; `validatingAirlines`
+ * united; `owner` / `source` from the first offer; `oneWayCombinable: false`; `baggage.items`
+ * concatenated with `bySegment: true`; `warnings` concatenated; `raw` = the array of raw `FlightOffer`s
+ * (`toPricingRequest` and `fromPricingResponse` take such an offer for the offers it was made of). A
+ * single offer is returned as it is; an empty list gives `undefined`.
  * @param {Offer[]} pricedOffers
  * @param {ConversionContext} [ctx]
  * @returns {Offer|undefined}
@@ -1693,7 +2310,7 @@ export function combineOffers(pricedOffers, ctx = {}) {
   if (offers.length === 0) return undefined;
   if (offers.length === 1) return /** @type {Offer} */ (offers[0]);
 
-  const currencies = offers.map((o) => str(o.price?.total?.currency) ?? '');
+  const currencies = offers.map((o) => str(o.price?.total?.currency)?.toUpperCase() ?? '');
   const expected = currencies[0];
   const mismatch = currencies.findIndex((cur) => cur !== expected);
   if (mismatch >= 0) {
@@ -1709,8 +2326,18 @@ export function combineOffers(pricedOffers, ctx = {}) {
     });
   }
 
-  const ids = Array.isArray(c.ids) && c.ids.length === offers.length ? c.ids.map(String) : undefined;
-  const wireIds = ids ?? offers.map((o) => str(rawOf(o)?.id) ?? unscopeId(o.id).id ?? String(o.id));
+  const session = str(c.sessionId);
+  /** An SDK id of this session without its prefix; any other id as it is. */
+  const unscoped = (id) => {
+    const text = String(id);
+    if (session !== undefined) {
+      return text.startsWith(`${session}:`) ? text.slice(session.length + 1) : text;
+    }
+    return text;
+  };
+  const ids = Array.isArray(c.ids) && c.ids.length === offers.length ? c.ids.map(unscoped) : undefined;
+  const wireIds =
+    ids ?? offers.map((o) => wireIdOf(o, session !== undefined ? unscoped : (id) => unscopeId(id).id));
   const first = offers[0];
 
   /** @type {TicketGroup[]} */
@@ -1737,7 +2364,7 @@ export function combineOffers(pricedOffers, ctx = {}) {
     tickets,
     selfTransfer: false,
     oneWayCombinable: false,
-    raw: offers.map((o) => rawOf(o) ?? o.raw),
+    raw: offers.flatMap((o) => (Array.isArray(o.raw) ? o.raw : [rawOf(o)])),
   };
   const validating = uniq(
     offers.flatMap((o) => (Array.isArray(o.validatingAirlines) ? o.validatingAirlines : []))
@@ -1752,8 +2379,11 @@ export function combineOffers(pricedOffers, ctx = {}) {
   }
   put(combined, 'seatsLeft', smallest(offers.map((o) => o.seatsLeft)));
   put(combined, 'bookableSeats', smallest(offers.map((o) => o.bookableSeats)));
-  const emissions = offers.map((o) => num(o.emissionsKg)).filter((v) => v !== undefined);
-  if (emissions.length) combined.emissionsKg = emissions.reduce((a, b) => a + b, 0);
+  // A partial sum would understate the trip: only a total every offer contributes to is reported.
+  const emissions = offers.map((o) => num(o.emissionsKg));
+  if (emissions.every((v) => v !== undefined)) {
+    combined.emissionsKg = Math.round(emissions.reduce((a, b) => a + b, 0) * 10) / 10;
+  }
   put(combined, 'source', str(first.source));
   put(combined, 'lastTicketingDate', earliest(offers.map((o) => o.lastTicketingDate)));
   const deadlines = offers.map((o) => o.ticketingDeadline).filter(isObject);
