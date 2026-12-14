@@ -1521,17 +1521,24 @@ export function createOffersModule(ctx) {
         },
       ]);
     }
-    // The family replaces the base offer — or a sibling family picked earlier — wherever it stands.
+    // The family replaces the base offer — or a sibling family picked earlier — wherever it stands:
+    // as the whole-trip pick, or as the pick of its slice. A family of one slice of a combined offer
+    // replaces that slice only (the combination has to be priced again).
     const related = new Set([id, ...families.map((f) => f.offerId)]);
     const current = state().selection;
+    const base = findOffer(id);
     const slot = Object.entries(current.bySlice).find(([, picked]) => related.has(picked));
-    const sliceIndex =
-      current.offerId !== null && related.has(current.offerId)
-        ? undefined
-        : slot
-          ? Number(slot[0])
-          : undefined;
-    const previousOfferId = sliceIndex === undefined ? (current.offerId ?? id) : slot[1];
+    /** @type {number|undefined} */
+    let sliceIndex;
+    if (base && isCombined(base) && Number.isInteger(family.sliceIndex)) {
+      sliceIndex = family.sliceIndex;
+    } else if (slot && !(current.offerId !== null && related.has(current.offerId))) {
+      sliceIndex = Number(slot[0]);
+    }
+    const previousOfferId =
+      sliceIndex === undefined
+        ? (current.offerId ?? id)
+        : (own(current.bySlice, String(sliceIndex)) ?? id);
     assertSelectable(offer);
     emit('offer:fareFamilyChanged', {
       offerId: offer.id,

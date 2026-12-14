@@ -923,6 +923,57 @@ describe('modules/offers', () => {
       expect(t.emitted('offer:fareFamilyChanged')[1].payload.previousOfferId).toBe('s1:u2:3');
     });
 
+    it('swaps one slice of a combined offer for a per-slice family', async () => {
+      const { offers, state } = setup();
+      offers.select('s1:10', { sliceIndex: 0 });
+      offers.select('s1:13', { sliceIndex: 1 });
+      const combined = await offers.combine(['s1:10', 's1:13']);
+      offers.select(combined.id);
+
+      // Two families for the outbound, one for the return (ids restart at "1", as Amadeus does).
+      const [out, back] = combined.raw;
+      const flex = JSON.parse(JSON.stringify(out));
+      flex.price.grandTotal = '19587.85';
+      flex.price.total = '19587.85';
+      for (const tp of flex.travelerPricings) {
+        tp.fareDetailsBySegment[0].brandedFare = 'ECOFLEX';
+        tp.fareDetailsBySegment[0].brandedFareLabel = 'ECO FLEX';
+      }
+      server.use(
+        http.post(UPSELL, () =>
+          HttpResponse.json({
+            meta: {
+              count: 3,
+              oneWayUpselledCombinations: [
+                { flightOfferId: '10', upselledFlightOfferIds: ['1', '2'] },
+                { flightOfferId: '13', upselledFlightOfferIds: ['3'] },
+              ],
+            },
+            data: [
+              { ...out, id: '1' },
+              { ...flex, id: '2' },
+              { ...back, id: '3' },
+            ],
+          })
+        )
+      );
+      const families = await offers.brandedFares(combined.id);
+      expect(families.map((f) => [f.code, f.sliceIndex])).toEqual([
+        ['ECOVALUE', 0],
+        ['ECOFLEX', 0],
+        ['ECOVALUE', 1],
+      ]);
+      expect(state().fareFamiliesById['s1:10'].map((f) => f.code)).toEqual(['ECOVALUE', 'ECOFLEX']);
+      expect(state().fareFamiliesById['s1:13']).toHaveLength(1);
+
+      const picked = await offers.selectFareFamily(combined.id, 'ECOFLEX');
+      expect(picked.price.total.amount).toBe('19587.85');
+      expect(offers.selection()).toEqual({ bySlice: { 0: picked.id, 1: 's1:13' } });
+      // The same through the slice offer the family belongs to.
+      const value = await offers.selectFareFamily('s1:10', 'ECOVALUE');
+      expect(offers.selection()).toEqual({ bySlice: { 0: value.id, 1: 's1:13' } });
+    });
+
     it('loads the families when they are not in the store yet', async () => {
       const { t, offers } = setup();
       const classic = await offers.selectFareFamily('s1:2', 'ECOCLASSIC');
