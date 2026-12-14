@@ -5,8 +5,10 @@
  * surcharges / credits / FX, stored‑value credits, EMI plans, payment intents whose `confirm` drives
  * the status by method (card / EMI → one `iframe` action, then `succeeded` on the next poll; UPI →
  * `processing`, then `succeeded` after two polls; net‑banking → one `redirect` action, then
- * `succeeded`; wallet → `processing`, then `succeeded`; token `tok_declined` → `402` declined),
- * cancel while not terminal, saved instruments, receipt and refunds. URLs are `baseUrl` + the path
+ * `succeeded`; wallet → `processing`, then `succeeded`; token `tok_declined` → `402` declined; a
+ * `gatewayPayload` settles whatever action is pending), cancel while not terminal, saved
+ * instruments, receipt and refunds. Amounts are computed exactly, in minor units (percentage
+ * surcharges and EMI instalments rounded half up). URLs are `baseUrl` + the path
  * of `createEndpoints().get(key)`; successes answer `{ data }` envelopes, failures RFC 9457
  * `application/problem+json` documents `{ type, title, status, detail, code, requestId }`. Dev / test
  * only: it never talks to a real gateway, keeps no module‑level mutable state (the state lives in
@@ -58,6 +60,8 @@ import refundsFixture from '../fixtures/payments/refunds.json';
  *   the customer (default `1500.00 INR`, `4000` points worth `0.25` each).
  * @property {Record<string, Money>} [giftCards]  Gift card code → value (default `GIFT500`).
  * @property {Record<string, Money>} [vouchers]  Voucher id → value (default `vch_100`).
+ * @property {PaymentMethod[]} [methods]  Payment methods of the market (default: the fixture), so
+ *   another catalogue (gateways, surcharges, availability) can be mocked.
  * @property {SavedMethod[]} [savedMethods]  Saved instruments (default: the fixture).
  * @property {Record<string, Refund[]>} [refunds]  Refunds by booking id (default: the fixture under
  *   `bkg_refunded`).
@@ -142,6 +146,22 @@ function least(a, b) {
 }
 
 /**
+ * `pct` % of `m`, exact: the percentage is shifted two decimal places as text instead of being
+ * divided as a float (`0.35 / 100` is `0.0034999…`, which would round a half‑unit tie down), then
+ * the product is rounded half away from zero to the currency's minor unit.
+ * @param {Money} m
+ * @param {number} pct  a plain non‑negative decimal (`2`, `1.75`)
+ * @returns {Money}
+ */
+function percentOf(m, pct) {
+  const text = String(pct);
+  if (!/^\d+(\.\d+)?$/.test(text)) return multiply(m, pct / 100);
+  const [int, frac = ''] = text.split('.');
+  const digits = int.padStart(3, '0');
+  return multiply(m, `${digits.slice(0, -2)}.${digits.slice(-2)}${frac}`);
+}
+
+/**
  * Create the MSW handlers of one stateful, in‑memory payments backend. Effects: none until a
  * request is handled; then in‑memory state of this call only (and a timer when `delayMs` is set).
  * @param {PaymentsMockOptions} [options]
@@ -177,6 +197,8 @@ export function createHandlers(options = {}) {
   const giftCards = copy(isObject(o.giftCards) ? o.giftCards : DEFAULT_GIFT_CARDS);
   /** @type {Record<string, Money>} */
   const vouchers = copy(isObject(o.vouchers) ? o.vouchers : DEFAULT_VOUCHERS);
+  /** @type {PaymentMethod[]} */
+  const catalogue = copy(Array.isArray(o.methods) ? o.methods : methodsFixture);
   /** @type {SavedMethod[]} */
   let saved = copy(Array.isArray(o.savedMethods) ? o.savedMethods : savedMethodsFixture);
   /** @type {Record<string, Refund[]>} */
@@ -308,7 +330,7 @@ export function createHandlers(options = {}) {
 
   /** @param {unknown} type @returns {PaymentMethod|undefined} */
   function methodOf(type) {
-    return /** @type {PaymentMethod[]} */ (methodsFixture).find((m) => m.type === type);
+    return catalogue.find((m) => m.type === type);
   }
 
   /** @param {unknown} type @returns {PaymentMethod} an available method, or a `Reply` */
@@ -350,7 +372,7 @@ export function createHandlers(options = {}) {
     let fees = zero(booking.amount);
     if (method && !isZero(net)) {
       if (method.fee) fees = add(fees, money(method.fee.amount, method.fee.currency));
-      if (typeof method.feePct === 'number') fees = add(fees, multiply(net, method.feePct / 100));
+      if (typeof method.feePct === 'number') fees = add(fees, percentOf(net, method.feePct));
     }
     let payable = add(net, fees);
     /** @type {PaymentQuote} */
@@ -442,8 +464,15 @@ export function createHandlers(options = {}) {
     if (input.wallet !== undefined && input.wallet !== null) {
       makers.ota_wallet = () => {
         if (input.wallet === 'max') return { amount: wallet.balance };
-        if (!isObject(input.wallet) || input.wallet.currency !== currency) {
-          throw new Reply(422, 'VALIDATION_FAILED', 'wallet must be a Money or "max"', {
+        // A positive plain decimal only: a negative "credit" would raise the payable.
+        if (
+          !isObject(input.wallet) ||
+          input.wallet.currency !== currency ||
+          typeof input.wallet.amount !== 'string' ||
+          !/^\d+(\.\d+)?$/.test(input.wallet.amount) ||
+          !/[1-9]/.test(input.wallet.amount)
+        ) {
+          throw new Reply(422, 'VALIDATION_FAILED', 'wallet must be a Money above zero or "max"', {
             errors: [{ code: 'invalid', detail: 'invalid wallet', source: { pointer: '/wallet' } }],
           });
         }
@@ -574,6 +603,12 @@ export function createHandlers(options = {}) {
         intentId: intent.id,
       });
     }
+    // The proof of a customer step the gateway handed back settles the pending action, whatever
+    // the method (a 3‑DS result, the return of a bank redirect, an approved UPI request).
+    if (intent.status === 'requires_action' && isObject(body.gatewayPayload)) {
+      succeed(record);
+      return;
+    }
     if (type === 'card' || type === 'emi') {
       const challenged = intent.status === 'requires_action';
       if (token === 'tok_frictionless' || challenged || isObject(body.gatewayPayload)) {
@@ -663,7 +698,7 @@ export function createHandlers(options = {}) {
       handle(({ params }) => {
         const booking = bookingOf(String(params.id), { payable: true });
         /** @type {PaymentMethod[]} */
-        const list = copy(methodsFixture);
+        const list = copy(catalogue);
         for (const method of list) {
           const mine = saved.filter((s) => s.type === method.type);
           if (method.supportsSave && mine.length > 0) method.saved = copy(mine);

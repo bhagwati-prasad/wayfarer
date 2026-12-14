@@ -409,6 +409,46 @@ describe('methods, quote, credits and EMI plans', () => {
     expect(bank.payable.amount).toBe('12515.00');
   });
 
+  it('computes a percentage surcharge exactly, rounding half a minor unit up', async () => {
+    server.use(
+      ...createHandlers({
+        methods: [
+          {
+            id: 'pm_card',
+            type: 'card',
+            label: 'Cards',
+            gateway: 'acme',
+            feePct: 0.35,
+            supportsSave: false,
+            available: true,
+          },
+        ],
+        bookings: {
+          bkg_tie: { amount: { amount: '10.00', currency: 'INR' } },
+          bkg_odd: { amount: { amount: '1234.56', currency: 'INR' } },
+        },
+      })
+    );
+    // 0.35 % of 10.00 is 0.035, half a paisa: 0.04 (the float 0.35 / 100 is 0.00349999…, i.e. 0.03).
+    const tie = await data('POST', '/v1/bookings/bkg_tie/payment-quote', { method: 'card' });
+    expectQuote(tie);
+    expect(tie.fees).toEqual({ amount: '0.04', currency: 'INR' });
+    expect(tie.payable).toEqual({ amount: '10.04', currency: 'INR' });
+    // 0.35 % of 1234.56 = 4.32096 → 4.32
+    const odd = await data('POST', '/v1/bookings/bkg_odd/payment-quote', { method: 'card' });
+    expect(odd.fees.amount).toBe('4.32');
+    expect(odd.payable.amount).toBe('1238.88');
+    // The seeded catalogue is the one every route knows.
+    const methods = await data('GET', '/v1/bookings/bkg_tie/payment-methods');
+    methods.forEach(expectMethod);
+    expect(methods.map((m) => [m.id, m.gateway])).toEqual([['pm_card', 'acme']]);
+    await expectProblem(
+      await call('POST', '/v1/bookings/bkg_tie/payments', { method: 'upi' }),
+      422,
+      'PAYMENT_METHOD_UNAVAILABLE'
+    );
+  });
+
   it('quotes in another charging currency with fx', async () => {
     const quote = await data('POST', `/v1/bookings/${BOOKING}/payment-quote`, {
       method: 'upi',
@@ -508,6 +548,17 @@ describe('methods, quote, credits and EMI plans', () => {
       422,
       'VALIDATION_FAILED'
     );
+    // A wallet credit is a Money above zero: a negative one would raise the payable.
+    for (const amount of ['-500.00', '0.00', 'abc', 250]) {
+      const body = await expectProblem(
+        await call('POST', `/v1/bookings/${BOOKING}/credits`, {
+          wallet: { amount, currency: 'INR' },
+        }),
+        422,
+        'VALIDATION_FAILED'
+      );
+      expect(body.errors[0].source.pointer).toBe('/wallet');
+    }
     await expectProblem(
       await call('DELETE', `/v1/bookings/${BOOKING}/credits?type=bitcoin`),
       422,
@@ -733,6 +784,33 @@ describe('payment intents', () => {
     expect(url.searchParams.get('bank')).toBe('HDFC');
     expect(url.searchParams.get('return')).toBe('https://www.ota.com/return');
     expect((await data('GET', `/v1/payments/${intent.id}`)).status).toBe('succeeded');
+  });
+
+  it('a gateway proof settles the pending action of any method', async () => {
+    const bank = await createIntent('netbanking', {}, 'g1');
+    const redirected = await data('POST', `/v1/payments/${bank.id}/confirm`, { bankCode: 'HDFC' });
+    expect(redirected.status).toBe('requires_action');
+    const settled = await data('POST', `/v1/payments/${bank.id}/confirm`, {
+      gatewayPayload: { txn: 'T1' },
+    });
+    expectIntent(settled);
+    expect(settled.status).toBe('succeeded');
+    server.use(...createHandlers());
+    const upi = await createIntent('upi', {}, 'g2');
+    await data('POST', `/v1/payments/${upi.id}/confirm`, { upiFlow: 'intent' });
+    const approved = await data('POST', `/v1/payments/${upi.id}/confirm`, {
+      gatewayPayload: { approved: true },
+    });
+    expectIntent(approved);
+    expect(approved.status).toBe('succeeded');
+    // Without a pending action a proof alone is not an instrument: the method's own rules apply.
+    server.use(...createHandlers());
+    const fresh = await createIntent('netbanking', {}, 'g3');
+    await expectProblem(
+      await call('POST', `/v1/payments/${fresh.id}/confirm`, { gatewayPayload: { txn: 'T2' } }),
+      422,
+      'VALIDATION_FAILED'
+    );
   });
 
   it('wallet: processing, then succeeded; ota_wallet settles at once', async () => {

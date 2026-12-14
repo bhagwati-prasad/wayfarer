@@ -12,9 +12,12 @@
  * booking step after a successful payment is the optional `onPaid` callback); it only uses
  * `src/errors`, `src/utils` and type references. Card numbers, CVCs and gateway tokens never enter
  * the store, storage or a log line; the gateway client secret stays in memory (on the current
- * intent) and is never persisted or logged. The port never calls `fetch` itself (the injected
- * `http` does), touches `window` / `document` at call time only (SSR‑safe), keeps no module‑level
- * mutable state and raises only the error classes of `src/errors/index.js`.
+ * intent) and is never persisted or logged. Money is never moved twice by the SDK: intent creation
+ * carries a deterministic `Idempotency-Key`, a confirm is never retried automatically (and a double
+ * submit shares the confirm in flight), and what a gateway adapter reports is mapped to the SDK's
+ * statuses and `PaymentError` reasons before anything is recorded. The port never calls `fetch`
+ * itself (the injected `http` does), touches `window` / `document` at call time only (SSR‑safe),
+ * keeps no module‑level mutable state and raises only the error classes of `src/errors/index.js`.
  */
 
 import {
@@ -28,6 +31,7 @@ import {
   TimeoutError,
   UnsupportedError,
   ValidationError,
+  is,
   isSdkError,
   wrap,
 } from '../errors/index.js';
@@ -98,6 +102,8 @@ import { cardBrand as detectCardBrand, schemas, validate } from '../utils/valida
  * @property {() => number} [now]  Clock in epoch ms (default `Date.now`).
  * @property {OnPaid} [onPaid]  Booking step the composition root wires in (used when neither
  *   `ui.onPaid` nor `createPayments({ onPaid })` is given), e.g. a lazy `booking.waitForTicketing`.
+ *   Attaching the same parts again with an `onPaid` replaces it, so it can be wired after the
+ *   modules exist.
  */
 
 /**
@@ -116,6 +122,13 @@ import { cardBrand as detectCardBrand, schemas, validate } from '../utils/valida
  *   the port attaches itself at creation (any other `PaymentsAttachment` member may be given too).
  * @property {PaymentsAttachment['store']} [store]
  * @property {PaymentsAttachment['events']} [events]
+ */
+
+/**
+ * One caller of `waitForResult` on the shared poller of an intent: its promise, its own deadline
+ * and the clean‑up of its abort listener.
+ * @typedef {{ resolve: (intent: PaymentIntent) => void, reject: (error: unknown) => void,
+ *   timeoutMs: number, deadline: unknown, overdue: boolean, detach: () => void }} Waiter
  */
 
 /**
@@ -149,6 +162,8 @@ const MAX_TIMER_MS = 2147483647;
 const RETURN_STATE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Nested `requires_action` rounds one `handleAction` call may drive. */
 const MAX_ACTION_ROUNDS = 3;
+/** Intents whose last announced status is remembered (one event per status change, per intent). */
+const ANNOUNCED_MAX = 64;
 
 /** Initial `payment` slice (docs/README.md §5). */
 const INITIAL = Object.freeze({
@@ -259,18 +274,28 @@ const INTENT_PARAMS = Object.freeze([
 /** Slices saved for the redirect round trip (the search result set is too large and re‑fetchable). */
 const SNAPSHOT_SLICES = Object.freeze(['payment', 'booking', 'itinerary', 'ancillaries', 'offers']);
 
-/** Keys that are never written to storage, wherever they sit in the snapshot. */
+/**
+ * Keys that are never written to storage, wherever they sit in the snapshot. Compared without case
+ * and separators (`clientSecret`, `client_secret` and `Client-Secret` are one key); any key ending
+ * in `token(s)`, `secret` or `password` is dropped as well.
+ */
 const SECRET_KEYS = new Set([
-  'clientSecret',
-  'gatewayToken',
+  'clientsecret',
+  'gatewaytoken',
+  'gatewaypayload',
   'token',
   'cvc',
   'cvv',
-  'securityCode',
-  'cardNumber',
+  'cvn',
+  'securitycode',
+  'cardnumber',
   'pan',
-  'knownTravelerNumber',
-  'redressNumber',
+  'otp',
+  'devicedata',
+  'authorization',
+  'knowntravelernumber',
+  'redressnumber',
+  'certificatenumber',
 ]);
 
 /** Event emitted when an intent reaches a status. */
@@ -464,6 +489,82 @@ function gatewayStatus(result) {
   return GATEWAY_STATUSES[raw] || 'processing';
 }
 
+/** @param {unknown} e @returns {e is PaymentError} a `PaymentError`, also one from another copy of the SDK */
+function isPaymentError(e) {
+  return is(e, PaymentError);
+}
+
+/** @param {unknown} v @returns {boolean} a plain decimal string above zero (`'250.00'`) */
+function positiveAmount(v) {
+  return typeof v === 'string' && /^\d+(\.\d+)?$/.test(v.trim()) && /[1-9]/.test(v);
+}
+
+/** @param {string} key @returns {boolean} whether a snapshot key names a secret (see `SECRET_KEYS`) */
+function isSecretKey(key) {
+  const k = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return SECRET_KEYS.has(k) || /(tokens?|secret|password)$/.test(k);
+}
+
+/** @param {unknown} signal @returns {AbortSignal|undefined} the signal, when it is one */
+function signalOf(signal) {
+  return isObjectLike(signal) &&
+    typeof signal.aborted === 'boolean' &&
+    isFn(signal.addEventListener)
+    ? /** @type {AbortSignal} */ (/** @type {unknown} */ (signal))
+    : undefined;
+}
+
+/** @param {AbortSignal} signal @returns {SdkError} what an aborted signal rejects a waiter with */
+function abortErrorOf(signal) {
+  const reason = signal.reason;
+  if (isSdkError(reason)) return /** @type {SdkError} */ (reason);
+  const wrapped = reason === undefined || reason === null ? null : wrap(reason);
+  return wrapped && isAbort(wrapped)
+    ? wrapped
+    : new AbortError('The operation was aborted', { reason: 'aborted', cause: reason });
+}
+
+/**
+ * What a gateway adapter's `confirm` / `handleAction` resolved with, in the SDK's vocabulary: the
+ * status, the proof to hand to the backend (the adapter's `error` object never travels) and, for
+ * `failed` / `cancelled`, the error to reject with — the adapter's own `PaymentError` when it sent
+ * one in `payload.error` (Stripe, Razorpay), else one built from `payload.code` / `payload.message`.
+ * An error whose reason is `cancelled` makes the outcome `cancelled`, whatever the status said.
+ * @param {unknown} result
+ * @param {{ intent: { id?: string, bookingId?: string }, gateway: string, code: string, message: string }} fallback
+ *   `code` / `message`: what a failure without details is reported as
+ * @returns {{ status: 'succeeded'|'processing'|'requires_action'|'failed'|'cancelled', payload: Record<string, any>|null, error: SdkError|null }}
+ */
+function gatewayOutcome(result, fallback) {
+  const raw = isObjectLike(result) && isObjectLike(result.payload) ? result.payload : null;
+  let status = gatewayStatus(result);
+  /** @type {Record<string, any>|null} */
+  let payload = null;
+  if (raw) {
+    const proof = { ...raw };
+    delete proof.error;
+    if (Object.keys(proof).length > 0) payload = proof;
+  }
+  /** @type {SdkError|null} */
+  let error = null;
+  if (status === 'failed' || status === 'cancelled') {
+    const given = raw ? raw.error : undefined;
+    if (isSdkError(given)) {
+      error = /** @type {SdkError} */ (given);
+    } else if (status === 'cancelled') {
+      error = cancelledError(fallback.intent);
+    } else {
+      const source = isObjectLike(given) ? given : raw || {};
+      error = new PaymentError(str(source.message) || fallback.message, {
+        reason: reasonOf(source.code || source.reason || fallback.code),
+        details: { intentId: fallback.intent.id, gateway: fallback.gateway },
+      });
+    }
+    if (isPaymentError(error) && error.reason === 'cancelled') status = 'cancelled';
+  }
+  return { status, payload, error };
+}
+
 /**
  * Anything a gateway adapter threw → an `SdkError` (`PaymentError{reason:'gateway'}` unless the
  * error already says more: SDK errors, card declines, network failures, aborts and timeouts keep
@@ -547,7 +648,7 @@ function clock(ms) {
 
 /**
  * JSON‑safe copy of store data for storage: class instances (errors, DOM nodes) and functions are
- * dropped, secrets (`SECRET_KEYS`) and the travel documents of travelers are removed.
+ * dropped, secrets (`isSecretKey`) and the travel documents of travelers are removed.
  * @param {unknown} value
  * @param {number} [depth]
  * @returns {unknown} `undefined` when the value must not be stored
@@ -569,7 +670,7 @@ function scrub(value, depth = 0) {
   /** @type {Record<string, unknown>} */
   const out = {};
   for (const [key, item] of Object.entries(value)) {
-    if (key === '__proto__' || SECRET_KEYS.has(key) || (traveler && key === 'documents')) continue;
+    if (key === '__proto__' || isSecretKey(key) || (traveler && key === 'documents')) continue;
     const clean = scrub(item, depth + 1);
     if (clean !== undefined) out[key] = clean;
   }
@@ -755,15 +856,20 @@ export function createPayments(options = {}) {
   const mounted = new Map();
 
   /**
-   * Everything bound to one `attach()`: the injected parts plus the bookkeeping of this attachment
-   * (pollers, countdowns, DOM clean‑ups). `null` while detached.
+   * Everything bound to one `attach()`: the injected parts plus the bookkeeping of one payment
+   * session (pollers, countdowns, DOM clean‑ups, requests in flight, what was announced). `clear()`
+   * starts a new session on the same parts, so answers still on their way to the cleared one find
+   * it ended and write nothing. `null` while detached.
    * @type {null | {
    *   http: any, store: any, events: any, endpoints: any, storage: any, access: any,
    *   logger: any, timers: PaymentsTimers, now: () => number, onPaid: OnPaid|null,
-   *   waits: Map<string, { promise: Promise<PaymentIntent>, stop: (error: unknown) => void }>,
+   *   waits: Map<string, { join: (timeoutMs: number, signal?: AbortSignal) => Promise<PaymentIntent>, stop: (error: unknown) => void }>,
    *   cleanups: Set<() => void>, creating: Map<string, Promise<PaymentIntent>>,
+   *   confirming: Map<string, Promise<PaymentIntent>>,
+   *   resuming: Promise<(PaymentResult & { state?: object }) | null> | null,
    *   guards: Map<string, Function>, offs: Array<() => void>,
-   *   announced: string, methodsFor: string|null, quoteFor: { bookingId: string, method: string }|null,
+   *   announced: Map<string, string>, unsettled: Set<string>, ended: 'cleared'|'destroyed'|null,
+   *   methodsFor: string|null, quoteFor: { bookingId: string, method: string|null }|null,
    * }}
    */
   let a = null;
@@ -784,9 +890,22 @@ export function createPayments(options = {}) {
     return a;
   }
 
-  /** @param {NonNullable<typeof a>} at whether `at` is still the live attachment */
+  /** @param {NonNullable<typeof a>} at whether `at` is still the live session */
   function live(at) {
     return a === at;
+  }
+
+  /**
+   * Stop a pipeline whose session ended while it was waiting (`clear()` or `destroy()` ran): it
+   * must not go on creating intents, polling or rendering for a checkout that is gone.
+   * @param {NonNullable<typeof a>} at
+   * @throws {AbortError} `reason: 'cleared' | 'destroyed'`
+   */
+  function ensureLive(at) {
+    if (live(at)) return;
+    throw at.ended === 'cleared'
+      ? new AbortError('The payment state was cleared', { reason: 'cleared' })
+      : new AbortError('The payments port was destroyed', { reason: 'destroyed' });
   }
 
   /** @param {NonNullable<typeof a>} at @returns {typeof INITIAL & Record<string, any>} the slice */
@@ -852,8 +971,17 @@ export function createPayments(options = {}) {
     }
   }
 
-  /** @param {NonNullable<typeof a>} at remove the persisted intent id and return state */
-  function forget(at) {
+  /**
+   * Remove the persisted intent id and return state: all of it, or — given an intent id — only
+   * when it is that intent's (the round trip of another payment must survive).
+   * @param {NonNullable<typeof a>} at
+   * @param {string} [id]
+   */
+  function forget(at, id) {
+    if (id !== undefined) {
+      const stored = str(read(at, KEYS.intentId));
+      if (stored && stored !== id) return;
+    }
     safe(() => at.storage.remove(KEYS.intentId));
     safe(() => at.storage.remove(KEYS.returnState));
   }
@@ -890,15 +1018,29 @@ export function createPayments(options = {}) {
 
   /**
    * Make `intent` the current one in the slice (`status`, `action` and `error` follow it); a
-   * terminal intent has nothing left to resume, so its persisted keys go.
+   * terminal intent has nothing left to resume, so its persisted keys go. `background` news (a
+   * poll, a cancellation) of an intent that is not the current one never replaces a payment that
+   * is still under way in the slice.
    * @param {NonNullable<typeof a>} at
    * @param {PaymentIntent} intent
    * @param {string} action
    * @param {unknown} [error]
+   * @param {boolean} [background]
    */
-  function track(at, intent, action, error = null) {
+  function track(at, intent, action, error = null, background = false) {
     if (!live(at)) return;
-    const previous = stateOf(at).action;
+    const s = stateOf(at);
+    at.unsettled.delete(intent.id);
+    if (TERMINAL.has(intent.status)) forget(at, intent.id);
+    if (
+      background &&
+      isPlainObject(s.intent) &&
+      s.intent.id !== intent.id &&
+      !TERMINAL.has(s.intent.status)
+    ) {
+      return;
+    }
+    const previous = s.action;
     /** @type {unknown} */
     let next = null;
     if (intent.status === 'requires_action' && isPlainObject(intent.action)) {
@@ -909,11 +1051,29 @@ export function createPayments(options = {}) {
           : intent.action;
     }
     commit(at, { intent, status: intent.status, action: next, error }, action);
-    if (TERMINAL.has(intent.status)) forget(at);
   }
 
   /**
-   * Emit the event of the intent's status once per status (and once per distinct action).
+   * Remember the last thing announced for an intent (the newest `ANNOUNCED_MAX` intents).
+   * @param {NonNullable<typeof a>} at
+   * @param {unknown} id
+   * @param {string} key
+   * @returns {boolean} `false` when that is what was announced last for it
+   */
+  function mark(at, id, key) {
+    const intentId = String(id ?? '');
+    if (at.announced.get(intentId) === key) return false;
+    at.announced.delete(intentId);
+    at.announced.set(intentId, key);
+    if (at.announced.size > ANNOUNCED_MAX) {
+      at.announced.delete(/** @type {string} */ (at.announced.keys().next().value));
+    }
+    return true;
+  }
+
+  /**
+   * Emit the event of the intent's status once per status (and once per distinct action), per
+   * intent.
    * @param {NonNullable<typeof a>} at
    * @param {PaymentIntent} intent
    * @param {unknown} [error]
@@ -925,9 +1085,7 @@ export function createPayments(options = {}) {
     const step = act
       ? `${intent.action.type}|${intent.action.url || intent.action.deepLink || ''}|${intent.action.expiresAt || ''}`
       : '';
-    const key = `${intent.id}|${intent.status}|${step}`;
-    if (at.announced === key) return;
-    at.announced = key;
+    if (!mark(at, intent.id, `${intent.status}|${step}`)) return;
     /** @type {Record<string, unknown>} */
     const payload = { intent };
     if (act) payload.action = intent.action;
@@ -941,17 +1099,18 @@ export function createPayments(options = {}) {
    * @param {NonNullable<typeof a>} at
    * @param {PaymentIntent} intent
    * @param {string} action
+   * @param {boolean} [background]  see `track`
    * @returns {PaymentIntent}
    * @throws {PaymentError}
    */
-  function settle(at, intent, action) {
+  function settle(at, intent, action, background = false) {
     if (intent.status === 'failed' || intent.status === 'cancelled') {
       const error = intent.status === 'failed' ? failureError(intent) : cancelledError(intent);
-      track(at, intent, action, error);
+      track(at, intent, action, error, background);
       announce(at, intent, error);
       throw error;
     }
-    track(at, intent, action);
+    track(at, intent, action, null, background);
     announce(at, intent);
     return intent;
   }
@@ -966,27 +1125,28 @@ export function createPayments(options = {}) {
   function failed(at, intent, error) {
     if (!live(at)) return;
     commit(at, { error }, 'error');
-    const key = `${(intent && intent.id) || ''}|failed|`;
-    if (at.announced === key) return;
-    at.announced = key;
+    if (!mark(at, intent && intent.id, 'failed|')) return;
     emit(at, 'payment:failed', { intent: intent || null, error });
   }
 
   /**
-   * Normalise the error of a payment step and record it. A `PaymentError` from the backend on the
-   * current, still open intent marks that intent `failed` locally (the next fetch corrects it).
+   * Normalise the error of a payment step and record it. A `PaymentError` on the current, still
+   * open intent marks that intent `failed` (or `cancelled`) in the slice. `local` says the backend
+   * has not heard of the failure (the gateway reported it): the intent may still be open there, so
+   * `retry` aborts it before replacing it.
    * @param {NonNullable<typeof a>} at
    * @param {string|undefined} intentId
    * @param {unknown} e
+   * @param {boolean} [local]
    * @returns {SdkError}
    */
-  function flowError(at, intentId, e) {
+  function flowError(at, intentId, e, local = false) {
     const error = /** @type {SdkError} */ (isSdkError(e) ? e : wrap(e));
     if (!live(at) || isAbort(error)) return error;
     const current = stateOf(at).intent;
     const mine = isPlainObject(current) && (!intentId || current.id === intentId) ? current : null;
     if (
-      error instanceof PaymentError &&
+      isPaymentError(error) &&
       error.reason !== 'requires_action' &&
       error.reason !== 'method_unavailable'
     ) {
@@ -1001,6 +1161,7 @@ export function createPayments(options = {}) {
         if (closed.status === 'cancelled') delete closed.failure;
         track(at, /** @type {PaymentIntent} */ (closed), 'intent/failed', error);
         announce(at, /** @type {PaymentIntent} */ (closed), error);
+        if (local) at.unsettled.add(String(mine.id));
       } else {
         failed(at, mine || (intentId ? { id: intentId } : null), error);
       }
@@ -1135,7 +1296,26 @@ export function createPayments(options = {}) {
       if (str(prefs.locale)) context.locale = prefs.locale;
       if (str(prefs.currency)) context.currency = prefs.currency;
     }
+    // The gateway charges in the currency of the intent, whatever the display currency is.
+    if (isPlainObject(context.amount) && str(context.amount.currency)) {
+      context.currency = context.amount.currency;
+    }
     return context;
+  }
+
+  /**
+   * The action as a gateway adapter gets it: with the client secret of the intent among its
+   * `params` when the backend did not repeat it there (a copy, in memory only — the slice and the
+   * events keep the action as the backend sent it).
+   * @param {PaymentIntent} intent
+   * @param {PaymentAction} action
+   * @returns {PaymentAction}
+   */
+  function forGateway(intent, action) {
+    const secret = str(intent.clientSecret);
+    const params = isPlainObject(action.params) ? action.params : {};
+    if (!secret || str(params.clientSecret) || str(params.client_secret)) return action;
+    return { ...action, params: { ...params, clientSecret: secret } };
   }
 
   /**
@@ -1189,8 +1369,10 @@ export function createPayments(options = {}) {
   }
 
   /**
-   * Mount the gateway's hosted payment element for `intent.method.gateway` (`adapter.load()` first).
-   * Effects: dom · gateway script load.
+   * Mount the gateway's hosted payment element for `intent.method.gateway` (`adapter.load()` first,
+   * once per adapter). The adapter gets `mountOptions` over the port's context (`clientSecret`,
+   * `amount`, `currency`, `returnUrl`, `locale`), plus `intent` and `payments`. Effects: dom ·
+   * gateway script load.
    * @param {PaymentIntent} [intent]  default: the current intent
    * @param {HTMLElement|string} container  host element (or a selector)
    * @param {{ style?: object, fields?: object }} [mountOptions]
@@ -1225,7 +1407,12 @@ export function createPayments(options = {}) {
     const given = isPlainObject(mountOptions) ? mountOptions : {};
     let element;
     try {
-      element = await adapter.mount(host, { ...given, ...adapterContext(target) });
+      element = await adapter.mount(host, {
+        ...adapterContext(target),
+        ...given,
+        intent: target,
+        payments: port,
+      });
     } catch (e) {
       throw gatewayError(e);
     }
@@ -1355,6 +1542,11 @@ export function createPayments(options = {}) {
   function creditsChanged(at, id, quote, action) {
     if (!live(at)) return;
     const credits = Array.isArray(quote.credits) ? quote.credits : [];
+    // The quote in the slice is this booking's from now on: an intent created next is for its amount.
+    at.quoteFor = {
+      bookingId: id,
+      method: at.quoteFor && at.quoteFor.bookingId === id ? at.quoteFor.method : null,
+    };
     commit(at, { quote, credits }, action);
     emit(at, 'wallet:updated', { bookingId: id, reserved: credits, quote });
   }
@@ -1379,8 +1571,13 @@ export function createPayments(options = {}) {
     const body = {};
     if (credits.wallet !== undefined && credits.wallet !== null) {
       const w = credits.wallet;
-      if (w !== 'max' && !(isPlainObject(w) && str(w.amount) && str(w.currency))) {
-        throw invalid('credits.apply', 'wallet', 'type', "wallet must be a Money or 'max'");
+      if (w !== 'max' && !(isPlainObject(w) && positiveAmount(w.amount) && str(w.currency))) {
+        throw invalid(
+          'credits.apply',
+          'wallet',
+          'type',
+          "wallet must be a Money above zero or 'max'"
+        );
       }
       body.wallet = w;
     }
@@ -1411,7 +1608,9 @@ export function createPayments(options = {}) {
         'one of wallet, points, giftCardCode or voucherId is required'
       );
     }
-    if (at.quoteFor && at.quoteFor.bookingId === id) body.method = at.quoteFor.method;
+    if (at.quoteFor && at.quoteFor.bookingId === id && at.quoteFor.method) {
+      body.method = at.quoteFor.method;
+    }
     const res = await at.http.post(
       at.endpoints.get('payments.credits.apply', { id }),
       body,
@@ -1498,7 +1697,8 @@ export function createPayments(options = {}) {
 
   /**
    * Create the server‑side intent for the quoted amount (after credits). Idempotent per booking +
-   * method (+ quoted amount): the same call returns the same intent. Effects: net
+   * method (+ the amount last quoted for the booking, credits included): the same call returns the
+   * same intent, a changed amount is a new one. Effects: net
    * `POST /bookings/{id}/payments` (with `Idempotency-Key`) · state `payment.intent`,
    * `payment.status` · storage `payment.intent.id`, `payment.returnState` · emit
    * `payment:intentCreated`.
@@ -1515,7 +1715,14 @@ export function createPayments(options = {}) {
     const p = methodParams(params, 'createIntent');
     const s = stateOf(at);
     const known = Array.isArray(s.methods) && at.methodsFor === id ? s.methods : null;
-    const method = known ? known.find((m) => isPlainObject(m) && m.type === p.method) : undefined;
+    /** The method of that kind — on the named gateway when it is listed — an available one first. */
+    let method;
+    if (known) {
+      const ofType = known.filter((m) => isPlainObject(m) && m.type === p.method);
+      const onGateway = str(p.gateway) ? ofType.filter((m) => m.gateway === str(p.gateway)) : [];
+      const candidates = onGateway.length > 0 ? onGateway : ofType;
+      method = candidates.find((m) => m.available !== false) || candidates[0];
+    }
     if (known && (!method || method.available === false)) {
       const error = new PaymentError(
         (method && str(method.unavailableReason)) ||
@@ -1568,7 +1775,7 @@ export function createPayments(options = {}) {
       }
       const intent = asIntent(unwrap(res));
       if (!live(at)) return intent;
-      at.announced = '';
+      at.announced.delete(intent.id);
       track(at, intent, 'intent/created');
       if (!TERMINAL.has(intent.status)) persist(at, intent);
       emit(at, 'payment:intentCreated', { intent });
@@ -1590,7 +1797,10 @@ export function createPayments(options = {}) {
   }
 
   /**
-   * `POST /payments/{id}/confirm` and the bookkeeping of its answer.
+   * `POST /payments/{id}/confirm` and the bookkeeping of its answer. A confirm moves money and is
+   * not idempotent, so it is sent once: no `Idempotency-Key` of the SDK's making and `retries: 0`,
+   * unless the caller vouches for a retry with an `idempotencyKey` (or `retries`) of their own. A
+   * confirm whose answer was lost is settled by `waitForResult`, never by sending it again.
    * @param {NonNullable<typeof a>} at
    * @param {string} id
    * @param {Record<string, unknown>} body
@@ -1598,14 +1808,14 @@ export function createPayments(options = {}) {
    * @returns {Promise<PaymentIntent>}
    */
   async function confirmServer(at, id, body, opts) {
+    const given = isPlainObject(opts) ? opts : {};
+    const once = given.idempotencyKey === undefined && given.retries === undefined;
     let res;
     try {
       res = await at.http.post(
         at.endpoints.get('payments.confirm', { id }),
         body,
-        // One key per attempt: automatic retries of this very call are safe, a later confirm of the
-        // same intent (after a challenge) is a new request.
-        requestOpts(opts, { idempotencyKey: `payment-confirm-${uuid()}` })
+        requestOpts(opts, once ? { retries: 0 } : {})
       );
     } catch (e) {
       throw flowError(at, id, e);
@@ -1616,12 +1826,99 @@ export function createPayments(options = {}) {
   }
 
   /**
+   * The customer backed out at the gateway (closed the checkout, cancelled the challenge): abort
+   * the intent on the backend too, so nothing stays reserved for it, and hand back the error to
+   * reject with. When the backend cannot be told, the intent is closed in the slice only.
+   * @param {NonNullable<typeof a>} at
+   * @param {PaymentIntent} intent
+   * @param {SdkError} error
+   * @param {RequestOpts} [opts]
+   * @returns {Promise<SdkError>}
+   */
+  async function dismissed(at, intent, error, opts) {
+    if (!live(at)) return error;
+    try {
+      await cancelOn(at, String(intent.id), opts, error);
+    } catch (e) {
+      log(at, 'debug', 'payments: the dismissed intent could not be cancelled', {
+        intentId: intent.id,
+        error: e,
+      });
+      // Already final on the backend (paid elsewhere, expired): only the error is recorded.
+      if (is(e, ConflictError)) commit(at, { error }, 'error');
+      else flowError(at, String(intent.id), error, true);
+    }
+    return error;
+  }
+
+  /**
+   * One confirm of one intent (see `confirmImpl`).
+   * @param {NonNullable<typeof a>} at
+   * @param {string} id
+   * @param {Record<string, any>} p  validated `ConfirmParams`
+   * @param {RequestOpts} [opts]
+   * @returns {Promise<PaymentIntent>}
+   */
+  async function confirmOnce(at, id, p, opts) {
+    const current = stateOf(at).intent;
+    /** @type {PaymentIntent|null} */
+    let intent = isPlainObject(current) && current.id === id ? current : null;
+    // Already paid: there is nothing to submit a second time.
+    if (intent && intent.status === 'succeeded') return intent;
+    // A new attempt announces its own outcome, even when it ends like the previous one.
+    at.announced.delete(id);
+    const body = pickDefined(p, CONFIRM_KEYS);
+    const element = p.element;
+    if (isObjectLike(element) && body.token === undefined && body.gatewayPayload === undefined) {
+      // The gateway needs the whole intent (client secret, gateway name): fetch one that is not current.
+      if (!intent) {
+        intent = await fetchIntent(at, id, 'payments.waitForResult', opts);
+        ensureLive(at);
+      }
+      const adapter = adapterFor(intent, element);
+      if (isFn(adapter.confirm)) {
+        let result;
+        try {
+          await loaded(adapter, intent);
+          result = await adapter.confirm(intent, /** @type {GatewayElement} */ (element));
+        } catch (e) {
+          throw flowError(at, id, gatewayError(e), true);
+        }
+        const outcome = gatewayOutcome(result, {
+          intent,
+          gateway: adapter.name,
+          code: 'declined',
+          message: 'The gateway declined the payment',
+        });
+        if (outcome.status === 'cancelled') {
+          throw await dismissed(at, intent, /** @type {SdkError} */ (outcome.error), opts);
+        }
+        if (outcome.status === 'failed') throw flowError(at, id, outcome.error, true);
+        // What the gateway did is done, whatever happened to the session meanwhile: the backend
+        // must hear of it.
+        body.gatewayPayload = outcome.payload || { status: outcome.status };
+      } else if (isFn(adapter.tokenize)) {
+        body.token = (await tokenize(/** @type {GatewayElement} */ (element))).token;
+      } else {
+        throw new UnsupportedError(
+          `payments.confirm: gateway '${adapter.name}' can neither confirm nor tokenize an element`,
+          { feature: `payments.gateway.${adapter.name}.confirm` }
+        );
+      }
+    }
+    return confirmServer(at, id, body, opts);
+  }
+
+  /**
    * Submit the instrument: a gateway token, a mounted element (confirmed or tokenized by its
    * adapter first), a UPI address, a bank, a wallet, or the proof a gateway handed back. Resolves
-   * with status `processing | requires_action | succeeded`. Effects: net
-   * `POST /payments/{id}/confirm` (and / or the gateway's own confirm) · state `payment.intent` ·
-   * emit `payment:processing | payment:actionRequired | payment:succeeded` (`payment:failed` on a
-   * decline).
+   * with status `processing | requires_action | succeeded`. The confirm is sent once — never
+   * retried automatically — and a second call for the same intent while one is in flight (a double
+   * submit) shares it instead of paying twice; an intent that already succeeded resolves as it is.
+   * A gateway that reports the customer backed out cancels the intent (`payment:cancelled`).
+   * Effects: net `POST /payments/{id}/confirm` (and / or the gateway's own confirm; possibly
+   * `POST /payments/{id}/cancel`) · state `payment.intent` · emit `payment:processing |
+   * payment:actionRequired | payment:succeeded` (`payment:failed` on a decline).
    * @param {string} [intentId]
    * @param {ConfirmParams} [params]
    * @param {RequestOpts} [opts]
@@ -1638,50 +1935,15 @@ export function createPayments(options = {}) {
     if (p.upiFlow !== undefined && p.upiFlow !== 'collect' && p.upiFlow !== 'intent') {
       throw invalid('confirm', 'upiFlow', 'enum', "upiFlow must be 'collect' or 'intent'");
     }
-    const body = pickDefined(p, CONFIRM_KEYS);
-    const element = p.element;
-    if (isObjectLike(element) && body.token === undefined && body.gatewayPayload === undefined) {
-      const current = stateOf(at).intent;
-      /** @type {PaymentIntent|null} */
-      let intent = isPlainObject(current) && current.id === id ? current : null;
-      // The gateway needs the whole intent (client secret, gateway name): fetch one that is not current.
-      if (!intent) intent = await fetchIntent(at, id, 'payments.waitForResult', opts);
-      const adapter = adapterFor(intent, element);
-      if (isFn(adapter.confirm)) {
-        let result;
-        try {
-          await loaded(adapter, intent);
-          result = await adapter.confirm(intent, /** @type {GatewayElement} */ (element));
-        } catch (e) {
-          throw flowError(at, id, gatewayError(e));
-        }
-        const status = gatewayStatus(result);
-        if (status === 'failed' || status === 'cancelled') {
-          const payload =
-            isObjectLike(result) && isObjectLike(result.payload) ? result.payload : {};
-          throw flowError(
-            at,
-            id,
-            status === 'cancelled'
-              ? cancelledError(intent)
-              : new PaymentError(str(payload.message) || 'The gateway declined the payment', {
-                  reason: reasonOf(payload.code || payload.reason || 'declined'),
-                  details: { intentId: id, gateway: adapter.name },
-                })
-          );
-        }
-        body.gatewayPayload =
-          isObjectLike(result) && isObjectLike(result.payload) ? result.payload : { status };
-      } else if (isFn(adapter.tokenize)) {
-        body.token = (await tokenize(/** @type {GatewayElement} */ (element))).token;
-      } else {
-        throw new UnsupportedError(
-          `payments.confirm: gateway '${adapter.name}' can neither confirm nor tokenize an element`,
-          { feature: `payments.gateway.${adapter.name}.confirm` }
-        );
-      }
-    }
-    return confirmServer(at, id, body, opts);
+    const running = at.confirming.get(id);
+    if (running) return running;
+    const run = confirmOnce(at, id, p, opts);
+    at.confirming.set(id, run);
+    const done = () => {
+      if (at.confirming.get(id) === run) at.confirming.delete(id);
+    };
+    run.then(done, done);
+    return run;
   }
 
   // ── waiting for the result ──
@@ -1699,57 +1961,72 @@ export function createPayments(options = {}) {
   }
 
   /**
-   * Poll one intent until it is terminal. One poller per intent id: a second caller shares it.
+   * The poller of one intent: started by the first waiter, shared by the others (one request
+   * stream per intent), stopped as soon as it has a final answer, when its last waiter has left, or
+   * by `cancel` / `clear` / `destroy`. Every waiter keeps a deadline and an abort signal of its
+   * own; the poller's requests carry neither. A poll that fails with a retryable error is not the
+   * result of the payment: the poller keeps going.
    * @param {NonNullable<typeof a>} at
    * @param {string} id
-   * @param {number} timeoutMs
-   * @param {number} intervalMs
-   * @param {RequestOpts} [opts]
-   * @returns {Promise<PaymentIntent>}
+   * @param {number} intervalMs  of the first waiter
+   * @param {RequestOpts} [opts]  of the first waiter (without its `signal`)
+   * @returns {{ join: (timeoutMs: number, signal?: AbortSignal) => Promise<PaymentIntent>, stop: (error: unknown) => void }}
    */
-  function poll(at, id, timeoutMs, intervalMs, opts) {
+  function watch(at, id, intervalMs, opts) {
     const running = at.waits.get(id);
-    if (running) return running.promise;
+    if (running) return running;
+    /** @type {Set<Waiter>} */
+    const waiters = new Set();
     /** @type {unknown} */
     let timer = null;
-    /** @type {unknown} */
-    let deadline = null;
     let busy = false;
-    let overdue = false;
     let done = false;
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    /** @type {(intent: PaymentIntent) => void} */
-    let resolveFn = () => {};
-    /** @type {(error: unknown) => void} */
-    let rejectFn = () => {};
-    /** @type {Promise<PaymentIntent>} */
-    const promise = new Promise((resolve, reject) => {
-      resolveFn = resolve;
-      rejectFn = reject;
-    });
+    /** @type {Record<string, any>} */
+    const shared = { ...(isPlainObject(opts) ? opts : {}) };
+    delete shared.signal;
 
-    /** @param {() => void} outcome */
+    /** @param {Waiter} w */
+    const release = (w) => {
+      if (w.deadline !== null) at.timers.clearTimeout(w.deadline);
+      w.deadline = null;
+      w.detach();
+      waiters.delete(w);
+    };
+    /** @param {(w: Waiter) => void} outcome */
     const finish = (outcome) => {
       if (done) return;
       done = true;
       if (timer !== null) at.timers.clearTimeout(timer);
-      if (deadline !== null) at.timers.clearTimeout(deadline);
-      timer = deadline = null;
+      timer = null;
       if (at.waits.get(id) === entry) at.waits.delete(id);
-      outcome();
+      for (const w of [...waiters]) {
+        release(w);
+        outcome(w);
+      }
       // Release a request still in flight (a stopped poller must not keep the network busy).
       if (busy && controller) safe(() => controller.abort());
     };
-    const timedOut = () =>
-      finish(() =>
-        rejectFn(
-          new TimeoutError(`Payment ${id} did not reach a final status within ${timeoutMs} ms`, {
-            timeoutMs,
-            details: { intentId: id },
-          })
-        )
+    /** One waiter leaves with an error; the last one to leave takes the poller with it. */
+    const drop = (/** @type {Waiter} */ w, /** @type {unknown} */ error) => {
+      if (!waiters.has(w)) return;
+      release(w);
+      w.reject(error);
+      if (waiters.size === 0) finish(() => {});
+    };
+    /** @param {Waiter} w */
+    const expire = (w) =>
+      drop(
+        w,
+        new TimeoutError(`Payment ${id} did not reach a final status within ${w.timeoutMs} ms`, {
+          timeoutMs: w.timeoutMs,
+          details: { intentId: id },
+        })
       );
-    const schedule = () => {
+    /** After a poll without a final answer: waiters out of time leave, the others poll on. */
+    const proceed = () => {
+      for (const w of [...waiters]) if (w.overdue) expire(w);
+      if (done) return;
       timer = at.timers.setTimeout(() => {
         timer = null;
         step();
@@ -1764,67 +2041,118 @@ export function createPayments(options = {}) {
           at,
           id,
           'payments.waitForResult',
-          opts,
+          shared,
           controller ? controller.signal : undefined
         );
       } catch (e) {
         busy = false;
         if (done) return;
         const error = /** @type {SdkError} */ (isSdkError(e) ? e : wrap(e));
-        // A transient failure of one poll is not the result of the payment: keep polling.
-        if (!isAbort(error) && error.retryable === true) {
-          if (overdue) timedOut();
-          else schedule();
-          return;
-        }
-        finish(() => rejectFn(error));
+        if (!isAbort(error) && error.retryable === true) proceed();
+        else finish((w) => w.reject(error));
         return;
       }
       busy = false;
       if (done) return;
       if (!live(at)) {
-        finish(() =>
-          rejectFn(new AbortError('The payments port was detached', { reason: 'destroyed' }))
+        finish((w) =>
+          w.reject(new AbortError('The payments port was detached', { reason: 'destroyed' }))
         );
         return;
       }
       try {
-        const settled = settle(at, intent, 'intent/polled');
+        const settled = settle(at, intent, 'intent/polled', true);
         if (settled.status === 'succeeded') {
-          finish(() => resolveFn(settled));
+          finish((w) => w.resolve(settled));
           return;
         }
       } catch (e) {
-        finish(() => rejectFn(e));
+        finish((w) => w.reject(e));
         return;
       }
-      if (overdue) timedOut();
-      else schedule();
+      proceed();
     };
     const entry = {
-      promise,
-      stop: (/** @type {unknown} */ error) => finish(() => rejectFn(error)),
+      /** @param {number} timeoutMs @param {AbortSignal} [signal] @returns {Promise<PaymentIntent>} */
+      join: (timeoutMs, signal) =>
+        new Promise((resolve, reject) => {
+          if (done || (signal && signal.aborted)) {
+            reject(
+              signal && signal.aborted
+                ? abortErrorOf(signal)
+                : new AbortError('The payment is no longer being watched', { reason: 'stopped' })
+            );
+            if (waiters.size === 0) finish(() => {});
+            return;
+          }
+          /** @type {Waiter} */
+          const w = {
+            resolve,
+            reject,
+            timeoutMs,
+            deadline: null,
+            overdue: false,
+            detach: () => {},
+          };
+          waiters.add(w);
+          if (signal) {
+            const onAbort = () => drop(w, abortErrorOf(signal));
+            signal.addEventListener('abort', onAbort, { once: true });
+            w.detach = () => signal.removeEventListener('abort', onAbort);
+          }
+          if (Number.isFinite(timeoutMs)) {
+            w.deadline = at.timers.setTimeout(
+              () => {
+                w.deadline = null;
+                w.overdue = true;
+                // A poll in flight is allowed to finish: its answer decides between result and timeout.
+                if (!busy) expire(w);
+              },
+              Math.min(timeoutMs, MAX_TIMER_MS)
+            );
+          }
+        }),
+      stop: (/** @type {unknown} */ error) => finish((w) => w.reject(error)),
     };
     at.waits.set(id, entry);
-    if (Number.isFinite(timeoutMs)) {
-      deadline = at.timers.setTimeout(
-        () => {
-          deadline = null;
-          overdue = true;
-          // A poll in flight is allowed to finish: its answer decides between result and timeout.
-          if (!busy) timedOut();
-        },
-        Math.min(timeoutMs, MAX_TIMER_MS)
-      );
-    }
     step();
-    return promise;
+    return entry;
+  }
+
+  /**
+   * `waitForResult` on a given session (see `waitImpl`).
+   * @param {NonNullable<typeof a>} at
+   * @param {string} id
+   * @param {{ timeoutMs?: number, intervalMs?: number }} [waitOptions]
+   * @param {RequestOpts} [opts]
+   * @returns {Promise<PaymentIntent>}
+   */
+  async function waitOn(at, id, waitOptions, opts) {
+    ensureLive(at);
+    const w = isPlainObject(waitOptions) ? waitOptions : {};
+    const timeoutMs = w.timeoutMs === undefined ? DEFAULT_WAIT_MS : w.timeoutMs;
+    if (typeof timeoutMs !== 'number' || Number.isNaN(timeoutMs) || timeoutMs <= 0) {
+      throw invalid('waitForResult', 'timeoutMs', 'type', 'timeoutMs must be a positive number');
+    }
+    const intervalMs = w.intervalMs === undefined ? pollIntervalMs : w.intervalMs;
+    if (typeof intervalMs !== 'number' || !Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw invalid('waitForResult', 'intervalMs', 'type', 'intervalMs must be a positive number');
+    }
+    const signal = signalOf(isPlainObject(opts) ? opts.signal : undefined);
+    try {
+      return await watch(at, id, intervalMs, opts).join(timeoutMs, signal);
+    } catch (e) {
+      if (live(at) && !isAbort(e) && !isPaymentError(e)) commit(at, { error: e }, 'error');
+      throw e;
+    }
   }
 
   /**
    * Poll until the intent is terminal: resolves on `succeeded`, rejects with `PaymentError` on
    * `failed` / `cancelled` and with `TimeoutError` after `timeoutMs` (the status then stays as it
-   * was). Effects: net `GET /payments/{id}` ×n · state `payment.intent`, `payment.status` · timer ·
+   * was). Concurrent waits for one intent share one poller (the interval and request options of
+   * the first), each with its own `timeoutMs` and `opts.signal`; polling stops with the last of
+   * them. Effects: net `GET /payments/{id}` ×n · state `payment.intent`, `payment.status` · timer ·
    * emit `payment:succeeded | payment:failed | payment:cancelled`.
    * @param {string} [intentId]
    * @param {{ timeoutMs?: number, intervalMs?: number }} [waitOptions]  defaults `180000` / the
@@ -1836,22 +2164,7 @@ export function createPayments(options = {}) {
   async function waitImpl(intentId, waitOptions = {}, opts) {
     const at = need('waitForResult');
     const id = intentIdOf(intentId, 'waitForResult');
-    const w = isPlainObject(waitOptions) ? waitOptions : {};
-    const timeoutMs = w.timeoutMs === undefined ? DEFAULT_WAIT_MS : w.timeoutMs;
-    if (typeof timeoutMs !== 'number' || Number.isNaN(timeoutMs) || timeoutMs <= 0) {
-      throw invalid('waitForResult', 'timeoutMs', 'type', 'timeoutMs must be a positive number');
-    }
-    const intervalMs = w.intervalMs === undefined ? pollIntervalMs : w.intervalMs;
-    if (typeof intervalMs !== 'number' || !Number.isFinite(intervalMs) || intervalMs <= 0) {
-      throw invalid('waitForResult', 'intervalMs', 'type', 'intervalMs must be a positive number');
-    }
-    try {
-      return await poll(at, id, timeoutMs, intervalMs, opts);
-    } catch (e) {
-      if (live(at) && !isAbort(e) && !(e instanceof PaymentError))
-        commit(at, { error: e }, 'error');
-      throw e;
-    }
+    return waitOn(at, id, waitOptions, opts);
   }
 
   // ── customer actions ──
@@ -1987,9 +2300,9 @@ export function createPayments(options = {}) {
     const until = expiryOf(action);
     const timeoutMs = until === null ? DEFAULT_WAIT_MS : Math.max(1, until - at.now());
     try {
-      return await waitImpl(intent.id, { timeoutMs }, undefined);
+      return await waitOn(at, intent.id, { timeoutMs }, undefined);
     } catch (e) {
-      if (until !== null && e instanceof TimeoutError && live(at)) {
+      if (until !== null && is(e, TimeoutError) && live(at)) {
         const error = new PaymentError('The payment request expired before it was completed', {
           reason: 'expired',
           cause: e,
@@ -2011,10 +2324,14 @@ export function createPayments(options = {}) {
    * Drive `intent.action`, then continue to `waitForResult`: `redirect` persists the state, emits
    * `payment:redirecting` and navigates (resolving with the still pending intent; `onRedirect`
    * returning `false` suppresses the navigation and polls instead); `iframe` / `native_sdk` go to
-   * the gateway adapter's `handleAction(action, container|null)`, or — for an iframe — are rendered
-   * into `container`; `upi_collect` / `upi_intent` / `otp` / `poll` are watched by the SDK with a
-   * countdown from `action.expiresAt` (`payment.action.remainingMs`; a UPI intent is rendered into
-   * `container`, or its deep link opened). Effects: dom (iframe / QR) · nav · storage
+   * the gateway adapter's `handleAction(action, container|null)` — its proof is handed to the
+   * backend, its failure rejects with the gateway's own `PaymentError`, and a customer who backed
+   * out cancels the intent (`payment:cancelled`) — or, for an iframe without such an adapter, are
+   * rendered into `container` (`action.html` is trusted backend markup: it runs in an iframe of
+   * the page's origin); `upi_collect` / `upi_intent` / `otp` / `poll` are watched by the SDK with
+   * a countdown from `action.expiresAt` (`payment.action.remainingMs`; a UPI intent is rendered
+   * into `container`, or its deep link opened). A step still open when the action expires rejects
+   * with `PaymentError{reason:'expired'}`. Effects: dom (iframe / QR) · nav · storage
    * `payment.returnState` · state `payment.action` · timer · emit `payment:actionRequired`,
    * `payment:redirecting` and the outcome's event.
    * @param {PaymentIntent} [intent]  default: the current intent
@@ -2034,7 +2351,7 @@ export function createPayments(options = {}) {
     if (TERMINAL.has(current.status)) return settle(at, current, 'intent/action');
     const action =
       current.status === 'requires_action' && isPlainObject(current.action) ? current.action : null;
-    if (!action) return waitImpl(current.id, {}, undefined);
+    if (!action) return waitOn(at, current.id, {}, undefined);
     track(at, current, 'intent/action');
     announce(at, current);
     const adapter = adapterOf(current);
@@ -2066,32 +2383,43 @@ export function createPayments(options = {}) {
       let result;
       try {
         await loaded(adapter, current);
-        result = await adapter.handleAction(action, host);
+        result = await adapter.handleAction(forGateway(current, action), host);
       } catch (e) {
         const error = gatewayError(e);
         if (!isAbort(error)) failed(at, current, error);
         throw error;
       }
-      const status = gatewayStatus(result);
-      if (status === 'failed' || status === 'cancelled') {
-        const error =
-          status === 'cancelled'
-            ? cancelledError(current)
-            : new PaymentError('The payment could not be authenticated', {
-                reason: 'authentication_failed',
-                details: { intentId: current.id, gateway: adapter.name },
-              });
-        failed(at, current, error);
-        throw error;
+      const outcome = gatewayOutcome(result, {
+        intent: current,
+        gateway: adapter.name,
+        code: 'authentication_failed',
+        message: 'The payment could not be authenticated',
+      });
+      if (outcome.status === 'cancelled') {
+        throw await dismissed(at, current, /** @type {SdkError} */ (outcome.error));
       }
-      if (isObjectLike(result) && isObjectLike(result.payload)) {
-        const next = await confirmServer(at, current.id, { gatewayPayload: result.payload });
+      if (outcome.status === 'failed') {
+        failed(at, current, outcome.error);
+        throw outcome.error;
+      }
+      if (outcome.payload) {
+        // The proof goes to the backend whatever happened to the session meanwhile.
+        const next = await confirmServer(at, current.id, { gatewayPayload: outcome.payload });
+        ensureLive(at);
         if (next.status === 'succeeded') return next;
-        if (next.status === 'requires_action' && round < MAX_ACTION_ROUNDS) {
-          return handleActionImpl(next, u, round + 1);
+        if (next.status === 'requires_action' && isPlainObject(next.action)) {
+          return round < MAX_ACTION_ROUNDS
+            ? handleActionImpl(next, u, round + 1)
+            : waitForAction(at, next, next.action);
         }
+        // The step is done and the payment is being processed: the action's expiry no longer applies.
+        return waitOn(at, next.id, {}, undefined);
       }
-      return waitForAction(at, current, action);
+      ensureLive(at);
+      // No proof to hand over: the backend hears of the outcome from the gateway itself.
+      return outcome.status === 'requires_action'
+        ? waitForAction(at, current, action)
+        : waitOn(at, current.id, {}, undefined);
     }
 
     if (action.type === 'iframe') {
@@ -2170,7 +2498,9 @@ export function createPayments(options = {}) {
    * to collect one (and unmounted afterwards). Resolves
    * `{ intent, booking }`; after a full‑page redirect it resolves with the pending intent and
    * `booking: null` (the page is leaving — continue with `resumeAfterRedirect`). Without an
-   * `onPaid` callback `booking` is the store's current booking, or `null`. Effects: union of the
+   * `onPaid` callback `booking` is the store's current booking, or `null`. A pipeline that is
+   * still running when `clear()` / `destroy()` is called stops at its next step with `AbortError`
+   * (a proof the gateway already produced is still handed to the backend). Effects: union of the
    * steps.
    * @param {string|undefined} bookingId
    * @param {CreateIntentParams & ConfirmParams} params
@@ -2187,12 +2517,14 @@ export function createPayments(options = {}) {
     let intent;
     try {
       await quoteImpl(id, pickDefined(p, ['method', 'savedMethodId', 'emiPlanId', 'currency']));
+      ensureLive(at);
       intent = await createIntentImpl(
         id,
         /** @type {CreateIntentParams} */ (p),
         undefined,
         internal
       );
+      ensureLive(at);
       if (intent.status === 'requires_confirmation' || intent.status === 'requires_method') {
         /** @type {Record<string, any>} */
         const instrument = pickDefined(p, CONFIRM_KEYS);
@@ -2214,10 +2546,12 @@ export function createPayments(options = {}) {
           element = own;
         }
         try {
+          ensureLive(at);
           if (element && instrument.token === undefined) {
             const adapter = adapterFor(intent, element);
             if (!isFn(adapter.confirm) && isFn(adapter.tokenize)) {
               instrument.token = (await tokenize(element, p.billingAddress)).token;
+              ensureLive(at);
             } else {
               instrument.element = element;
             }
@@ -2226,6 +2560,7 @@ export function createPayments(options = {}) {
         } finally {
           if (own) unmount(own);
         }
+        ensureLive(at);
       }
       if (intent.status === 'requires_action') {
         intent = await handleActionImpl(intent, u);
@@ -2234,7 +2569,8 @@ export function createPayments(options = {}) {
           return { intent, booking: /** @type {any} */ (null) };
         }
       }
-      if (!TERMINAL.has(intent.status)) intent = await waitImpl(intent.id);
+      if (!TERMINAL.has(intent.status)) intent = await waitOn(at, intent.id, {}, undefined);
+      ensureLive(at);
     } catch (e) {
       // Whatever step failed, the pipeline's error is readable from the slice.
       if (live(at) && !isAbort(e) && stateOf(at).error !== e) commit(at, { error: e }, 'error');
@@ -2246,9 +2582,10 @@ export function createPayments(options = {}) {
 
   /**
    * New intent after a failure: same as `pay`, but it first checks the booking is still payable
-   * (fresh `methods`), cancels a previous intent that is still open and keeps the credits already
-   * applied. Effects: as `pay`, plus net `GET /bookings/{id}/payment-methods` and possibly
-   * `POST /payments/{id}/cancel`.
+   * (fresh `methods`), cancels a previous intent that is still open — also one that only the
+   * gateway reported as failed, which the backend may still hold open — stops watching it, and
+   * keeps the credits already applied. Effects: as `pay`, plus net
+   * `GET /bookings/{id}/payment-methods` and possibly `POST /payments/{id}/cancel`.
    * @param {string|undefined} bookingId
    * @param {CreateIntentParams & ConfirmParams} params
    * @param {PaymentsUi} [ui]
@@ -2269,17 +2606,29 @@ export function createPayments(options = {}) {
         details: { intentId: previous.id, bookingId: id },
       });
     }
-    if (previous && !TERMINAL.has(previous.status)) {
-      try {
-        await cancelImpl(previous.id);
-      } catch (e) {
-        log(at, 'debug', 'payments.retry: the previous intent could not be cancelled', {
-          intentId: previous.id,
-          error: e,
-        });
+    if (previous) {
+      const open = !TERMINAL.has(previous.status);
+      const previousId = String(previous.id);
+      if (open || at.unsettled.has(previousId)) {
+        try {
+          // An intent closed on this side only is aborted quietly: its failure was announced already.
+          if (open) await cancelOn(at, previousId);
+          else await cancelRequest(at, previousId);
+          at.unsettled.delete(previousId);
+        } catch (e) {
+          log(at, 'debug', 'payments.retry: the previous intent could not be cancelled', {
+            intentId: previous.id,
+            error: e,
+          });
+        }
+        // Whatever the backend answered, nothing keeps watching the attempt that is being replaced.
+        const wait = at.waits.get(previousId);
+        if (wait) wait.stop(cancelledError(previous));
       }
     }
+    ensureLive(at);
     await methodsImpl(id, { fresh: true });
+    ensureLive(at);
     commit(at, { error: null, action: null }, 'retry');
     return payImpl(id, /** @type {any} */ (p), ui, {
       retryOf: previous ? String(previous.id) : uuid(),
@@ -2335,8 +2684,8 @@ export function createPayments(options = {}) {
     try {
       intent = await fetchIntent(at, id, 'payments.resumeAfterRedirect', opts);
     } catch (e) {
-      if (e instanceof NotFoundError) {
-        forget(at);
+      if (is(e, NotFoundError)) {
+        if (live(at)) forget(at, id);
         return null;
       }
       const error = /** @type {SdkError} */ (isSdkError(e) ? e : wrap(e));
@@ -2344,6 +2693,8 @@ export function createPayments(options = {}) {
       throw error;
     }
     if (!live(at)) return null;
+    // The backend's view replaces the restored one before anything else is decided.
+    track(at, intent, 'intent/resumed');
 
     // Let the gateway adapter read what the gateway appended to the return URL.
     /** @type {Record<string, string|string[]>} */
@@ -2359,37 +2710,72 @@ export function createPayments(options = {}) {
       isFn(adapter.handleAction) &&
       Object.keys(returned).length > 0
     ) {
+      /** @type {ReturnType<typeof gatewayOutcome>|null} */
+      let outcome = null;
       try {
         await loaded(adapter, intent);
         const result = await adapter.handleAction(
-          /** @type {PaymentAction} */ ({
-            ...intent.action,
-            params: {
-              ...(isPlainObject(intent.action.params) ? intent.action.params : {}),
-              returnParams: returned,
-            },
-          }),
+          forGateway(
+            intent,
+            /** @type {PaymentAction} */ ({
+              ...intent.action,
+              params: {
+                ...(isPlainObject(intent.action.params) ? intent.action.params : {}),
+                returnParams: returned,
+              },
+            })
+          ),
           /** @type {any} */ (null)
         );
-        if (isObjectLike(result) && isObjectLike(result.payload)) {
-          intent = await confirmServer(at, id, { gatewayPayload: result.payload }, opts);
-        }
+        outcome = gatewayOutcome(result, {
+          intent,
+          gateway: adapter.name,
+          code: 'declined',
+          message: 'The payment was not completed',
+        });
       } catch (e) {
-        if (e instanceof PaymentError) throw e;
+        // The backend stays the authority: without the gateway's reading the result is polled.
         log(at, 'warn', 'payments: the gateway adapter could not process the return URL', {
           gateway: adapter.name,
           error: e,
         });
       }
+      if (outcome && outcome.payload) {
+        try {
+          intent = await confirmServer(at, id, { gatewayPayload: outcome.payload }, opts);
+        } catch (e) {
+          if (isPaymentError(e)) throw e;
+          log(at, 'warn', 'payments: the backend did not take the proof of the return URL', {
+            gateway: adapter.name,
+            error: e,
+          });
+        }
+      }
+      ensureLive(at);
+      if (outcome && outcome.error && !TERMINAL.has(intent.status)) {
+        // The gateway knows the customer did not complete the step: no other result is coming.
+        if (outcome.status === 'cancelled') throw await dismissed(at, intent, outcome.error, opts);
+        throw flowError(at, id, outcome.error, true);
+      }
     }
 
     let final = settle(at, intent, 'intent/resumed');
+    if (final.status === 'requires_method' || final.status === 'requires_confirmation') {
+      // Never confirmed (the page was reloaded before the customer paid): no result is coming.
+      // The checkout state is handed back and the round trip stays resumable.
+      persist(at, final);
+      /** @type {PaymentResult & { state?: object }} */
+      const pending = { intent: final, booking: /** @type {any} */ (null) };
+      if (restored) pending.state = restored;
+      return pending;
+    }
     if (final.status !== 'succeeded') {
       /** @type {{ timeoutMs?: number }} */
       const wait = {};
       if (resumeOptions.timeoutMs !== undefined) wait.timeoutMs = resumeOptions.timeoutMs;
-      final = await waitImpl(id, wait, opts);
+      final = await waitOn(at, id, wait, opts);
     }
+    ensureLive(at);
     const booking = await bookingAfter(at, final, resumeOptions.onPaid);
     /** @type {PaymentResult & { state?: object }} */
     const out = { intent: final, booking: /** @type {Booking} */ (booking) };
@@ -2398,22 +2784,31 @@ export function createPayments(options = {}) {
   }
 
   /**
-   * Abort an unconfirmed / awaiting‑action intent (e.g. the customer closed the UPI prompt); a
-   * pending `waitForResult` of that intent rejects with `PaymentError{reason:'cancelled'}`.
-   * Effects: net `POST /payments/{id}/cancel` · state `payment.intent`, `payment.status` · storage
-   * remove · emit `payment:cancelled`.
-   * @param {string} [intentId]
+   * `POST /payments/{id}/cancel`, idempotent (the key is derived from the intent id).
+   * @param {NonNullable<typeof a>} at
+   * @param {string} id
    * @param {RequestOpts} [opts]
-   * @returns {Promise<PaymentIntent>}
+   * @returns {Promise<unknown>}
    */
-  async function cancelImpl(intentId, opts) {
-    const at = need('cancel');
-    const id = intentIdOf(intentId, 'cancel');
-    const res = await at.http.post(
+  function cancelRequest(at, id, opts) {
+    return at.http.post(
       at.endpoints.get('payments.cancel', { id }),
       undefined,
       requestOpts(opts, { idempotencyKey: makeIdempotencyKey('payment-cancel', id) })
     );
+  }
+
+  /**
+   * Cancel an intent on a given session and record the answer (see `cancelImpl`).
+   * @param {NonNullable<typeof a>} at
+   * @param {string} id
+   * @param {RequestOpts} [opts]
+   * @param {SdkError|null} [cause]  the error behind it, when the gateway reported the customer
+   *   backed out (kept in `payment.error`, sent with `payment:cancelled`)
+   * @returns {Promise<PaymentIntent>}
+   */
+  async function cancelOn(at, id, opts, cause = null) {
+    const res = await cancelRequest(at, id, opts);
     const data = unwrap(res);
     const current = stateOf(at).intent;
     /** @type {Record<string, any>} */
@@ -2430,13 +2825,29 @@ export function createPayments(options = {}) {
     }
     const cancelled = /** @type {PaymentIntent} */ (/** @type {unknown} */ (intent));
     if (live(at)) {
-      const error = cancelled.status === 'cancelled' ? cancelledError(cancelled) : null;
-      track(at, cancelled, 'intent/cancelled');
-      announce(at, cancelled);
+      const gone = cancelled.status === 'cancelled';
+      track(at, cancelled, 'intent/cancelled', gone ? cause : null, true);
+      announce(at, cancelled, gone && cause ? cause : undefined);
       const wait = at.waits.get(id);
-      if (wait && error) wait.stop(error);
+      if (wait && gone) wait.stop(cause || cancelledError(cancelled));
     }
     return cancelled;
+  }
+
+  /**
+   * Abort an unconfirmed / awaiting‑action intent (e.g. the customer closed the UPI prompt); a
+   * pending `waitForResult` of that intent rejects with `PaymentError{reason:'cancelled'}`. The
+   * request is idempotent. Cancelling an intent other than the current one leaves a payment that
+   * is still under way in the slice alone. Effects: net `POST /payments/{id}/cancel` · state
+   * `payment.intent`, `payment.status` · storage remove · emit `payment:cancelled`.
+   * @param {string} [intentId]
+   * @param {RequestOpts} [opts]
+   * @returns {Promise<PaymentIntent>}
+   */
+  async function cancelImpl(intentId, opts) {
+    const at = need('cancel');
+    const id = intentIdOf(intentId, 'cancel');
+    return cancelOn(at, id, opts);
   }
 
   // ── saved instruments, receipt, refunds ──
@@ -2609,7 +3020,8 @@ export function createPayments(options = {}) {
 
   /**
    * Bind the port to a client's parts (`createClient` calls this) and register the `payment` slice.
-   * Idempotent for the same parts; other parts re‑bind the port (the previous attachment is torn
+   * Idempotent for the same parts — only a given `onPaid` is taken over, so the booking step can
+   * be wired once the modules exist; other parts re‑bind the port (the previous attachment is torn
    * down first). Returns the port itself. Effects: state (slice registration) · listener on
    * `client:destroyed` (the port destroys itself with its client).
    * @param {PaymentsAttachment} deps
@@ -2643,7 +3055,10 @@ export function createPayments(options = {}) {
         details: { path: 'payments.events' },
       });
     }
-    if (a && a.http === http && a.store === store && a.events === events) return port;
+    if (a && a.http === http && a.store === store && a.events === events) {
+      if (isFn(deps.onPaid)) a.onPaid = deps.onPaid;
+      return port;
+    }
     if (a) destroy();
 
     const endpoints =
@@ -2661,6 +3076,9 @@ export function createPayments(options = {}) {
       isFn(deps.storage.remove)
         ? deps.storage
         : memoryStorage();
+    /** @type {Array<() => void>} */
+    const offs = [];
+    /** @type {NonNullable<typeof a>} */
     const at = {
       http,
       store,
@@ -2675,9 +3093,13 @@ export function createPayments(options = {}) {
       waits: new Map(),
       cleanups: new Set(),
       creating: new Map(),
+      confirming: new Map(),
+      resuming: null,
       guards: new Map(),
-      offs: [],
-      announced: '',
+      offs,
+      announced: new Map(),
+      unsettled: new Set(),
+      ended: null,
       methodsFor: null,
       quoteFor: null,
     };
@@ -2685,58 +3107,77 @@ export function createPayments(options = {}) {
     store.registerSlice(SLICE, { initial: INITIAL });
     if (isFn(events.on)) {
       const off = events.on('client:destroyed', () => {
-        if (live(at)) destroy();
+        // This attachment, whatever session `clear()` has started on it since.
+        if (a && a.offs === offs) destroy();
       });
-      if (isFn(off)) at.offs.push(off);
+      if (isFn(off)) offs.push(off);
     }
     return port;
   }
 
   /**
-   * Reset the payment state. Pending `waitForResult` promises reject with
-   * `AbortError{reason:'cleared'}`. Effects: state `payment` reset · storage remove
+   * Reset the payment state and start a new session: pending `waitForResult` promises and
+   * pipelines (`pay`, `retry`, `handleAction`, `resumeAfterRedirect`) reject with
+   * `AbortError{reason:'cleared'}`, and an answer still on its way to a request made before the
+   * call no longer writes to the slice, the storage or the events. Requests in flight are not
+   * aborted (a confirm must reach the backend). Effects: state `payment` reset · storage remove
    * `payment.intent.id`, `payment.returnState` · timer clear · dom (rendered actions removed).
    * @returns {void}
    */
   function clear() {
     const at = a;
     if (!at) return;
+    at.ended = 'cleared';
     stopAll(at, new AbortError('The payment state was cleared', { reason: 'cleared' }));
-    at.creating.clear();
-    at.announced = '';
-    at.methodsFor = null;
-    at.quoteFor = null;
-    forget(at);
-    if (safe(() => at.store.hasSlice(SLICE)) === false) return;
+    /** @type {NonNullable<typeof a>} */
+    const next = {
+      ...at,
+      waits: new Map(),
+      cleanups: new Set(),
+      creating: new Map(),
+      confirming: new Map(),
+      resuming: null,
+      announced: new Map(),
+      unsettled: new Set(),
+      ended: null,
+      methodsFor: null,
+      quoteFor: null,
+    };
+    a = next;
+    forget(next);
+    if (safe(() => next.store.hasSlice(SLICE)) === false) return;
     try {
-      at.store.reset(SLICE);
+      next.store.reset(SLICE);
     } catch {
-      commit(at, { ...INITIAL }, 'clear');
+      commit(next, { ...INITIAL }, 'clear');
     }
   }
 
   /**
-   * Detach the port: stop every poller and countdown (pending `waitForResult` promises reject with
-   * `AbortError{reason:'destroyed'}`), remove rendered actions, unmount gateway elements, abort the
-   * port's in‑flight requests and drop its listeners. The store slice and the persisted redirect
-   * state are left alone (a redirect in progress must survive the page). The port can be attached
-   * again. Effects: timer clear · dom · listeners removed.
+   * Detach the port: stop every poller and countdown (pending `waitForResult` promises and
+   * pipelines reject with `AbortError{reason:'destroyed'}`), remove rendered actions, unmount
+   * gateway elements, abort the port's in‑flight requests and drop its listeners. The store slice
+   * and the persisted redirect state are left alone (a redirect in progress must survive the
+   * page). The port can be attached again. Effects: timer clear · dom · listeners removed.
    * @returns {void}
    */
   function destroy() {
     for (const element of [...mounted.keys()]) unmount(element);
     const at = a;
     if (!at) return;
+    at.ended = 'destroyed';
     a = null;
     stopAll(at, new AbortError('The payments port was destroyed', { reason: 'destroyed' }));
     at.creating.clear();
+    at.confirming.clear();
     for (const off of at.offs.splice(0)) safe(off);
     safe(() => at.http.abort(TAG, 'destroyed'));
   }
 
   /**
    * Wrap a network function: rejects with `ConfigError` while detached, and runs behind the access
-   * guard of the attachment (`payments.<key>`) when there is one. Never throws synchronously.
+   * guard of the attachment (`payments.<key>`) when there is one — a guard that cannot be built
+   * rejects the call, it never lets it through unguarded. Never throws synchronously.
    * @template {(...args: any[]) => Promise<any>} F
    * @param {string} key
    * @param {F} fn
@@ -2751,10 +3192,15 @@ export function createPayments(options = {}) {
         if (at.access) {
           let guard = at.guards.get(key);
           if (!guard) {
-            guard = safe(() => at.access.guard(`payments.${key}`, fn)) || fn;
-            at.guards.set(key, /** @type {Function} */ (guard));
+            guard = at.access.guard(`payments.${key}`, fn);
+            if (!isFn(guard)) {
+              throw new ConfigError(`payments.${key}: access.guard did not return a function`, {
+                details: { path: 'payments.access', fn: key },
+              });
+            }
+            at.guards.set(key, guard);
           }
-          run = /** @type {Function} */ (guard);
+          run = guard;
         }
         return Promise.resolve(run(...args));
       } catch (e) {
@@ -2768,10 +3214,13 @@ export function createPayments(options = {}) {
 
   /**
    * Call on page load: detects the persisted intent id (or one named by the return URL), restores
-   * the store snapshot saved before the redirect, fetches the intent and continues
-   * `waitForResult`. Resolves `null` — without any network call or guest session — when there is
-   * nothing to resume. Effects: net `GET /payments/{id}` ×n · state restore + `payment` · storage
-   * consume `payment.returnState` · timer · emit per outcome.
+   * the store snapshot saved before the redirect, fetches the intent, lets the gateway adapter
+   * read the return parameters and continues `waitForResult`. Resolves `null` — without any
+   * network call or guest session — when there is nothing to resume, and `{ intent, booking: null,
+   * state? }` at once for an intent that was never confirmed (the page was reloaded mid‑checkout:
+   * there is no result to wait for, and the round trip stays resumable). Calls made while one is
+   * running share it, so the saved state is consumed once. Effects: net `GET /payments/{id}` ×n ·
+   * state restore + `payment` · storage consume `payment.returnState` · timer · emit per outcome.
    * @param {{ url?: string, timeoutMs?: number, onPaid?: OnPaid }} [resumeOptions]  `url`: the
    *   return URL (default: the current page)
    * @param {RequestOpts} [opts]
@@ -2781,10 +3230,18 @@ export function createPayments(options = {}) {
   function resumeAfterRedirect(resumeOptions = {}, opts) {
     try {
       const at = need('resumeAfterRedirect');
+      // A page that asks twice (two components, an effect that runs twice) resumes once.
+      if (at.resuming) return at.resuming;
       const given = isPlainObject(resumeOptions) ? resumeOptions : {};
       const found = resumable(at, given);
       if (!found) return Promise.resolve(null);
-      return resumeGated(found, given, opts);
+      const run = resumeGated(found, given, opts);
+      at.resuming = run;
+      const done = () => {
+        if (at.resuming === run) at.resuming = null;
+      };
+      run.then(done, done);
+      return run;
     } catch (e) {
       return Promise.reject(e);
     }
