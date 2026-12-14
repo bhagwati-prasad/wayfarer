@@ -1,18 +1,22 @@
 /**
  * Amadeus Flight Offers Search ↔ SDK conversions (docs/BACKEND-MAPPING.md §6 `search.js`, §2.2,
- * §3.1–3.8, §4 C‑4/C‑6/C‑8/C‑9/C‑10/C‑11/C‑12/C‑13/C‑15/C‑16/C‑17/C‑18): the request builders for the
- * POST body (`toSearchRequest`), the GET fast path (`toQuickSearchQuery`), flexible dates and nearby
- * alternatives, and the response converters that turn `FlightOffer`s into the domain model
+ * §3.1–3.8, §4 C‑4/C‑6/C‑8/C‑9/C‑10/C‑11/C‑12/C‑13/C‑15/C‑16/C‑17/C‑18/C‑19): the request builders
+ * for the POST body (`toSearchRequest`), the GET fast path (`toQuickSearchQuery`), flexible dates and
+ * nearby alternatives, and the response converters that turn `FlightOffer`s into the domain model
  * (`SearchSession`, `Offer`, `Slice`, `Segment`, `PriceBreakdown`, `PaxPrice`, `BaggageAllowance`,
  * `Conditions`, `Amenity`, `DateGrid`), plus the fan‑out merge of per‑slice one‑way searches and the
  * segment‑signature matcher used by `search.refresh`. Everything is a pure function: no I/O, no state,
- * no timers, no DOM, no logging, no module or network access; inputs are never mutated and the untouched
- * `FlightOffer` is kept on `Offer.raw`. Facets, summary highlights and tags are left to
+ * no timers, no clock, no DOM, no logging, no module or network access; inputs are never mutated and
+ * the untouched `FlightOffer` is kept on `Offer.raw`. Facets, summary highlights and tags are left to
  * `modules/filters.js` (placeholders here); the only error ever thrown is `ValidationError`.
  */
 
 import { ValidationError } from '../../errors/index.js';
-import { sum as sumMoney, compare as compareMoney, subtract as subtractMoney } from '../../utils/money.js';
+import {
+  sum as sumMoney,
+  compare as compareMoney,
+  subtract as subtractMoney,
+} from '../../utils/money.js';
 import { durationBetween, dayDiff } from '../../utils/datetime.js';
 import {
   toMoney,
@@ -78,9 +82,11 @@ import {
  * `bootstrap.limits` and hands over).
  * @typedef {Object} SearchRequestOptions
  * @property {string[]} [sources] content sources (`GDS`, `LTC`, `PYTON`, `EAC`, `NDC`), default `['GDS']`
- * @property {number} [maxUpsellOffers] inline branded upsells per best offer, 0..6 (omitted when 0)
+ * @property {number} [maxUpsellOffers] inline branded upsells per best offer, 0..6 (default 0)
  * @property {'per_slice'|'combined'} [resultMode] default when `params.resultMode` is absent
- * @property {{ maxFlightOffers?: number, nearbyRadiusKm?: number }} [limits] bootstrap limits
+ * @property {{ maxFlightOffers?: number, nearbyRadiusKm?: number, maxLegs?: number, maxSeated?: number, maxTotal?: number }} [limits]
+ *   bootstrap limits (C‑6); each one only ever narrows the Amadeus caps (250 offers, 300 km, 6 legs,
+ *   9 seated, 18 travelers)
  * @property {string} [currency] default currency when `params.currency` is absent
  * @property {string[]} [corporateCodes] negotiated‑fare codes from bootstrap (`fareTypes` corporate)
  * @property {Record<string, string[]>} [alliances] alliance → carrier codes for the C‑15 expansion
@@ -121,8 +127,11 @@ import {
 
 const DEFAULT_SOURCES = Object.freeze(['GDS']);
 const MAX_SLICES = 6;
+const MAX_SEATED = 9;
+const MAX_TRAVELERS = 18;
 const MAX_FLIGHT_OFFERS = 250;
 const MAX_UPSELL_OFFERS = 6;
+const MAX_CORPORATE_CODES = 6;
 const MAX_CARRIER_CODES = 99;
 const MAX_RADIUS_KM = 300;
 const DEFAULT_NEARBY_RADIUS_KM = 100;
@@ -137,16 +146,21 @@ const LB_TO_KG = 0.4536;
 const SEATS_UNLIMITED = 9;
 const IATA_RE = /^[A-Z]{3}$/;
 const CARRIER_RE = /^[0-9A-Z]{2}$/;
+const CORPORATE_CODE_RE = /^[0-9A-Z]{6}$/;
 const CLOCK_RE = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/;
+/** A timestamp that ends in a UTC offset (`Z`, `+05:30`, `-0400`). */
+const OFFSET_RE = /(?:[Zz]|[+-]\d{2}(?::?\d{2})?)$/;
 
 /** `FareType` → Amadeus traveler type when the fare is a traveler category (C‑11). */
 const FARE_TYPE_TRAVELER = Object.freeze({ student: 'STUDENT', youth: 'YOUNG', senior: 'SENIOR' });
-/** Fare types with no Amadeus equivalent: dropped here, rejected by `search.validate` (C‑11). */
+/**
+ * Fare types with no Amadeus equivalent (C‑11): never sent. The matching
+ * `ValidationIssue{ code: 'fare_type_unsupported' }` is raised by `search.validate`, which knows
+ * whether the market is Amadeus‑backed; the request builders only drop the value.
+ */
 const UNSUPPORTED_FARE_TYPES = new Set(['armed_forces', 'doctor']);
 const REFUND_CATEGORIES = new Set(['REFUND', 'CANCELLATION']);
 const CHANGE_CATEGORIES = new Set(['EXCHANGE', 'REISSUE', 'REBOOK', 'REVALIDATION']);
-/** Wire traveler types an infant may be associated with. */
-const ADULT_TYPES = new Set(['ADULT', 'YOUNG', 'SENIOR', 'STUDENT']);
 
 // ── small helpers ───────────────────────────────────────────────────────────────────────────────
 
@@ -178,6 +192,11 @@ function clampInt(v, min, max) {
   const n = num(v);
   if (n === undefined) return undefined;
   return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+/** Own‑property read that never hits the prototype (`'constructor'` as a caller‑supplied key). */
+function own(table, key) {
+  return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined;
 }
 
 /** Array of objects out of anything. @returns {Record<string, any>[]} */
@@ -361,13 +380,28 @@ function timeRange(window, path, issues) {
   return { time: clock(from + span / 2), timeWindow: `${hours}H` };
 }
 
-/** Nearby‑airport radius in km when the search asks for it (clamped to the 300 km limit), else `undefined`. */
+/**
+ * Nearby‑airport radius in km, or `undefined` when the search does not ask for nearby airports:
+ * `includeNearby: true` (radius = `nearbyRadiusKm`, else `limits.nearbyRadiusKm`, else 100 km) or a
+ * positive `nearbyRadiusKm` on its own; `includeNearby: false` always switches it off. Clamped to the
+ * Amadeus limit of 300 km.
+ */
 function nearbyRadius(params, options) {
-  const explicit = num(params.nearbyRadiusKm);
-  if (params.includeNearby !== true && !(explicit !== undefined && explicit > 0)) return undefined;
+  if (params.includeNearby === false) return undefined;
+  const given = num(params.nearbyRadiusKm);
+  const explicit = given !== undefined && given > 0 ? given : undefined;
+  if (params.includeNearby !== true && explicit === undefined) return undefined;
   const limits = isObject(options.limits) ? options.limits : {};
-  const radius = explicit ?? num(limits.nearbyRadiusKm) ?? DEFAULT_NEARBY_RADIUS_KM;
-  return Math.min(MAX_RADIUS_KM, Math.max(1, radius));
+  const fallback = num(limits.nearbyRadiusKm);
+  const radius = explicit ?? (fallback !== undefined && fallback > 0 ? fallback : undefined);
+  return Math.min(MAX_RADIUS_KM, Math.max(1, radius ?? DEFAULT_NEARBY_RADIUS_KM));
+}
+
+/** Whether the search asks for nearby airports at all (C‑13 checks). */
+function wantsNearby(params) {
+  if (params.includeNearby === false) return false;
+  const radius = num(params.nearbyRadiusKm);
+  return params.includeNearby === true || (radius !== undefined && radius > 0);
 }
 
 /** Validated IATA code list (upper‑cased, deduped) with a size cap; issues on bad codes / overflow. */
@@ -389,9 +423,14 @@ function iataList(values, path, max, issues) {
  */
 function buildOriginDestinations(params, options, issues) {
   const slices = Array.isArray(params.slices) ? params.slices : [];
-  if (slices.length === 0) issues.push(issue('slices', 'required', 'at least one slice is required'));
-  if (slices.length > MAX_SLICES) {
-    issues.push(issue('slices', 'too_many', `at most ${MAX_SLICES} slices are supported`));
+  const limits = isObject(options.limits) ? options.limits : {};
+  const maxLegs = clampInt(limits.maxLegs, 1, MAX_SLICES) ?? MAX_SLICES;
+  if (slices.length === 0)
+    issues.push(issue('slices', 'required', 'at least one slice is required'));
+  if (slices.length > maxLegs) {
+    issues.push(
+      issue('slices', 'too_many', `at most ${maxLegs} slices are supported`, { max: maxLegs })
+    );
   }
   const radius = nearbyRadius(params, options);
   const via = isObject(params.via) ? params.via : {};
@@ -405,7 +444,9 @@ function buildOriginDestinations(params, options, issues) {
     const destination = code(s.destination);
     const date = normalizeDate(s.date);
     if (!origin || !IATA_RE.test(origin)) {
-      issues.push(issue(`${path}.origin`, 'invalid_iata', 'origin must be a three-letter IATA code'));
+      issues.push(
+        issue(`${path}.origin`, 'invalid_iata', 'origin must be a three-letter IATA code')
+      );
     }
     if (!destination || !IATA_RE.test(destination)) {
       issues.push(
@@ -424,7 +465,11 @@ function buildOriginDestinations(params, options, issues) {
     if (radius !== undefined) {
       if (flexDays > 0) {
         issues.push(
-          issue(`${path}.flexDays`, 'incompatible', 'flexDays cannot be combined with nearby airports')
+          issue(
+            `${path}.flexDays`,
+            'incompatible',
+            'flexDays cannot be combined with nearby airports'
+          )
         );
       }
       if (window) {
@@ -459,46 +504,84 @@ function buildOriginDestinations(params, options, issues) {
 }
 
 /**
- * `PaxCounts` → `travelers[]` (§2.2, §3.1, C‑6): ids `'1'..'N'`; adults first (typed STUDENT / YOUNG /
- * SENIOR when `fareTypes` says so), then children, seated infants, youth, seniors, and held infants last,
- * each tied to the n‑th adult through `associatedAdultId`. `fareOptions: ['STANDARD']` is sent for
- * regular fares (the default). More lap infants than adults is an issue.
+ * `PaxCounts` → `travelers[]` (§2.2, §3.1, C‑6): ids `'1'..'N'` in the order adults (typed STUDENT /
+ * YOUNG / SENIOR when `fareTypes` says so), children, held infants (each tied to the n‑th adult through
+ * `associatedAdultId`), seated infants, youth, seniors. `fareOptions: ['STANDARD']` is sent for regular
+ * fares (the default). More lap infants than adults, more than 9 seated travelers, more than 18
+ * travelers in total (or the narrower `limits.maxSeated` / `limits.maxTotal`) and no traveler at all
+ * are issues. `childAges` has no Amadeus field (fixed age bands) and is dropped.
  */
-function buildTravelers(passengers, fareTypes, issues) {
+function buildTravelers(passengers, fareTypes, limits, issues) {
   const p = isObject(passengers) ? passengers : {};
-  const adultFare = fareTypes.find((t) => FARE_TYPE_TRAVELER[t] !== undefined);
-  const adultType = adultFare ? FARE_TYPE_TRAVELER[adultFare] : 'ADULT';
+  const adultFare = fareTypes.find((t) => own(FARE_TYPE_TRAVELER, t) !== undefined);
+  const adultType = adultFare ? own(FARE_TYPE_TRAVELER, adultFare) : 'ADULT';
   const standard = fareTypes.length === 0 || fareTypes.includes('regular');
-  /** @type {Record<string, any>[]} */
-  const travelers = [];
-  const push = (travelerType, associatedAdultId) => {
-    /** @type {Record<string, any>} */
-    const t = { id: String(travelers.length + 1), travelerType };
-    if (associatedAdultId) t.associatedAdultId = associatedAdultId;
-    if (standard) t.fareOptions = ['STANDARD'];
-    travelers.push(t);
-    return t.id;
+  const counts = {
+    adults: count(p.adults),
+    children: count(p.children),
+    infants: count(p.infants),
+    infantsSeated: count(p.infantsSeated),
+    youth: count(p.youth),
+    seniors: count(p.seniors),
   };
-  for (let i = 0; i < count(p.adults); i++) push(adultType);
-  for (let i = 0; i < count(p.children); i++) push('CHILD');
-  for (let i = 0; i < count(p.infantsSeated); i++) push('SEATED_INFANT');
-  for (let i = 0; i < count(p.youth); i++) push('YOUNG');
-  for (let i = 0; i < count(p.seniors); i++) push('SENIOR');
-  const adultIds = travelers.filter((t) => ADULT_TYPES.has(t.travelerType)).map((t) => t.id);
-  const infants = count(p.infants);
-  if (infants > adultIds.length) {
+  const seated =
+    counts.adults + counts.children + counts.infantsSeated + counts.youth + counts.seniors;
+  const total = seated + counts.infants;
+  const maxSeated = clampInt(limits.maxSeated, 1, MAX_SEATED) ?? MAX_SEATED;
+  const maxTotal = clampInt(limits.maxTotal, 1, MAX_TRAVELERS) ?? MAX_TRAVELERS;
+  let valid = true;
+  if (total === 0) {
+    issues.push(issue('passengers', 'required', 'at least one traveler is required'));
+    valid = false;
+  }
+  if (seated > maxSeated) {
     issues.push(
-      issue('passengers.infants', 'infants_exceed_adults', 'each lap infant needs one adult', {
-        infants,
-        adults: adultIds.length,
+      issue('passengers', 'max_seated', `at most ${maxSeated} seated travelers are supported`, {
+        max: maxSeated,
+        seated,
       })
     );
-  } else {
-    for (let i = 0; i < infants; i++) push('HELD_INFANT', adultIds[i]);
+    valid = false;
   }
-  if (travelers.length === 0) {
-    issues.push(issue('passengers', 'required', 'at least one traveler is required'));
+  if (total > maxTotal) {
+    issues.push(
+      issue('passengers', 'max_total', `at most ${maxTotal} travelers are supported`, {
+        max: maxTotal,
+        total,
+      })
+    );
+    valid = false;
   }
+  if (counts.infants > counts.adults) {
+    issues.push(
+      issue('passengers.infants', 'infants_exceed_adults', 'each lap infant needs one adult', {
+        infants: counts.infants,
+        adults: counts.adults,
+      })
+    );
+    valid = false;
+  }
+  // Nothing is built from counts that were rejected (they may be absurdly large).
+  if (!valid) return [];
+
+  /** @type {Record<string, any>[]} */
+  const travelers = [];
+  const push = (travelerType, n, associate) => {
+    for (let i = 0; i < n; i++) {
+      /** @type {Record<string, any>} */
+      const t = { id: String(travelers.length + 1), travelerType };
+      // Adults are built first, so the n‑th adult's id is simply `n` (1‑based).
+      if (associate) t.associatedAdultId = String(i + 1);
+      if (standard) t.fareOptions = ['STANDARD'];
+      travelers.push(t);
+    }
+  };
+  push(adultType, counts.adults);
+  push('CHILD', counts.children);
+  push('HELD_INFANT', counts.infants, true);
+  push('SEATED_INFANT', counts.infantsSeated);
+  push('YOUNG', counts.youth);
+  push('SENIOR', counts.seniors);
   return travelers;
 }
 
@@ -526,9 +609,9 @@ function allianceCarriers(params, options) {
   return params.alliances.flatMap((name) => {
     const key = typeof name === 'string' ? name : '';
     const entry =
-      options.alliances[key] ??
-      options.alliances[key.toLowerCase()] ??
-      options.alliances[key.toUpperCase()];
+      own(options.alliances, key) ??
+      own(options.alliances, key.toLowerCase()) ??
+      own(options.alliances, key.toUpperCase());
     return Array.isArray(entry) ? entry : [];
   });
 }
@@ -543,24 +626,48 @@ function buildSearchCriteria(params, options, fareTypes, odIds, issues) {
   /** @type {Record<string, any>} */
   const criteria = {
     maxFlightOffers: clampInt(limits.maxFlightOffers, 1, MAX_FLIGHT_OFFERS) ?? MAX_FLIGHT_OFFERS,
+    maxUpsellOffers: clampInt(options.maxUpsellOffers, 0, MAX_UPSELL_OFFERS) ?? 0,
   };
-  const upsell = clampInt(options.maxUpsellOffers, 0, MAX_UPSELL_OFFERS);
-  if (upsell) criteria.maxUpsellOffers = upsell;
   const resultMode = params.resultMode ?? options.resultMode ?? 'per_slice';
   criteria.addOneWayOffers = resultMode !== 'combined';
   if (options.oneFlightOfferPerDay === true) criteria.oneFlightOfferPerDay = true;
-  criteria.additionalInformation = { chargeableCheckedBags: true, brandedFares: true, fareRules: true };
+  criteria.additionalInformation = {
+    chargeableCheckedBags: true,
+    brandedFares: true,
+    fareRules: true,
+  };
 
   /** @type {Record<string, any>} */
   const pricingOptions = {};
   if (fareTypes.includes('corporate')) {
     pricingOptions.fareType = ['CORPORATE'];
     const codes = uniq(
-      [...(Array.isArray(params.corporateCodes) ? params.corporateCodes : []), ...(Array.isArray(options.corporateCodes) ? options.corporateCodes : [])]
+      [
+        ...(Array.isArray(params.corporateCodes) ? params.corporateCodes : []),
+        ...(Array.isArray(options.corporateCodes) ? options.corporateCodes : []),
+      ]
         .map(code)
         .filter((c) => c !== undefined)
     );
-    if (codes.length) pricingOptions.corporateCodes = codes.slice(0, 6);
+    const bad = codes.filter((c) => !CORPORATE_CODE_RE.test(c));
+    if (bad.length) {
+      issues.push(
+        issue('corporateCodes', 'invalid_corporate_code', 'corporate codes are six alphanumerics', {
+          bad,
+        })
+      );
+    }
+    if (codes.length > MAX_CORPORATE_CODES) {
+      issues.push(
+        issue(
+          'corporateCodes',
+          'too_many',
+          `at most ${MAX_CORPORATE_CODES} corporate codes are supported`,
+          { max: MAX_CORPORATE_CODES }
+        )
+      );
+    }
+    if (codes.length) pricingOptions.corporateCodes = codes;
   }
   if (params.refundableOnly === true) pricingOptions.refundableFare = true;
   if (params.baggageIncluded === true) pricingOptions.includedCheckedBagsOnly = true;
@@ -588,15 +695,19 @@ function buildSearchCriteria(params, options, fareTypes, odIds, issues) {
   const excludedCarrierCodes = carrierList(airlines.exclude, [], 'airlines.exclude', issues);
   if (includedCarrierCodes || excludedCarrierCodes) {
     filters.carrierRestrictions = {};
-    if (includedCarrierCodes) filters.carrierRestrictions.includedCarrierCodes = includedCarrierCodes;
-    if (excludedCarrierCodes) filters.carrierRestrictions.excludedCarrierCodes = excludedCarrierCodes;
+    if (includedCarrierCodes)
+      filters.carrierRestrictions.includedCarrierCodes = includedCarrierCodes;
+    if (excludedCarrierCodes)
+      filters.carrierRestrictions.excludedCarrierCodes = excludedCarrierCodes;
   }
   /** @type {Record<string, any>} */
   const connection = {};
   const maxStops = clampInt(params.maxStops, 0, 2);
   if (params.directOnly === true) connection.maxNumberOfConnections = 0;
   else if (maxStops !== undefined) connection.maxNumberOfConnections = maxStops;
-  if (params.allowSelfTransfer === true) connection.airportChangeAllowed = true;
+  if (typeof params.allowSelfTransfer === 'boolean') {
+    connection.airportChangeAllowed = params.allowSelfTransfer;
+  }
   if (Object.keys(connection).length) filters.connectionRestriction = connection;
   if (options.crossBorderAllowed === true) filters.crossBorderAllowed = true;
   if (Object.keys(filters).length) criteria.flightFilters = filters;
@@ -610,23 +721,27 @@ function sourceList(values) {
 }
 
 /**
- * `SearchParams` → `GetFlightOffersQuery` body for `POST /v2/shopping/flight-offers` (§2.2, §3.1, C‑8,
- * C‑10, C‑11, C‑12, C‑13, C‑15): `slices[]` → `originDestinations[]` (ids `'1'..`, date / time /
- * `dateWindow 'I{n}D'` or nearby radii), `passengers` → `travelers[]` (ids, `associatedAdultId` for lap
- * infants, STUDENT / YOUNG / SENIOR traveler types for those fare types, `fareOptions ['STANDARD']`),
- * `cabin` → `cabinRestrictions` with coverage (`MOST_SEGMENTS` when mixed cabins are allowed) over every
- * OD, `airlines` / `alliances` → `carrierRestrictions`, `directOnly` / `maxStops` /
- * `allowSelfTransfer` → `connectionRestriction`, `refundableOnly` / `baggageIncluded` / corporate →
- * `pricingOptions`, `via` → connection points, `currency` → `currencyCode`, `sources` (config, default
- * GDS), `maxFlightOffers` from `limits`, `maxUpsellOffers`, `additionalInformation` all on, and
- * `addOneWayOffers: true` unless `resultMode === 'combined'`. `maxDurationMinutes`, `context`,
- * `childAges` and unsupported fare types (armed_forces / doctor) are not sent. The input is not mutated.
+ * `SearchParams` → `GetFlightOffersQuery` body for `POST /v2/shopping/flight-offers` (§2.2, §3.1, C‑6,
+ * C‑8, C‑10, C‑11, C‑12, C‑13, C‑15): `slices[]` → `originDestinations[]` (ids `'1'..`, `date`, the
+ * symmetric `time` ± `timeWindow` that covers `timeWindow.from..to`, `dateWindow 'I{n}D'`, or nearby
+ * radii), `passengers` → `travelers[]` (ids `'1'..'N'`, `associatedAdultId` for lap infants, STUDENT /
+ * YOUNG / SENIOR traveler types for those fare types, `fareOptions ['STANDARD']`), `cabin` →
+ * `cabinRestrictions` with coverage (`MOST_SEGMENTS` when mixed cabins are allowed, else
+ * `ALL_SEGMENTS`) over every OD — omitted without a cabin, `airlines` (+ `alliances` expanded through
+ * `options.alliances`) → `carrierRestrictions`, `directOnly` / `maxStops` / `allowSelfTransfer` →
+ * `connectionRestriction`, `refundableOnly` / `baggageIncluded` / corporate → `pricingOptions`, `via` →
+ * connection points, `currency` → `currencyCode`, `sources` (params, else config, else `['GDS']`),
+ * `maxFlightOffers` from `limits` (≤ 250), `maxUpsellOffers` (0..6), `additionalInformation` all on,
+ * and `addOneWayOffers: true` unless the result mode is `'combined'` (`per_slice` is the default, C‑8).
+ * `maxDurationMinutes`, `context`, `childAges` and the fare types Amadeus does not know (armed_forces /
+ * doctor) are not sent. The input is not mutated.
  * @param {SearchParams} params
  * @param {SearchRequestOptions} [options]
  * @returns {GetFlightOffersQuery}
- * @throws {ValidationError} with `issues[]` for missing / malformed slices, IATA or carrier codes,
- *   more lap infants than adults, no travelers, `flexDays` > 3, invalid time windows, and the C‑13
- *   combination of nearby airports with `flexDays` / `timeWindow`
+ * @throws {ValidationError} with `issues[]` for missing / malformed slices, IATA, carrier or corporate
+ *   codes, more than 6 slices, more than 9 seated or 18 travelers, more lap infants than adults, no
+ *   traveler, `flexDays` > 3, invalid time windows, and the C‑13 combination of nearby airports with
+ *   `flexDays` / `timeWindow` (code `'incompatible'`)
  */
 export function toSearchRequest(params, options = {}) {
   const p = isObject(params) ? params : {};
@@ -635,7 +750,12 @@ export function toSearchRequest(params, options = {}) {
   const issues = [];
   const fareTypes = fareTypesOf(p);
   const originDestinations = buildOriginDestinations(p, o, issues);
-  const travelers = buildTravelers(p.passengers, fareTypes, issues);
+  const travelers = buildTravelers(
+    p.passengers,
+    fareTypes,
+    isObject(o.limits) ? o.limits : {},
+    issues
+  );
   const searchCriteria = buildSearchCriteria(
     p,
     o,
@@ -659,14 +779,17 @@ export function toSearchRequest(params, options = {}) {
  * `SearchParams` → query parameters of the GET fast path (`GET /v2/shopping/flight-offers`,
  * `search.createQuick`): one or two bounds between the same airports, adults / children / infants,
  * `travelClass`, included / excluded airline codes (comma‑separated), `nonStop`, `currencyCode`,
- * `maxPrice` and `max`. The GET path has no filters: anything it cannot express (multi‑city or open‑jaw
- * trips, seated infants / youth / seniors, date or time windows, nearby airports, connection points,
- * `maxStops` 1–2, refundable / bags‑only, non‑regular fare types, more than 9 of a passenger type) is
- * rejected with `ValidationError{ code: 'unsupported' }` so the module falls back to the POST path.
+ * `maxPrice` (`options.maxPrice`) and `max` (`options.limits.maxFlightOffers`). The GET path has no
+ * filters and always answers combined offers: anything it cannot express (multi‑city or open‑jaw trips,
+ * seated infants / youth / seniors, date or time windows, nearby airports, connection points,
+ * `maxStops` 1–2, refundable / bags‑only, non‑regular fare types, alliances without an expansion table,
+ * more than 9 of a passenger type) is reported as an issue with code `'unsupported'` so the module
+ * falls back to the POST path; malformed input (codes, dates, no adult, more lap infants than adults,
+ * more than 9 seated) gets its own issue codes.
  * @param {SearchParams} params
  * @param {SearchRequestOptions} [options]
  * @returns {Record<string, string|number|boolean>}
- * @throws {ValidationError}
+ * @throws {ValidationError} with every issue found
  */
 export function toQuickSearchQuery(params, options = {}) {
   const p = isObject(params) ? params : {};
@@ -684,21 +807,43 @@ export function toQuickSearchQuery(params, options = {}) {
   if (slices.length === 0 || !origin || !destination || !departureDate) {
     issues.push(issue('slices[0]', 'required', 'origin, destination and date are required'));
   }
+  if (origin && !IATA_RE.test(origin)) {
+    issues.push(
+      issue('slices[0].origin', 'invalid_iata', 'origin must be a three-letter IATA code')
+    );
+  }
+  if (destination && !IATA_RE.test(destination)) {
+    issues.push(
+      issue('slices[0].destination', 'invalid_iata', 'destination must be a three-letter IATA code')
+    );
+  }
   if (slices.length > 2) unsupported('slices', 'multi-city');
   const second = slices[1];
+  const returnDate = second ? normalizeDate(second.date) : undefined;
   if (second && (code(second.origin) !== destination || code(second.destination) !== origin)) {
     unsupported('slices[1]', 'an open-jaw return');
   }
+  if (second && !returnDate) {
+    issues.push(issue('slices[1].date', 'invalid_date', 'date must be YYYY-MM-DD'));
+  }
   slices.forEach((s, i) => {
     if (count(s.flexDays) > 0) unsupported(`slices[${i}].flexDays`, 'flexDays');
-    if (isObject(s.timeWindow)) unsupported(`slices[${i}].timeWindow`, 'timeWindow');
+    if (
+      isObject(s.timeWindow) &&
+      (s.timeWindow.from !== undefined || s.timeWindow.to !== undefined)
+    ) {
+      unsupported(`slices[${i}].timeWindow`, 'timeWindow');
+    }
   });
-  if (p.includeNearby === true || num(p.nearbyRadiusKm) > 0) {
-    unsupported('includeNearby', 'nearby airports');
+  if (wantsNearby(p)) unsupported('includeNearby', 'nearby airports');
+  const via = isObject(p.via) ? p.via : {};
+  if ([via.include, via.exclude].some((list) => Array.isArray(list) && list.length > 0)) {
+    unsupported('via', 'connection points');
   }
-  if (isObject(p.via)) unsupported('via', 'connection points');
   const maxStops = clampInt(p.maxStops, 0, 2);
-  if (maxStops !== undefined && maxStops > 0) unsupported('maxStops', 'maxStops');
+  if (maxStops !== undefined && maxStops > 0 && p.directOnly !== true) {
+    unsupported('maxStops', 'maxStops');
+  }
   if (p.refundableOnly === true) unsupported('refundableOnly', 'refundableOnly');
   if (p.baggageIncluded === true) unsupported('baggageIncluded', 'baggageIncluded');
   const fareTypes = fareTypesOf(p);
@@ -712,8 +857,21 @@ export function toQuickSearchQuery(params, options = {}) {
   if (adults > MAX_GET_PAX || children > MAX_GET_PAX || infants > MAX_GET_PAX) {
     unsupported('passengers', 'more than 9 passengers of one type');
   }
+  if (adults + children > MAX_SEATED) {
+    issues.push(
+      issue('passengers', 'max_seated', `at most ${MAX_SEATED} seated travelers are supported`, {
+        max: MAX_SEATED,
+        seated: adults + children,
+      })
+    );
+  }
   if (infants > adults) {
-    issues.push(issue('passengers.infants', 'infants_exceed_adults', 'each lap infant needs one adult'));
+    issues.push(
+      issue('passengers.infants', 'infants_exceed_adults', 'each lap infant needs one adult', {
+        infants,
+        adults,
+      })
+    );
   }
   for (const key of ['infantsSeated', 'youth', 'seniors']) {
     if (count(pax[key]) > 0) unsupported(`passengers.${key}`, key);
@@ -734,7 +892,7 @@ export function toQuickSearchQuery(params, options = {}) {
 
   /** @type {Record<string, string|number|boolean>} */
   const query = { originLocationCode: origin, destinationLocationCode: destination, departureDate };
-  if (second) query.returnDate = normalizeDate(second.date) ?? '';
+  if (returnDate) query.returnDate = returnDate;
   query.adults = adults;
   if (children) query.children = children;
   if (infants) query.infants = infants;
@@ -755,19 +913,19 @@ export function toQuickSearchQuery(params, options = {}) {
 
 /**
  * Request body of `search.flexibleDates` (§2.2): the whole‑trip search with `dateWindow 'I{days}D'`
- * on every slice (`days` clamped to 1..3, the Amadeus limit), `oneFlightOfferPerDay: true` and
- * combined offers only (`addOneWayOffers: false`), so `toDateGrid` can place one price per date pair.
- * Nearby airports cannot be combined with a date window (C‑13).
+ * on every slice (`days` clamped to 1..3, the Amadeus limit; a wider grid needs another backend),
+ * `oneFlightOfferPerDay: true` and combined offers only (`addOneWayOffers: false`), so `toDateGrid` can
+ * place one price per date pair. Nearby airports cannot be combined with a date window (C‑13).
  * @param {SearchParams} params
  * @param {number} [days=3]
  * @param {SearchRequestOptions} [options]
  * @returns {GetFlightOffersQuery}
- * @throws {ValidationError}
+ * @throws {ValidationError} when the params ask for nearby airports, or as `toSearchRequest`
  */
 export function toFlexibleDatesRequest(params, days = MAX_FLEX_DAYS, options = {}) {
   const p = isObject(params) ? params : {};
   const o = isObject(options) ? options : {};
-  if (p.includeNearby === true || num(p.nearbyRadiusKm) > 0) {
+  if (wantsNearby(p)) {
     throw new ValidationError('Flexible dates cannot be combined with nearby airports', {
       issues: [
         issue(
@@ -835,7 +993,8 @@ export function toNearbyRequests(params, options = {}) {
  * `fareDetailsBySegment[].amenities[]` (+ `mealServices[]`) → `Amenity[]` (§3.4): `type` through
  * `AMENITY_TYPE` (WIFI → wifi, SEAT → seat_pitch, BEVERAGE → meal, others lower‑cased), `value` /
  * `label` ← `description`, `paid` ← `isChargeable`, `code` kept; a SEAT entry's `amenitySeat` becomes
- * the value (`'42 inches, normal'`). Meal services become `{ type: 'meal', value: label }`. Non‑array
+ * the value (`'42 inches, normal'`). The optional `mealServices[]` of the same fare detail become
+ * `{ type: 'meal', value: label, label }` (informational: a meal is served, `paid` unknown). Non‑array
  * input gives `[]`.
  * @param {Record<string, any>[]|null|undefined} list
  * @param {{ label?: string }[]|null|undefined} [mealServices]
@@ -869,7 +1028,7 @@ export function fromAmenities(list, mealServices) {
   }
   for (const meal of objects(mealServices)) {
     const label = str(meal.label);
-    if (label) out.push({ type: 'meal', value: label, label, paid: false });
+    if (label) out.push({ type: 'meal', value: label, label });
   }
   return out;
 }
@@ -1010,10 +1169,9 @@ export function fromFareRules(fareRules, pricingOptions, options = {}) {
     conditions.holdAllowed = !o.instantTicketingRequired;
   }
   const notes = uniq(
-    rules.flatMap((r) => [
-      ...objects(r.descriptions).map((d) => str(d.text)),
-      str(r.circumstances),
-    ]).filter((t) => t !== undefined)
+    rules
+      .flatMap((r) => [...objects(r.descriptions).map((d) => str(d.text)), str(r.circumstances)])
+      .filter((t) => t !== undefined)
   );
   if (notes.length) conditions.notes = notes;
 
@@ -1046,11 +1204,11 @@ export function fromFareRules(fareRules, pricingOptions, options = {}) {
 }
 
 /** Itemised `{ code, label, amount }` lines (§3.5 `items[]`). */
-function priceItems(p, tps, currency) {
+function priceItems(p, tps, currency, servicesCharged) {
   /** @type {NonNullable<PriceBreakdown['items']>} */
   const items = [];
   const push = (itemCode, label, amount) => {
-    if (amount) items.push({ code: itemCode, label, amount });
+    if (amount) items.push({ code: itemCode, label, amount: { ...amount } });
   };
   const offerTaxes = objects(p.taxes);
   if (offerTaxes.length) {
@@ -1058,12 +1216,12 @@ function priceItems(p, tps, currency) {
       const taxCode = str(tax.code) ?? 'TAX';
       push(taxCode, `Tax ${taxCode}`, toMoney(tax.amount, currency));
     }
-  } else {
+  } else if (everyTravelerHasTaxes(tps)) {
     // Offer‑level taxes are often absent: aggregate the per‑traveler lines by code.
     /** @type {Map<string, unknown[]>} */
     const byCode = new Map();
     for (const tp of tps) {
-      for (const tax of objects(isObject(tp.price) ? tp.price.taxes : undefined)) {
+      for (const tax of objects(tp.price.taxes)) {
         const taxCode = str(tax.code) ?? 'TAX';
         if (!byCode.has(taxCode)) byCode.set(taxCode, []);
         byCode.get(taxCode).push(tax);
@@ -1077,15 +1235,14 @@ function priceItems(p, tps, currency) {
     const type = code(fee.type) ?? 'FEE';
     push(type, `${type.toLowerCase().replace(/_/g, ' ')} fee`, toMoney(fee.amount, currency));
   }
-  for (const service of objects(p.additionalServices)) {
-    const type = code(service.type) ?? 'OTHER_SERVICES';
-    const amount = toMoney(service.amount, currency);
-    const flagged = amount && 'additionalCollection' in amount;
-    push(
-      type,
-      `${fromWire(ADDITIONAL_SERVICE_TYPE, type) ?? type}${flagged ? ' (additional collection)' : ''}`,
-      amount
-    );
+  if (servicesCharged) {
+    for (const service of objects(p.additionalServices)) {
+      const type = code(service.type) ?? 'OTHER_SERVICES';
+      const amount = toMoney(service.amount, currency);
+      const flagged = amount !== undefined && amount.additionalCollection === true;
+      const name = (fromWire(ADDITIONAL_SERVICE_TYPE, type) ?? type).replace(/_/g, ' ');
+      push(type, `${name}${flagged ? ' (additional collection)' : ''}`, amount);
+    }
   }
   for (const margin of objects(p.margins)) {
     const name = code(margin.name) ?? 'MARGIN';
@@ -1099,66 +1256,106 @@ function priceItems(p, tps, currency) {
   return items;
 }
 
+/** Whether every traveler pricing itemises its taxes (only then does their sum cover the offer). */
+function everyTravelerHasTaxes(tps) {
+  return (
+    tps.length > 0 && tps.every((tp) => isObject(tp.price) && objects(tp.price.taxes).length > 0)
+  );
+}
+
+/** `a` equals `b` by value; `false` when the figures do not compare. */
+function sameAmount(a, b) {
+  try {
+    return compareMoney(a, b) === 0;
+  } catch {
+    return a.amount === b.amount && a.currency === b.currency;
+  }
+}
+
+/**
+ * `billedPrice { currency, grandTotal }` (the amount in the billing currency, §3.5) → `Money`.
+ * @param {Record<string, any>|null|undefined} billedPrice
+ * @param {Record<string, any>|null|undefined} [price]  enclosing price (`billingCurrency` fallback)
+ * @returns {Money|undefined}
+ */
+function billingOf(billedPrice, price) {
+  if (!isObject(billedPrice)) return undefined;
+  const currency =
+    str(billedPrice.currency) ?? (isObject(price) ? str(price.billingCurrency) : undefined);
+  return toMoney(billedPrice.grandTotal ?? billedPrice.total, currency);
+}
+
 /**
  * Amadeus `Extended_Price` / `Price` → `PriceBreakdown` (§3.5, C‑2): `total` ← `grandTotal ?? total`,
- * `base`, `fees` = Σ `fees[]`, `taxes` = Σ `travelerPricings[].price.taxes[]` (else offer‑level
- * `taxes[]`, else `total − base − fees`), `discounts` = Σ `discounts[]`, `ancillaries` = Σ
- * `additionalServices[]`, `perPax` ← first ADULT traveler's `price.total` (else `total`), `items[]`
- * (taxes by code, fees, additional services, margins, discounts, refundable taxes; `'A'` suffixes
- * flagged in the label), `refundableTaxes`, `margins[]` and `billing` from `billedPrice`. Every amount
- * gets the enclosing currency attached; nothing is ever held as a float.
+ * `base`, `fees` = Σ `fees[]`, `taxes` = Σ `travelerPricings[].price.taxes[]` when every traveler
+ * itemises them (else the price's own `taxes[]`, else `total − base − fees` on the fare total),
+ * `discounts` = Σ `discounts[]`, `perPax` ← the first ADULT traveler's `price.total` (else `total`),
+ * `items[]` (taxes by code, fees, charged additional services, margins, discounts, refundable taxes;
+ * `'A'` suffixes flagged in the label), `refundableTaxes` and `margins[]`. `ancillaries` = Σ
+ * `additionalServices[]` only when those services are part of the amount due: a search response quotes
+ * the first extra bag there while `grandTotal` still equals `total`, so with both totals present and
+ * equal the entries are a quote (surfaced on the chargeable `BagRule.price`, §3.7), not a charge, and
+ * neither `ancillaries` nor their `items[]` lines are produced. Every amount gets the enclosing
+ * currency attached; nothing is ever held as a float. `billing` is added by the callers that hold a
+ * `billedPrice` (`fromFlightOffer`, `fromTravelerPricings`).
  * @param {Record<string, any>|null|undefined} price
  * @param {Record<string, any>[]|null|undefined} [travelerPricings]
- * @param {Record<string, any>|null|undefined} [billedPrice]
  * @returns {PriceBreakdown}
  */
-export function fromPrice(price, travelerPricings = [], billedPrice) {
+export function fromPrice(price, travelerPricings = []) {
   const p = isObject(price) ? price : {};
   const tps = objects(travelerPricings);
-  const tp0 = tps.find((tp) => code(tp.travelerType) === 'ADULT') ?? tps[0];
+  const tp0 = firstAdult(tps);
   const currency =
     str(p.currency) ??
     str(p.currencyCode) ??
     str(isObject(tp0?.price) ? tp0.price.currency : undefined) ??
     '';
   const total = toMoney(p.grandTotal ?? p.total, currency) ?? zero(currency);
+  const fareTotal = toMoney(p.total ?? p.grandTotal, currency) ?? total;
   const base = toMoney(p.base, currency) ?? zero(currency);
   const fees = sumAmounts(p.fees, currency);
-  const travelerTaxes = tps.flatMap((tp) => objects(isObject(tp.price) ? tp.price.taxes : undefined));
   let taxes;
-  if (travelerTaxes.length) taxes = sumAmounts(travelerTaxes, currency);
-  else if (objects(p.taxes).length) taxes = sumAmounts(p.taxes, currency);
-  else taxes = safeDifference(total, base, fees) ?? zero(currency);
+  if (everyTravelerHasTaxes(tps)) {
+    taxes = sumAmounts(
+      tps.flatMap((tp) => objects(tp.price.taxes)),
+      currency
+    );
+  } else if (objects(p.taxes).length) taxes = sumAmounts(p.taxes, currency);
+  else taxes = safeDifference(fareTotal, base, fees) ?? zero(currency);
   const perPax =
-    (isObject(tp0?.price) ? toMoney(tp0.price.total, str(tp0.price.currency) ?? currency) : undefined) ??
-    total;
+    (isObject(tp0?.price)
+      ? toMoney(tp0.price.total, str(tp0.price.currency) ?? currency)
+      : undefined) ?? total;
 
   /** @type {PriceBreakdown} */
-  const breakdown = { total, base, taxes, fees, perPax };
+  const breakdown = { total, base, taxes, fees, perPax: { ...perPax } };
   if (objects(p.discounts).length) breakdown.discounts = sumAmounts(p.discounts, currency);
-  if (objects(p.additionalServices).length) {
-    breakdown.ancillaries = sumAmounts(p.additionalServices, currency);
-  }
-  const items = priceItems(p, tps, currency);
+  const services = objects(p.additionalServices);
+  const quotedOnly =
+    p.total !== undefined && p.grandTotal !== undefined && sameAmount(total, fareTotal);
+  const servicesCharged = services.length > 0 && !quotedOnly;
+  if (servicesCharged) breakdown.ancillaries = sumAmounts(services, currency);
+  const items = priceItems(p, tps, currency, servicesCharged);
   if (items.length) breakdown.items = items;
   const refundableTaxes = toMoney(p.refundableTaxes, currency);
   if (refundableTaxes) breakdown.refundableTaxes = refundableTaxes;
   const margins = objects(p.margins)
-    .map((m) => ({ type: (code(m.name) ?? 'margin').toLowerCase(), amount: toMoney(m.amount, currency) }))
+    .map((m) => ({
+      type: (code(m.name) ?? 'margin').toLowerCase(),
+      amount: toMoney(m.amount, currency),
+    }))
     .filter((m) => m.amount !== undefined);
   if (margins.length) breakdown.margins = /** @type {PriceBreakdown['margins']} */ (margins);
-  if (isObject(billedPrice)) {
-    const billing = toMoney(billedPrice.grandTotal ?? billedPrice.total, billedPrice);
-    if (billing) breakdown.billing = billing;
-  }
   return breakdown;
 }
 
 /**
  * `travelerPricings[]` → `PaxPrice[]` (§3.6, C‑17): one entry per `travelerType` in order of first
  * appearance (ADULT → ADT …), `count` = group size, `unit` = the first member's `price` as a
- * `PriceBreakdown` (`perPax` = its total), `fareOption` of the first member and every `travelerId` of
- * the group (needed to rebuild `travelerPricings` for pricing / orders).
+ * `PriceBreakdown` (`perPax` = its total, `billing` from its `billedPrice`), `fareOption` of the first
+ * member and every `travelerId` of the group (needed to rebuild `travelerPricings` for pricing /
+ * orders; members of one type may still price differently, the per‑traveler figures stay on `raw`).
  * @param {Record<string, any>[]|null|undefined} tps
  * @returns {PaxPrice[]}
  */
@@ -1174,16 +1371,17 @@ export function fromTravelerPricings(tps) {
   const out = [];
   for (const [type, members] of groups) {
     const first = members[0];
+    const unit = fromPrice(first.price);
+    const billing = billingOf(first.billedPrice, first.price);
+    if (billing) unit.billing = billing;
     /** @type {PaxPrice} */
-    const pax = {
-      type: /** @type {PaxType} */ (type),
-      count: members.length,
-      unit: fromPrice(first.price, [], first.billedPrice),
-    };
+    const pax = { type: /** @type {PaxType} */ (type), count: members.length, unit };
     const fareOption = str(first.fareOption);
     if (fareOption) pax.fareOption = fareOption;
     const ids = members
-      .map((m) => (m.travelerId === undefined || m.travelerId === null ? undefined : String(m.travelerId)))
+      .map((m) =>
+        m.travelerId === undefined || m.travelerId === null ? undefined : String(m.travelerId)
+      )
       .filter((id) => id !== undefined);
     if (ids.length) pax.travelerIds = ids;
     out.push(pax);
@@ -1206,6 +1404,29 @@ function fdbsFor(tp, segmentId) {
   return objects(readEither(tp, 'fareDetailsBySegment', 'fareDetailBySegment')).find(
     (d) => String(d.segmentId) === wanted
   );
+}
+
+/**
+ * IATA code → `Place` (C‑19, §2.1): the full `Place` when `places` knows the code, else the partial
+ * one built from `dictionaries.locations` (`code`, `cityCode`, `countryCode`; `name` / `tz` unknown).
+ * `type` defaults to `'city'` when the code is its own city code and `'airport'` otherwise, until
+ * `places.getMany` hydrates the real one.
+ * @param {unknown} iata
+ * @param {Dictionaries|undefined} dict
+ * @param {PlacesLookup|undefined} places
+ * @returns {import('../../types.js').Place}
+ */
+function placeOf(iata, dict, places) {
+  const place = resolvePlace(/** @type {string} */ (iata), dict, places) ?? { code: '' };
+  if (place.code && place.type === undefined) {
+    place.type = place.cityCode === place.code ? 'city' : 'airport';
+  }
+  return /** @type {import('../../types.js').Place} */ (place);
+}
+
+/** Whether an ISO timestamp carries a UTC offset (C‑1). */
+function hasOffset(at) {
+  return typeof at === 'string' && at.includes('T') && OFFSET_RE.test(at);
 }
 
 /** Operating airline: `operating.carrierCode` (+ `carrierName`), name‑only carriers allowed (C‑18). */
@@ -1244,12 +1465,13 @@ function cabinByPaxType(travelerPricings, segmentId) {
 /**
  * Amadeus `Segment` (+ the matching `fareDetailsBySegment` entry) → `Segment` (§3.4, C‑1, C‑10, C‑12):
  * id scoped under `ctx.offerId`, marketing / operating carriers and aircraft through the dictionaries,
- * places through `resolvePlace` (partial until hydrated, C‑19), `departureAt` / `arrivalAt` with the
- * airport offset attached when `ctx.tz` / `ctx.places` know the zone (else `localTimeOnly: true`),
- * duration from the ISO string (else the difference), cabin / RBD / fare basis / brand from `fdbs`
- * (cabin falls back to the requested one), terminals, amenities, `technicalStops[]` from `stops[]`
- * (never counted as connections), `blacklistedInEU`, `emissionsKg`, included checked bags, the
- * post‑booking `status` / `flown` / `segmentType` and `cabinByPaxType` when travelers differ.
+ * places from `ctx.places` when it knows the code, else partial ones from `dictionaries.locations`
+ * (C‑19), `departureAt` / `arrivalAt` with the airport offset attached when `ctx.tz` / `ctx.places`
+ * know the zone — `localTimeOnly: true` as soon as either of the two stays an offset‑less wall‑clock
+ * string —, duration from the ISO string (else the difference), cabin / RBD / fare basis / brand from
+ * `fdbs` (cabin falls back to the requested one), terminals, amenities, `technicalStops[]` from
+ * `stops[]` (never counted as connections), `blacklistedInEU`, `emissionsKg`, included checked bags,
+ * the post‑booking `status` / `flown` / `segmentType` and `cabinByPaxType` when travelers differ.
  * @param {Record<string, any>} seg
  * @param {Record<string, any>|null|undefined} fdbs
  * @param {ConvertContext} [ctx]
@@ -1263,7 +1485,8 @@ export function fromSegment(seg, fdbs, ctx = {}) {
   const tz = c.tz ?? c.places;
   const departure = isObject(s.departure) ? s.departure : {};
   const arrival = isObject(s.arrival) ? s.arrival : {};
-  const wireId = s.id === undefined || s.id === null ? String((num(c.segmentIndex) ?? 0) + 1) : s.id;
+  const wireId =
+    s.id === undefined || s.id === null ? String((num(c.segmentIndex) ?? 0) + 1) : String(s.id);
   const marketingCarrier = resolveCarrier(s.carrierCode, dict) ?? { code: '', name: '' };
   const dep = toDateTime(departure.at, str(departure.iataCode), tz);
   const arr = toDateTime(arrival.at, str(arrival.iataCode), tz);
@@ -1278,8 +1501,8 @@ export function fromSegment(seg, fdbs, ctx = {}) {
     marketingCarrier,
     operatingCarrier: operatingAirline(s.operating, marketingCarrier, dict),
     flightNumber: s.number === undefined || s.number === null ? '' : String(s.number),
-    origin: resolvePlace(departure.iataCode, dict, c.places) ?? { code: '' },
-    destination: resolvePlace(arrival.iataCode, dict, c.places) ?? { code: '' },
+    origin: placeOf(departure.iataCode, dict, c.places),
+    destination: placeOf(arrival.iataCode, dict, c.places),
     departureAt,
     arrivalAt,
     durationMinutes:
@@ -1310,7 +1533,7 @@ export function fromSegment(seg, fdbs, ctx = {}) {
       const stopArrival = toDateTime(stop.arrivalAt, str(stop.iataCode), tz)?.value ?? '';
       const stopDeparture = toDateTime(stop.departureAt, str(stop.iataCode), tz)?.value ?? '';
       return {
-        airport: resolvePlace(stop.iataCode, dict, c.places) ?? { code: '' },
+        airport: placeOf(stop.iataCode, dict, c.places),
         arrivalAt: stopArrival,
         departureAt: stopDeparture,
         durationMinutes:
@@ -1334,17 +1557,21 @@ export function fromSegment(seg, fdbs, ctx = {}) {
   if (status) segment.status = /** @type {Segment['status']} */ (status.toLowerCase());
   if (typeof s.isFlown === 'boolean') segment.flown = s.isFlown;
   const segmentType = str(s.segmentType);
-  if (segmentType) segment.segmentType = /** @type {Segment['segmentType']} */ (segmentType.toLowerCase());
+  if (segmentType) {
+    segment.segmentType = /** @type {Segment['segmentType']} */ (segmentType.toLowerCase());
+  }
   const byPax = cabinByPaxType(c.travelerPricings, wireId);
   if (byPax) segment.cabinByPaxType = byPax;
   return segment;
 }
 
 /**
- * Connections between consecutive segments (§3.3, C‑1): the wait is computed from offset‑corrected
- * instants when both timestamps carry an offset, else from the wall clock with `localTimeOnly: true`
- * on the layover; `airportChange` when the next flight leaves from another airport, `overnight` by
- * local dates, `selfTransfer` always `false` for Amadeus content.
+ * Connections between consecutive segments (§3.3, C‑1): the wait runs from the arrival of one flight
+ * to the departure of the next, computed from offset‑corrected instants when both timestamps carry an
+ * offset, else from the wall clock with `localTimeOnly: true` on the layover (exact unless the two
+ * airports sit in different zones, i.e. an airport change across a zone border). `airport` is where
+ * the passenger lands, `airportChange` tells that the next flight leaves from another airport,
+ * `overnight` compares local dates, `selfTransfer` is always `false` for Amadeus content.
  * @param {Segment[]} segments
  * @returns {(Layover & { localTimeOnly?: true })[]}
  */
@@ -1356,13 +1583,13 @@ function buildLayovers(segments) {
     const next = segments[k];
     /** @type {Layover & { localTimeOnly?: true }} */
     const layover = {
-      airport: next.origin,
+      airport: { ...prev.destination },
       durationMinutes: safeMinutesBetween(prev.arrivalAt, next.departureAt) ?? 0,
       overnight: safeDayDiff(prev.arrivalAt, next.departureAt) >= 1,
       selfTransfer: false,
       airportChange: prev.destination.code !== next.origin.code,
     };
-    if (prev.localTimeOnly || next.localTimeOnly) layover.localTimeOnly = true;
+    if (!hasOffset(prev.arrivalAt) || !hasOffset(next.departureAt)) layover.localTimeOnly = true;
     layovers.push(layover);
   }
   return layovers;
@@ -1398,8 +1625,8 @@ export function fromItinerary(it, ctx = {}) {
   /** @type {Slice} */
   const slice = {
     id: c.offerId ? `${c.offerId}:${sliceIndex}` : String(sliceIndex),
-    origin: first?.origin ?? { code: '' },
-    destination: last?.destination ?? { code: '' },
+    origin: first ? { ...first.origin } : placeOf(undefined, undefined, undefined),
+    destination: last ? { ...last.destination } : placeOf(undefined, undefined, undefined),
     departureAt,
     arrivalAt,
     durationMinutes: parseIsoDuration(i.duration) ?? summed,
@@ -1423,33 +1650,45 @@ function seatedPax(params) {
   );
 }
 
-/** `FareFamily` of the offer itself from the branded‑fare fields of the first ADULT (§3.2, §3.9). */
-function offerFareFamily(tp0, slices, offerId, currency) {
+/**
+ * `FareFamily` of the offer itself from the branded‑fare fields of the first ADULT (§3.2, §3.9):
+ * `code` = the distinct `brandedFare` codes joined by `'+'`, `name` ← `brandedFareLabel` (else the
+ * code), `features` = the union over segments of `amenities[]` (`{ code, label: description, included:
+ * isChargeable ? 'fee' : true, detail: amenityType, type }`), `brandedFareBySegment` keyed by SDK
+ * segment id, `isCurrent: true`, a zero `priceDelta` and `tier: 0` (the rank among its siblings is
+ * only known once the upsell answers). `undefined` when the offer carries no brand (non‑GDS content).
+ */
+function offerFareFamily(tp0, offerId, currency) {
   const details = objects(readEither(tp0, 'fareDetailsBySegment', 'fareDetailBySegment'));
   const codes = uniq(details.map((d) => str(d.brandedFare)).filter((b) => b !== undefined));
   if (!codes.length) return undefined;
   const label = details.map((d) => str(d.brandedFareLabel)).find((l) => l !== undefined);
   /** @type {Map<string, import('../../types.js').FareFamily['features'][number]>} */
   const features = new Map();
-  for (const slice of slices) {
-    for (const segment of slice.segments) {
-      for (const amenity of segment.amenities ?? []) {
-        const key = amenity.code ?? `${amenity.type}:${amenity.label ?? ''}`;
-        if (features.has(key)) continue;
-        features.set(key, {
-          code: key,
-          label: amenity.label ?? amenity.type,
-          included: amenity.paid ? 'fee' : true,
-          type: amenity.type,
-        });
-      }
-    }
-  }
   /** @type {Record<string, string>} */
   const bySegment = {};
   for (const d of details) {
     const brand = str(d.brandedFare);
-    if (brand && d.segmentId !== undefined) bySegment[scopeId(offerId, d.segmentId)] = brand;
+    if (brand && d.segmentId !== undefined && d.segmentId !== null) {
+      bySegment[scopeId(offerId, d.segmentId)] = brand;
+    }
+    for (const a of objects(d.amenities)) {
+      const amenityType = str(a.amenityType);
+      const description = str(a.description);
+      const key = str(a.code) ?? `${amenityType ?? 'OTHER'}:${description ?? ''}`;
+      if (features.has(key)) continue;
+      /** @type {import('../../types.js').FareFamily['features'][number]} */
+      const feature = {
+        code: key,
+        label: description ?? amenityType ?? key,
+        included: a.isChargeable === true ? 'fee' : true,
+      };
+      if (amenityType) {
+        feature.detail = amenityType;
+        feature.type = fromWire(AMENITY_TYPE, amenityType);
+      }
+      features.set(key, feature);
+    }
   }
   return {
     code: codes.join('+'),
@@ -1464,16 +1703,53 @@ function offerFareFamily(tp0, slices, offerId, currency) {
 }
 
 /**
+ * `tickets[]` of one `FlightOffer` (§3.2): a single group holding every segment under the validating
+ * carrier, or — when the offer is `nonHomogeneous` (several records) and names several validating
+ * airlines — one group per validating airline, each segment going to the airline that markets or
+ * operates it (else staying with the previous segment's group). Empty groups are dropped.
+ * @param {string} offerId
+ * @param {Slice[]} slices
+ * @param {string[]} validating
+ * @param {import('../../types.js').Airline} owner
+ * @param {boolean} multiple  `nonHomogeneous === true`
+ * @param {Dictionaries|undefined} dict
+ * @returns {import('../../types.js').TicketGroup[]}
+ */
+function ticketGroups(offerId, slices, validating, owner, multiple, dict) {
+  const segments = slices.flatMap((s) => s.segments);
+  const carriers = uniq(validating);
+  if (!multiple || carriers.length < 2) {
+    return [{ id: `${offerId}:t1`, segmentIds: segments.map((seg) => seg.id), carrier: owner }];
+  }
+  /** @type {string[][]} */
+  const buckets = carriers.map(() => []);
+  let current = 0;
+  for (const seg of segments) {
+    const marketing = carriers.indexOf(seg.marketingCarrier.code);
+    const operating = carriers.indexOf(seg.operatingCarrier.code);
+    if (marketing >= 0) current = marketing;
+    else if (operating >= 0) current = operating;
+    buckets[current].push(seg.id);
+  }
+  return buckets
+    .map((segmentIds, k) => ({ segmentIds, carrier: resolveCarrier(carriers[k], dict) ?? owner }))
+    .filter((group) => group.segmentIds.length > 0)
+    .map((group, k) => ({ id: `${offerId}:t${k + 1}`, ...group }));
+}
+
+/**
  * Amadeus `FlightOffer` → `Offer` (§3.2, C‑3, C‑7, C‑9, C‑17, C‑18); shared by the pricing, upsell and
  * order adapters. `id` = `scopeId(ctx.sessionId, fo.id)`, `owner` ← `validatingAirlineCodes[0]`
  * (else the first marketing carrier) through the dictionaries, `slices[]` via `fromItinerary`,
  * `price` / `passengers` / `baggage` / `conditions` via the leaf converters, `fareFamily` from the
- * branded‑fare fields, `tags: []` (filters tag later), `expiresAt` ← `ctx.expiresAt` (never
- * `lastTicketingDate`), one `tickets[]` group, `selfTransfer: false`, `bookableSeats` ←
- * `numberOfBookableSeats` with `seatsLeft` only below 9, `emissionsKg`, `source` / `sourceReference`,
- * the ticketing flags, `lastTicketingDate` / `ticketingDeadline`, `validatingAirlines`,
- * `oneWayCombinable` ← `oneWay`, `pricingOptions`, `billing`, `fareOptions`, `fareRules` when the
- * wire carried them, and the untouched `FlightOffer` on `raw`.
+ * branded‑fare fields, `tags: []` (`filters.tagOffers` tags later), `expiresAt` ← `ctx.expiresAt`
+ * (the facade TTL, `''` when unknown; never `lastTicketingDate`, C‑7), `tickets[]` (one group, or one
+ * per validating airline for a `nonHomogeneous` offer), `selfTransfer: false`, `bookableSeats` ←
+ * `numberOfBookableSeats` with `seatsLeft` only below 9 and at least the requested seated pax (C‑9),
+ * `emissionsKg`, `source` / `sourceReference`, the ticketing flags, `lastTicketingDate` /
+ * `ticketingDeadline`, `validatingAirlines`, `oneWayCombinable` ← `oneWay`, `pricingOptions`,
+ * `billing` (only when `billedPrice` is in another currency than the price; the figure itself is
+ * always on `price.billing`), `fareOptions`, and the untouched `FlightOffer` on `raw`.
  * @param {Record<string, any>} fo
  * @param {ConvertContext} [ctx]
  * @returns {Offer}
@@ -1503,8 +1779,10 @@ export function fromFlightOffer(fo, ctx = {}) {
     cabin: c.cabin ?? /** @type {CabinClass|undefined} */ (params?.cabin),
   };
   const slices = itineraries.map((it, i) => fromItinerary(it, { ...sliceCtx, sliceIndex: i }));
-  const price = fromPrice(f.price, travelerPricings, f.billedPrice);
-  const { conditions, fareRules } = fromFareRules(f.fareRules, f.pricingOptions, {
+  const price = fromPrice(f.price, travelerPricings);
+  const billing = billingOf(f.billedPrice, f.price);
+  if (billing) price.billing = billing;
+  const { conditions } = fromFareRules(f.fareRules, f.pricingOptions, {
     instantTicketingRequired:
       typeof f.instantTicketingRequired === 'boolean' ? f.instantTicketingRequired : undefined,
   });
@@ -1521,16 +1799,16 @@ export function fromFlightOffer(fo, ctx = {}) {
     tags: [],
     expiresAt: str(c.expiresAt) ?? '',
   };
-  const fareFamily = offerFareFamily(tp0, slices, id, price.total.currency);
+  const fareFamily = offerFareFamily(tp0, id, price.total.currency);
   if (fareFamily) offer.fareFamily = fareFamily;
-  const segmentIds = slices.flatMap((s) => s.segments.map((seg) => seg.id));
-  offer.tickets = [{ id: `${id}:t1`, segmentIds, carrier: owner }];
+  offer.tickets = ticketGroups(id, slices, validating, owner, f.nonHomogeneous === true, dict);
   offer.selfTransfer = false;
   const seats = num(f.numberOfBookableSeats);
   if (seats !== undefined) {
     offer.bookableSeats = seats;
     const seated = seatedPax(params);
-    if (seats < SEATS_UNLIMITED && (seated === undefined || seats >= seated)) offer.seatsLeft = seats;
+    if (seats < SEATS_UNLIMITED && (seated === undefined || seats >= seated))
+      offer.seatsLeft = seats;
   }
   const emissions = slices.flatMap((s) => s.segments.map((seg) => seg.emissionsKg));
   if (emissions.some((e) => e !== undefined)) {
@@ -1556,7 +1834,7 @@ export function fromFlightOffer(fo, ctx = {}) {
     const dateTime = str(f.lastTicketingDateTime);
     if (dateTime) offer.ticketingDeadline.dateTime = dateTime;
   }
-  if (validating.length) offer.validatingAirlines = validating;
+  if (validating.length) offer.validatingAirlines = [...validating];
   if (typeof f.oneWay === 'boolean') offer.oneWayCombinable = f.oneWay;
   if (isObject(f.pricingOptions)) {
     const po = f.pricingOptions;
@@ -1567,23 +1845,39 @@ export function fromFlightOffer(fo, ctx = {}) {
         .filter((t) => typeof t === 'string')
         .map((t) => /** @type {'published'|'negotiated'|'corporate'} */ (t.toLowerCase()));
     }
-    if (Array.isArray(po.corporateCodes)) pricingOptions.corporateCodes = po.corporateCodes.map(String);
-    for (const key of ['includedCheckedBagsOnly', 'refundableFare', 'noRestrictionFare', 'noPenaltyFare']) {
+    if (Array.isArray(po.corporateCodes)) {
+      pricingOptions.corporateCodes = po.corporateCodes.map(String);
+    }
+    for (const key of [
+      'includedCheckedBagsOnly',
+      'refundableFare',
+      'noRestrictionFare',
+      'noPenaltyFare',
+    ]) {
       if (typeof po[key] === 'boolean') pricingOptions[key] = po[key];
     }
     offer.pricingOptions = pricingOptions;
   }
-  if (price.billing) offer.billing = price.billing;
-  const fareOptions = uniq(travelerPricings.map((tp) => str(tp.fareOption)).filter((o) => o !== undefined));
+  if (billing && billing.currency !== price.total.currency) offer.billing = { ...billing };
+  const fareOptions = uniq(
+    travelerPricings.map((tp) => str(tp.fareOption)).filter((o) => o !== undefined)
+  );
   if (fareOptions.length) offer.fareOptions = fareOptions;
-  if (isObject(f.fareRules)) {
-    /** @type {Offer & { fareRules?: FareRules }} */ (offer).fareRules = fareRules;
-  }
   offer.raw = fo;
   return offer;
 }
 
 // ── response side: sessions (§2.2, C‑4, C‑8) ────────────────────────────────────────────────────
+
+/** `TripType` of a slice list: one slice, an out‑and‑back pair, or anything else. */
+function tripTypeOf(slices) {
+  if (slices.length <= 1) return 'one_way';
+  const roundTrip =
+    slices.length === 2 &&
+    slices[1].origin === slices[0].destination &&
+    slices[1].destination === slices[0].origin;
+  return roundTrip ? 'round_trip' : 'multi_city';
+}
 
 /** Minimal `SearchParams` read back from the response when the caller passes none. */
 function inferParams(data, currency) {
@@ -1623,14 +1917,13 @@ function inferParams(data, currency) {
         passengers.adults++;
     }
   }
-  const roundTrip =
-    slices.length === 2 &&
-    slices[1].origin === slices[0].destination &&
-    slices[1].destination === slices[0].origin;
-  const cabin = fromWire(CABIN, objects(readEither(firstAdult(tps), 'fareDetailsBySegment', 'fareDetailBySegment'))[0]?.cabin);
+  const cabin = fromWire(
+    CABIN,
+    objects(readEither(firstAdult(tps), 'fareDetailsBySegment', 'fareDetailBySegment'))[0]?.cabin
+  );
   /** @type {SearchParams} */
   const params = {
-    tripType: slices.length <= 1 ? 'one_way' : roundTrip ? 'round_trip' : 'multi_city',
+    tripType: tripTypeOf(slices),
     slices,
     passengers,
     cabin: /** @type {CabinClass} */ (cabin ?? 'economy'),
@@ -1671,9 +1964,13 @@ function groupSliceOffers(oneWay, combinations, ctx, params) {
   const sliceOfId = new Map();
   /** @type {Map<number, string[]>} */
   const idsBySlice = new Map();
+  const maxSlices = Math.max(
+    MAX_SLICES,
+    isObject(params) && Array.isArray(params.slices) ? params.slices.length : 0
+  );
   for (const entry of objects(combinations)) {
     const idx = num(entry.originDestinationId);
-    if (idx === undefined || idx < 1) continue;
+    if (idx === undefined || idx < 1 || idx > maxSlices) continue;
     const sliceIndex = Math.trunc(idx) - 1;
     const ids = (Array.isArray(entry.flightOfferIds) ? entry.flightOfferIds : []).map(String);
     if (!idsBySlice.has(sliceIndex)) idsBySlice.set(sliceIndex, []);
@@ -1712,25 +2009,56 @@ function groupSliceOffers(oneWay, combinations, ctx, params) {
 }
 
 /**
+ * The search envelope out of what the caller holds (C‑5): the plain Amadeus envelope
+ * `{ data, meta, dictionaries, warnings }`, the `HttpResponse` the `envelopeInterceptor` unwrapped
+ * (untouched envelope on `raw`; `data` is the offer array and `meta.dictionaries` the dictionaries), or
+ * a bare `FlightOffer[]`. Anything else reads as an empty envelope.
+ * @param {unknown} envelope
+ * @returns {{ data: Record<string, any>[], meta: Record<string, any>, dictionaries: Dictionaries|undefined, warnings: Issue[] }}
+ */
+function unwrapEnvelope(envelope) {
+  if (Array.isArray(envelope)) {
+    return { data: objects(envelope), meta: {}, dictionaries: undefined, warnings: [] };
+  }
+  const outer = isObject(envelope) ? envelope : {};
+  const e = isObject(outer.raw) && Array.isArray(outer.raw.data) ? outer.raw : outer;
+  const meta = isObject(e.meta) ? e.meta : {};
+  const dictionaries = isObject(e.dictionaries)
+    ? e.dictionaries
+    : isObject(meta.dictionaries)
+      ? meta.dictionaries
+      : undefined;
+  return {
+    data: objects(e.data),
+    meta,
+    dictionaries,
+    warnings: /** @type {Issue[]} */ (objects(e.warnings)),
+  };
+}
+
+/**
  * Amadeus search envelope → `SearchSession` (§2.2, C‑4, C‑8): `id` ← `options.sessionId` (else the
  * facade's `meta.sessionId`), `status 'complete'`, `providersPending 0`; the non‑`oneWay` offers become
  * `offers[]`, the `oneWay` ones `sliceOffers[sliceIndex]` grouped through `meta.oneWayCombinations`
- * with `combinableWith` filled; `resultMode` is `'per_slice'` when slice offers exist and combined
- * results were not asked for, `meta.sessionMode` is `'native_split'` or `'combined'`, `meta.total` ←
- * `meta.count`, `meta.currency`, `meta.expiresAt` ← `options.expiresAt` / facade `meta.expiresAt` /
- * `now + ttlMs`, `meta.warnings` ← the envelope `warnings[]` (`Issue[]`). `facets` and `summary` are
+ * (`sliceIndex` = `originDestinationId − 1`) with `combinableWith` = the listed one‑way offers of the
+ * other origin‑destinations; `resultMode` is `'per_slice'` when slice offers exist and combined
+ * results were not asked for, `meta.sessionMode` is `'native_split'` (one‑way offers came back) or
+ * `'combined'` (none did: the module may fan out, C‑8), `meta.total` ← `meta.count`, `meta.currency`,
+ * `meta.expiresAt` ← `options.expiresAt` / facade `meta.expiresAt` / `now + ttlMs` (`''` when none is
+ * known), `meta.warnings` ← the envelope `warnings[]` verbatim (`Issue[]`). `facets` and `summary` are
  * placeholders for `filters.computeFacets` / `summarize`; every offer carries `tags: []`, the session
- * expiry and its untouched `FlightOffer` on `raw`. Places are hydrated from `options.places` (C‑19) and
- * their `tz` attaches the offsets (C‑1).
- * @param {SearchEnvelope} envelope
+ * expiry and its untouched `FlightOffer` on `raw`. Places come from `options.places` when it knows the
+ * code (C‑19; their `tz` attaches the UTC offsets, C‑1) and are partial ones built from
+ * `dictionaries.locations` otherwise. The envelope may be the plain Amadeus one, the unwrapped
+ * `HttpResponse` (envelope on `raw`) or a bare offer array; it is never mutated.
+ * @param {SearchEnvelope|Record<string, any>|Record<string, any>[]} envelope
  * @param {SessionOptions} [options]
  * @returns {SearchSession}
  */
 export function fromSearchResponse(envelope, options = {}) {
-  const e = isObject(envelope) ? envelope : {};
+  const e = unwrapEnvelope(envelope);
   const o = isObject(options) ? options : {};
-  const meta = isObject(e.meta) ? e.meta : {};
-  const data = objects(e.data);
+  const { meta, data } = e;
   const dictionaries = isObject(o.dictionaries) ? o.dictionaries : e.dictionaries;
   const sessionId = str(o.sessionId) ?? str(meta.sessionId) ?? '';
   const params = isObject(o.params) ? o.params : undefined;
@@ -1751,16 +2079,15 @@ export function fromSearchResponse(envelope, options = {}) {
   const sliceOffers = oneWay.length
     ? groupSliceOffers(oneWay, meta.oneWayCombinations, ctx, params)
     : undefined;
-  const split = sliceOffers !== undefined && sliceOffers.some((list) => list.length > 0);
+  const split = sliceOffers !== undefined;
   const requestedCombined = (params?.resultMode ?? o.resultMode) === 'combined';
   const resultMode = split && !requestedCombined ? 'per_slice' : 'combined';
   const sliceCount = sliceOffers ? sliceOffers.reduce((acc, list) => acc + list.length, 0) : 0;
   const currency =
     offers[0]?.price.total.currency ||
     sliceOffers?.find((list) => list.length)?.[0].price.total.currency ||
-    str(params?.currency) ||
+    code(params?.currency) ||
     '';
-  const warnings = objects(e.warnings);
 
   /** @type {SearchSession} */
   const session = {
@@ -1780,8 +2107,16 @@ export function fromSearchResponse(envelope, options = {}) {
     },
   };
   if (sliceOffers) session.sliceOffers = sliceOffers;
-  if (warnings.length) session.meta.warnings = /** @type {Issue[]} */ (warnings);
+  if (e.warnings.length) session.meta.warnings = [...e.warnings];
   return session;
+}
+
+/** `SearchParams` read back from the per‑slice responses of a fan‑out (one slice per response). */
+function inferFanoutParams(list, currency) {
+  const perSlice = list.map((r) => inferParams(r.data, currency));
+  const base = perSlice[0] ?? inferParams([], currency);
+  const slices = perSlice.map((p) => p.slices[0] ?? { origin: '', destination: '', date: '' });
+  return { ...base, tripType: tripTypeOf(slices), slices };
 }
 
 /**
@@ -1790,41 +2125,45 @@ export function fromSearchResponse(envelope, options = {}) {
  * `meta.sessionMode 'fanout'`. Offers are converted with `sliceIndex: i`, `oneWayCombinable: true` and
  * `combinableWith` undefined (combinability is unknown until pricing validates a pair); each slice's
  * ids are scoped under its own session id (`options.sessionIds[i]`, else the response's
- * `meta.sessionId`, else `${sessionId}-${i}`) so they never collide. `meta.total` sums the counts,
- * `meta.warnings` concatenates the envelopes' warnings, `meta.expiresAt` is the earliest expiry. A
- * missing / failed response yields an empty slice list.
- * @param {(SearchEnvelope|null|undefined)[]} responses
+ * `meta.sessionId`, else `${sessionId}-${i}`; a scope two slices would share gets the `-${i}` suffix)
+ * so the response‑scoped wire ids never collide. `meta.total` sums the counts, `meta.warnings`
+ * concatenates the envelopes' warnings, `meta.expiresAt` is the earliest expiry. A missing / failed
+ * response yields an empty slice list. Each response may come in any form `fromSearchResponse` takes.
+ * @param {(SearchEnvelope|Record<string, any>|null|undefined)[]} responses
  * @param {SessionOptions} [options]
  * @returns {SearchSession}
  */
 export function mergeOneWaySearches(responses, options = {}) {
-  const list = Array.isArray(responses) ? responses : [];
+  const list = (Array.isArray(responses) ? responses : []).map(unwrapEnvelope);
   const o = isObject(options) ? options : {};
   const params = isObject(o.params) ? o.params : undefined;
-  const metas = list.map((r) => (isObject(r) && isObject(r.meta) ? r.meta : {}));
-  const sessionId = str(o.sessionId) ?? metas.map((m) => str(m.sessionId)).find(Boolean) ?? '';
+  const sessionId = str(o.sessionId) ?? list.map((r) => str(r.meta.sessionId)).find(Boolean) ?? '';
   const sessionIds = Array.isArray(o.sessionIds) ? o.sessionIds : [];
   const expiresAt =
     str(o.expiresAt) ??
-    earliest(metas.map((m) => str(m.expiresAt))) ??
+    earliest(list.map((r) => str(r.meta.expiresAt))) ??
     expiryFrom(o.now, o.ttlMs) ??
     '';
-  const sliceCount = Math.max(list.length, params && Array.isArray(params.slices) ? params.slices.length : 0);
+  const sliceCount = Math.max(
+    list.length,
+    params && Array.isArray(params.slices) ? params.slices.length : 0
+  );
   /** @type {SliceOffer[][]} */
   const sliceOffers = [];
   /** @type {Issue[]} */
   const warnings = [];
+  const scopes = new Set();
   let total = 0;
   let currency = '';
   for (let i = 0; i < sliceCount; i++) {
-    const r = isObject(list[i]) ? list[i] : {};
-    const meta = metas[i] ?? {};
-    const data = objects(r.data);
-    const sliceSessionId =
-      str(sessionIds[i]) ?? str(meta.sessionId) ?? (sessionId ? `${sessionId}-${i}` : String(i));
+    const r = list[i] ?? unwrapEnvelope(undefined);
+    const fallbackScope = sessionId ? `${sessionId}-${i}` : String(i);
+    let scope = str(sessionIds[i]) ?? str(r.meta.sessionId) ?? fallbackScope;
+    if (scopes.has(scope)) scope = `${scope}-${i}`;
+    scopes.add(scope);
     /** @type {ConvertContext} */
     const ctx = {
-      sessionId: sliceSessionId,
+      sessionId: scope,
       dictionaries: isObject(o.dictionaries) ? o.dictionaries : r.dictionaries,
       places: o.places,
       tz: o.tz,
@@ -1832,31 +2171,30 @@ export function mergeOneWaySearches(responses, options = {}) {
       params,
       cabin: o.cabin ?? /** @type {CabinClass|undefined} */ (params?.cabin),
     };
-    const wholeTrip = data.filter((fo) => fo.oneWay !== true);
-    const source = wholeTrip.length ? wholeTrip : data;
+    const wholeTrip = r.data.filter((fo) => fo.oneWay !== true);
+    const source = wholeTrip.length ? wholeTrip : r.data;
     sliceOffers[i] = source.map((fo) => ({
       ...fromFlightOffer(fo, ctx),
       sliceIndex: i,
       oneWayCombinable: true,
     }));
-    total += num(meta.count) ?? source.length;
-    warnings.push(.../** @type {Issue[]} */ (objects(r.warnings)));
+    total += num(r.meta.count) ?? source.length;
+    warnings.push(...r.warnings);
     if (!currency && sliceOffers[i][0]) currency = sliceOffers[i][0].price.total.currency;
   }
-  const count = sliceOffers.reduce((acc, l) => acc + l.length, 0);
   /** @type {SearchSession} */
   const session = {
     id: sessionId,
     status: 'complete',
-    params: params ?? inferParams(objects(isObject(list[0]) ? list[0].data : undefined), currency),
+    params: params ?? inferFanoutParams(list, currency),
     resultMode: 'per_slice',
     offers: [],
     sliceOffers,
     facets: emptyFacets(),
-    summary: { count },
+    summary: { count: sliceOffers.reduce((acc, l) => acc + l.length, 0) },
     meta: {
       total,
-      currency: currency || str(params?.currency) || '',
+      currency: currency || code(params?.currency) || '',
       expiresAt,
       providersPending: 0,
       sessionMode: 'fanout',
@@ -1882,7 +2220,8 @@ function departureDates(offer) {
 /** Grand total of an offer (domain or raw), `undefined` when unpriced. */
 function offerTotal(offer) {
   if (isObject(offer.price) && isObject(offer.price.total)) return offer.price.total;
-  if (isObject(offer.price)) return toMoney(offer.price.grandTotal ?? offer.price.total, offer.price);
+  if (isObject(offer.price))
+    return toMoney(offer.price.grandTotal ?? offer.price.total, offer.price);
   return undefined;
 }
 
