@@ -194,6 +194,16 @@ describe('mock/handlers/offers', () => {
       ]);
     });
 
+    it('prices another fare of the same flights as it was sent', async () => {
+      server.use(...createHandlers());
+      // The ECO FLEX upsell flies the trip of pricing.json, on another fare.
+      const flex = amadeus('upsell').data[2];
+      const { json } = await post(PRICING_PATH, pricingBody(flex));
+      const [priced] = json.data.flightOffers;
+      expect(priced.price.grandTotal).toBe(flex.price.grandTotal);
+      expect(priced.travelerPricings[0].fareDetailsBySegment[0].brandedFare).toBe('ECOFLEX');
+    });
+
     it('answers pricing-price-changed.json for an offer id ending with -changed', async () => {
       server.use(...createHandlers());
       const expected = amadeus('pricing-price-changed');

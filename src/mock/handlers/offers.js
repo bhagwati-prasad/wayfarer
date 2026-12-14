@@ -8,7 +8,7 @@
  * handlers of one backend. Behaviour:
  *
  * - **pricing** prices what was sent and echoes its ids, as Amadeus does. One offer flying the trip
- *   of `pricing.json` (AI 865 / AI 864, same party) gets that fixture; any other offer comes back
+ *   and fare of `pricing.json` (AI 865 / AI 864, same party) gets that fixture; any other offer comes back
  *   as sent with generic `fareRules`, `included` and `bookingRequirements` built for its own
  *   segments and travelers; an offer whose id ends with `-changed` answers
  *   `pricing-price-changed.json` (or, for another trip, the same offer 598.50 dearer per traveler
@@ -196,6 +196,18 @@ function sameTrip(a, b) {
     flights === signature(segmentsOf(b)) &&
     travelersOf(a).length === travelersOf(b).length
   );
+}
+
+/** The fare of the first traveler, flight by flight: fare basis, booking class and brand. */
+function fareOf(offer) {
+  return fareDetails(travelersOf(offer)[0] ?? {})
+    .map((d) => `${d.fareBasis}/${d.class}/${d.brandedFare}`)
+    .join('|');
+}
+
+/** True when two raw offers are the same trip sold on the same fare. */
+function sameOffer(a, b) {
+  return sameTrip(a, b) && fareOf(a) === fareOf(b);
 }
 
 /** Normalised scenario name (`Not-Combinable` → `not_combinable`), `undefined` when empty. */
@@ -677,9 +689,11 @@ export function createHandlers(options = {}) {
 
   /** The pricing answer for one offer. */
   function priceOne(sent, changed, withRules) {
+    // The fixtures describe one fare of one trip; `pricing-price-changed.json` is that same offer
+    // after its fare moved (another booking class), so the request is compared with `pricing.json`.
     const fixture = changed ? priceChangedFixture : pricingFixture;
     const template = fixture.data.flightOffers[0];
-    if (sameTrip(sent, template)) {
+    if (sameOffer(sent, pricingFixture.data.flightOffers[0])) {
       const body = copy(fixture);
       const { offer, ids } = adopt(template, sent);
       body.data.flightOffers = [offer];

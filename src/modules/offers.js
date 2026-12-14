@@ -548,14 +548,29 @@ export function createOffersModule(ctx) {
   }
 
   /**
+   * True when `offerId` is one of the results of the current search (the offers this module mirrors
+   * into `search.offers.byId` are not: they are not listed in `allIds`).
+   * @param {string} offerId
+   * @returns {boolean}
+   */
+  function listedInSearch(offerId) {
+    const search = searchState();
+    const allIds = isObject(search?.offers) ? search.offers.allIds : undefined;
+    if (Array.isArray(allIds) && allIds.includes(offerId)) return true;
+    return (Array.isArray(search?.sliceOffers) ? search.sliceOffers : []).some(
+      (list) => Array.isArray(list) && list.some((offer) => isObject(offer) && offer.id === offerId)
+    );
+  }
+
+  /**
    * True when an offer stems from the current search: its id is scoped under the session, it is one
    * of the results, or — a combined offer — its per‑slice offers are (fan‑out scopes differ, C‑8).
    * @param {Offer} offer
    * @returns {boolean}
    */
   function partOfSearch(offer) {
-    if (inCurrentSearch(offer.id) || findInSearch(offer.id)) return true;
-    return partIdsOf(offer).some((id) => id !== offer.id && findInSearch(id) !== undefined);
+    if (inCurrentSearch(offer.id) || listedInSearch(offer.id)) return true;
+    return partIdsOf(offer).some((id) => id !== offer.id && listedInSearch(id));
   }
 
   /** Ids currently picked (the whole‑trip offer and the slice picks). */
@@ -1012,11 +1027,16 @@ export function createOffersModule(ctx) {
       }
     });
     if (issues.length) throw invalid('These offers cannot be combined', issues);
-    const ids = /** @type {string[]} */ ([...sliceOfferIds]);
 
     /** @type {Offer[]} */
-    const offers = [];
-    for (const id of ids) offers.push(await resolve(id, opts));
+    let offers = [];
+    for (const id of sliceOfferIds) offers.push(await resolve(id, opts));
+    // Slice offers are priced in trip order, whatever order they were picked in.
+    const sliceOf = (offer) => /** @type {Record<string, any>} */ (offer).sliceIndex;
+    if (offers.every((offer) => Number.isInteger(sliceOf(offer)))) {
+      offers = [...offers].sort((a, b) => sliceOf(a) - sliceOf(b));
+    }
+    const ids = offers.map((offer) => offer.id);
     offers.forEach((offer, i) => {
       if (isCombined(offer)) {
         issues.push({
