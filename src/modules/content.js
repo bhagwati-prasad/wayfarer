@@ -8,8 +8,8 @@
  * `banners`, `deals` and `policy` are kept in the `content` slice (`{ cache: { [key]: { data,
  * expiresAt } } }`, memory only) for the lifetime the server grants (`Cache-Control: max-age`, less
  * `Age`; one hour when it says nothing; never when it says `no-store` / `no-cache` / `max-age=0`);
- * `airlinePolicies` uses the storage‑backed response cache of `http` (one hour); the other reads are
- * fresh unless the caller passes `opts.cache`. Logical keys are `<name>[:<id>]:<locale>[:<market>]
+ * `airlinePolicies` uses the storage‑backed response cache of `http` (one hour, unless the server
+ * grants less); the other reads are fresh unless the caller passes `opts.cache`. Logical keys are `<name>[:<id>]:<locale>[:<market>]
  * [:<currency>][:<query>]`, so an answer is never served in another language, market or currency,
  * and `invalidate(key?)` drops everything, one function (`'policy'`) or one record
  * (`'policy:terms'`). It must not keep module‑level mutable state, start timers or listeners, touch
@@ -19,7 +19,7 @@
  */
 
 import { AbortError, NotFoundError, ValidationError } from '../errors/index.js';
-import { clone, deepFreeze, isPlainObject, stableStringify } from '../utils/object.js';
+import { clone, deepEqual, deepFreeze, isPlainObject, stableStringify } from '../utils/object.js';
 import { isIata } from '../utils/validation.js';
 
 /** @typedef {import('../core/context.js').ModuleContext} ModuleContext */
@@ -934,12 +934,6 @@ export function createContentModule(ctx) {
   ctx.store.registerSlice(SLICE, { initial: INITIAL });
 
   let destroyed = false;
-  /**
-   * Raw answers already written to the slice: a deduped follower shares the `data` object of its
-   * leader, so the second of two concurrent identical reads does not commit the same entry again.
-   * @type {WeakSet<object>}
-   */
-  const written = new WeakSet();
 
   // ── context reads ──
 
@@ -1022,7 +1016,9 @@ export function createContentModule(ctx) {
 
   /**
    * Store one answer in `content.cache`; expired entries are dropped on the way and, beyond 200
-   * entries, the ones expiring first. Effects: state `content.cache`.
+   * entries, the ones expiring first. Nothing is committed when the entry already holds exactly
+   * this (concurrent identical reads share one request, so they would store the same answer
+   * twice). Effects: state `content.cache`.
    * @param {string} name  logical name of the read (the action is `content/<name>`)
    * @param {string} key
    * @param {unknown} data  deep‑frozen converted answer
@@ -1030,6 +1026,8 @@ export function createContentModule(ctx) {
    */
   function writeEntry(name, key, data, expiresAt) {
     if (destroyed) return;
+    const current = freshEntry(key);
+    if (current && current.expiresAt === expiresAt && deepEqual(current.data, data)) return;
     const now = ctx.now();
     ctx.store.set(
       SLICE,
@@ -1076,10 +1074,11 @@ export function createContentModule(ctx) {
    * `opts.query`, tag `content` unless the caller set one. Mode `state`: a fresh entry of
    * `content.cache` answers without a request (unless `opts.cache === false`, which forces a fresh
    * read that replaces the entry); the converted answer is kept for the caller's `opts.cache.ttlMs`,
-   * else the lifetime the server grants, else one hour, and is not kept (an older entry is dropped)
-   * when that lifetime is zero. Modes `storage` / `none`: the response cache of `http` under
-   * explicit options; an answer the server forbids keeping is removed from it again. The caller
-   * always receives its own copy.
+   * else the lifetime the server grants, else one hour — and never (an older entry is dropped) when
+   * the server forbids keeping it. Modes `storage` / `none`: the response cache of `http` under
+   * explicit options; that cache takes its lifetime before the answer is known, so an answer the
+   * server forbids keeping, or grants less than the default hour for, is removed from it again.
+   * The caller always receives its own copy.
    * Effects: net · state `content.cache` (mode `state`) · storage cache (other modes).
    * @template T
    * @param {ReadSpec} spec
@@ -1091,17 +1090,20 @@ export function createContentModule(ctx) {
     const { cache: given, query: extra, ...rest } = opts;
     const query = { ...(isPlainObject(extra) ? extra : {}), ...spec.query };
     const path = ctx.endpoints.get(spec.endpoint, spec.params);
+    const custom = isPlainObject(given) ? given : undefined;
 
     if (spec.mode !== 'state') {
       const cacheOpts = httpCacheOptions(spec, query, given);
       const res = await ctx.http.get(path, { tag: TAG, ...rest, query, cache: cacheOpts });
-      if (isPlainObject(cacheOpts) && res.fromCache !== true && serverTtlMs(res.headers) === 0) {
-        ctx.http.cache.invalidate(/** @type {string} */ (cacheOpts.key));
+      if (isPlainObject(cacheOpts) && res.fromCache !== true) {
+        const granted = serverTtlMs(res.headers);
+        if (granted === 0 || (!custom && granted !== undefined && granted < cacheOpts.ttlMs)) {
+          ctx.http.cache.invalidate(/** @type {string} */ (cacheOpts.key));
+        }
       }
       return convert(res.data, res);
     }
 
-    const custom = isPlainObject(given) ? given : undefined;
     const key = (custom && str(custom.key)) || logicalKey(spec, query);
     if (given !== false) {
       const hit = freshEntry(key);
@@ -1109,13 +1111,10 @@ export function createContentModule(ctx) {
     }
     const res = await ctx.http.get(path, { tag: TAG, ...rest, query, cache: false });
     const data = deepFreeze(convert(res.data, res));
-    const shared = typeof res.data === 'object' && res.data !== null ? res.data : undefined;
-    if (!(shared && written.has(shared) && freshEntry(key))) {
-      if (shared) written.add(shared);
-      const ttlMs = custom ? custom.ttlMs : (serverTtlMs(res.headers) ?? DEFAULT_TTL_MS);
-      if (ttlMs > 0) writeEntry(spec.name, key, data, ctx.now() + ttlMs);
-      else if (!destroyed) removeEntries((k) => k === key, `content/${spec.name}`);
-    }
+    const granted = serverTtlMs(res.headers);
+    const ttlMs = granted === 0 ? 0 : custom ? custom.ttlMs : (granted ?? DEFAULT_TTL_MS);
+    if (ttlMs > 0) writeEntry(spec.name, key, data, ctx.now() + ttlMs);
+    else if (!destroyed) removeEntries((k) => k === key, `content/${spec.name}`);
     return clone(data);
   }
 
@@ -1531,7 +1530,7 @@ export function createContentModule(ctx) {
   /**
    * Baggage, check‑in, infant, pet, special‑assistance policies and the contact details of an
    * airline. Kept by the response cache of `http` for one hour under
-   * `content:airlinePolicies:<CODE>:<locale>`.
+   * `content:airlinePolicies:<CODE>:<locale>` (not kept when the server grants less than that).
    * Effects: net `GET /v1/content/airlines/{code}/policies` · storage cache.
    * @param {string} code  IATA airline code
    * @param {RequestOpts} [opts]

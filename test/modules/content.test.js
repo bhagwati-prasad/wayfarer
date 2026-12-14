@@ -454,6 +454,9 @@ describe('content.banners', () => {
       await content.banners('checkout');
       expect(network(t)).toHaveLength(4);
       expect(commits(t)).toHaveLength(2);
+      // Not even for the lifetime a caller names.
+      await content.banners('checkout', {}, { cache: { ttlMs: HOUR, key: 'mine' } });
+      expect(cached(t)).toEqual({});
     }
   );
 
@@ -1360,11 +1363,37 @@ describe('content.airlinePolicies', () => {
     ]);
   });
 
-  it('does not keep an answer the server forbids keeping', async () => {
-    const { t, content } = setup({}, { cacheControl: { 'content.airlinePolicies': 'no-store' } });
+  it.each([['no-store'], ['public, max-age=600'], ['max-age=7200', { Age: '3601' }]])(
+    'does not keep an answer the server forbids keeping or grants less than the hour for (%s)',
+    async (cacheControl, extra = {}) => {
+      const { t, content } = setup({}, false);
+      const seen = route(
+        '/v1/content/airlines/:code/policies',
+        { baggage: { summary: '7 kg' } },
+        { 'Cache-Control': cacheControl, ...extra }
+      );
+      await content.airlinePolicies('AI');
+      expect(t.storage.keys('cache:')).toEqual([]);
+      await content.airlinePolicies('AI');
+      expect(seen).toHaveLength(2);
+      // A caller naming its own lifetime keeps the answer, unless the server forbids keeping it.
+      await content.airlinePolicies('AI', { cache: { ttlMs: 2 * HOUR } });
+      expect(t.storage.keys('cache:')).toHaveLength(cacheControl === 'no-store' ? 0 : 1);
+    }
+  );
+
+  it('keeps for the hour an answer the server grants at least that for, or says nothing about', async () => {
+    const { t, content } = setup({}, { cacheControl: { 'content.airlinePolicies': null } });
     await content.airlinePolicies('AI');
-    expect(t.storage.keys('cache:')).toEqual([]);
+    route(
+      '/v1/content/airlines/EK/policies',
+      { baggage: { summary: '7 kg' } },
+      { 'Cache-Control': 'max-age=3600' }
+    );
+    await content.airlinePolicies('EK');
+    expect(t.storage.keys('cache:')).toHaveLength(2);
     await content.airlinePolicies('AI');
+    await content.airlinePolicies('EK');
     expect(network(t)).toHaveLength(2);
   });
 
