@@ -1,0 +1,13 @@
+[
+  { "code": "WCHR", "label": "Wheelchair to the aircraft door (can climb steps)", "requiresNote": false },
+  { "code": "WCHS", "label": "Wheelchair to the aircraft door (cannot climb steps)", "requiresNote": false },
+  { "code": "WCHC", "label": "Wheelchair to the seat (immobile)", "requiresNote": true },
+  { "code": "BLND", "label": "Blind or visually impaired passenger", "requiresNote": false },
+  { "code": "DEAF", "label": "Deaf or hard of hearing passenger", "requiresNote": false },
+  { "code": "DPNA", "label": "Passenger with an intellectual or developmental disability", "requiresNote": true },
+  { "code": "MAAS", "label": "Meet and assist", "requiresNote": true },
+  { "code": "MEDA", "label": "Medical case (clearance required)", "requiresNote": true },
+  { "code": "UMNR", "label": "Unaccompanied minor", "requiresNote": true },
+  { "code": "SVAN", "label": "Service animal in the cabin", "requiresNote": true },
+  { "code": "LANG", "label": "Language assistance", "requiresNote": true }
+]

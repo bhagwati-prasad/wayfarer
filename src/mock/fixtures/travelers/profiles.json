@@ -1,0 +1,73 @@
+[
+  {
+    "id": "trv_1",
+    "type": "ADT",
+    "title": "Mr",
+    "firstName": "Rohan",
+    "lastName": "Sharma",
+    "gender": "M",
+    "dob": "1988-04-12",
+    "nationality": "IN",
+    "documents": [
+      {
+        "id": "doc_1",
+        "type": "passport",
+        "number": "N4518723",
+        "issuingCountry": "IN",
+        "nationality": "IN",
+        "issueDate": "2021-06-01",
+        "expiry": "2031-05-31",
+        "issuanceLocation": "DELHI",
+        "birthPlace": "NEW DELHI",
+        "holder": true
+      }
+    ],
+    "loyalty": [{ "airline": "AI", "programme": "Maharaja Club", "number": "AI12345678" }],
+    "mealPref": "AVML",
+    "seatPref": "aisle",
+    "email": "rohan.sharma@example.com",
+    "phone": { "countryCode": "91", "number": "9811012345", "type": "mobile" },
+    "isDefault": true,
+    "relation": "self",
+    "updatedAt": "2026-11-02T09:15:00Z"
+  },
+  {
+    "id": "trv_2",
+    "type": "CHD",
+    "title": "Mstr",
+    "firstName": "Aarav",
+    "lastName": "Sharma",
+    "gender": "M",
+    "dob": "2018-02-05",
+    "nationality": "IN",
+    "documents": [
+      {
+        "id": "doc_2",
+        "type": "passport",
+        "number": "P9034412",
+        "issuingCountry": "IN",
+        "nationality": "IN",
+        "issueDate": "2023-08-20",
+        "expiry": "2028-08-19",
+        "holder": true
+      }
+    ],
+    "mealPref": "CHML",
+    "isDefault": false,
+    "relation": "child",
+    "updatedAt": "2026-11-02T09:16:00Z"
+  },
+  {
+    "id": "trv_3",
+    "type": "INF",
+    "title": "Miss",
+    "firstName": "Myra",
+    "lastName": "Sharma",
+    "gender": "F",
+    "dob": "2026-09-14",
+    "nationality": "IN",
+    "isDefault": false,
+    "relation": "child",
+    "updatedAt": "2026-11-02T09:17:00Z"
+  }
+]

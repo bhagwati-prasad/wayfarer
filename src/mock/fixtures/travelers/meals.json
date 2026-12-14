@@ -1,0 +1,15 @@
+[
+  { "code": "AVML", "label": "Asian vegetarian meal" },
+  { "code": "VGML", "label": "Vegan meal" },
+  { "code": "VLML", "label": "Vegetarian meal (lacto-ovo)" },
+  { "code": "VJML", "label": "Jain vegetarian meal", "airlines": ["AI", "6E", "EK", "QR", "SQ"] },
+  { "code": "HNML", "label": "Hindu non-vegetarian meal", "airlines": ["AI", "EK", "QR", "SQ", "BA"] },
+  { "code": "MOML", "label": "Muslim meal", "airlines": ["AI", "EK", "QR", "SQ", "BA", "LH", "AF"] },
+  { "code": "KSML", "label": "Kosher meal", "airlines": ["BA", "LH", "AF", "UA", "AA", "EK", "QR", "SQ"] },
+  { "code": "DBML", "label": "Diabetic meal" },
+  { "code": "GFML", "label": "Gluten-free meal" },
+  { "code": "LSML", "label": "Low-salt meal", "airlines": ["AI", "BA", "LH", "AF", "EK", "QR", "SQ", "UA", "AA"] },
+  { "code": "NLML", "label": "Low-lactose meal", "airlines": ["BA", "LH", "AF", "EK", "QR", "SQ"] },
+  { "code": "CHML", "label": "Child meal" },
+  { "code": "BBML", "label": "Baby meal" }
+]

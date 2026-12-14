@@ -1,0 +1,12 @@
+[
+  { "airline": "AI", "name": "Maharaja Club", "pattern": "^(AI)?[0-9]{8,9}$" },
+  { "airline": "6E", "name": "IndiGo BluChip", "pattern": "^[0-9]{10}$" },
+  { "airline": "BA", "name": "The British Airways Club", "pattern": "^[0-9]{8}$" },
+  { "airline": "EK", "name": "Emirates Skywards", "pattern": "^(EK)?[0-9]{9}$" },
+  { "airline": "LH", "name": "Miles & More", "pattern": "^[0-9]{15}$" },
+  { "airline": "QR", "name": "Privilege Club", "pattern": "^[0-9]{9}$" },
+  { "airline": "SQ", "name": "KrisFlyer", "pattern": "^[0-9]{10}$" },
+  { "airline": "AF", "name": "Flying Blue", "pattern": "^[0-9]{10}$" },
+  { "airline": "UA", "name": "MileagePlus", "pattern": "^[A-Z]{2,3}[0-9]{5,6}$" },
+  { "airline": "AA", "name": "AAdvantage", "pattern": "^[A-Z0-9]{7}$" }
+]
