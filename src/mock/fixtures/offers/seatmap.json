@@ -1,0 +1,105 @@
+{
+  "segmentId": "seg",
+  "aircraft": { "code": "321", "name": "AIRBUS A321" },
+  "cabins": [
+    {
+      "cabin": "economy",
+      "deck": 1,
+      "columns": ["A", "B", "C", "D", "E", "F"],
+      "rows": [
+        {
+          "number": 10,
+          "exitRow": true,
+          "seats": [
+            {
+              "number": "10A",
+              "available": true,
+              "characteristics": ["W", "E", "L"],
+              "price": { "amount": "900.00", "currency": "INR" },
+              "restrictions": ["no_infant", "adult_only"]
+            },
+            { "number": "10B", "available": false, "characteristics": ["M", "E", "L"] },
+            {
+              "number": "10C",
+              "available": true,
+              "characteristics": ["A", "E", "L"],
+              "price": { "amount": "900.00", "currency": "INR" },
+              "restrictions": ["no_infant", "adult_only"]
+            },
+            {
+              "number": "10D",
+              "available": true,
+              "characteristics": ["A", "E", "L"],
+              "price": { "amount": "900.00", "currency": "INR" },
+              "restrictions": ["no_infant", "adult_only"]
+            },
+            { "number": "10E", "available": false, "characteristics": ["M", "E", "L"] },
+            {
+              "number": "10F",
+              "available": true,
+              "characteristics": ["W", "E", "L"],
+              "price": { "amount": "900.00", "currency": "INR" },
+              "restrictions": ["no_infant", "adult_only"]
+            }
+          ]
+        },
+        {
+          "number": 11,
+          "wing": true,
+          "seats": [
+            {
+              "number": "11A",
+              "available": true,
+              "characteristics": ["W"],
+              "price": { "amount": "350.00", "currency": "INR" }
+            },
+            { "number": "11B", "available": true, "characteristics": ["M"] },
+            {
+              "number": "11C",
+              "available": true,
+              "characteristics": ["A"],
+              "price": { "amount": "350.00", "currency": "INR" }
+            },
+            { "number": "11D", "available": false, "characteristics": ["A"] },
+            { "number": "11E", "available": true, "characteristics": ["M"] },
+            {
+              "number": "11F",
+              "available": true,
+              "characteristics": ["W"],
+              "price": { "amount": "350.00", "currency": "INR" }
+            }
+          ]
+        },
+        {
+          "number": 12,
+          "wing": true,
+          "seats": [
+            {
+              "number": "12A",
+              "available": true,
+              "characteristics": ["W"],
+              "price": { "amount": "350.00", "currency": "INR" }
+            },
+            { "number": "12B", "available": true, "characteristics": ["M"] },
+            { "number": "12C", "available": false, "characteristics": ["A"] },
+            {
+              "number": "12D",
+              "available": true,
+              "characteristics": ["A"],
+              "price": { "amount": "350.00", "currency": "INR" }
+            },
+            { "number": "12E", "available": true, "characteristics": ["M"] },
+            { "number": "12F", "available": false, "characteristics": ["W"] }
+          ]
+        }
+      ]
+    }
+  ],
+  "legend": [
+    { "code": "W", "label": "Window" },
+    { "code": "A", "label": "Aisle" },
+    { "code": "M", "label": "Middle" },
+    { "code": "E", "label": "Exit row" },
+    { "code": "L", "label": "Extra legroom" }
+  ]
+}

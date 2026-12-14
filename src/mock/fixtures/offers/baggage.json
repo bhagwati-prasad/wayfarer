@@ -1,0 +1,37 @@
+[
+  {
+    "id": "bag_10",
+    "type": "baggage",
+    "code": "XBAG10",
+    "label": "Extra checked bag, 10 kg",
+    "description": "One additional checked bag of up to 10 kg, bought before check-in",
+    "price": { "amount": "1500.00", "currency": "INR" },
+    "scope": "per_passenger_slice",
+    "maxQuantity": 2,
+    "eligiblePassengerTypes": ["ADT", "CHD", "YTH", "SRC", "STU", "INS"],
+    "meta": { "quantity": 1, "weight": 10, "weightUnit": "KG", "weightKg": 10 }
+  },
+  {
+    "id": "bag_15",
+    "type": "baggage",
+    "code": "XBAG15",
+    "label": "Extra checked bag, 15 kg",
+    "description": "One additional checked bag of up to 15 kg, bought before check-in",
+    "price": { "amount": "2250.00", "currency": "INR" },
+    "scope": "per_passenger_slice",
+    "maxQuantity": 2,
+    "eligiblePassengerTypes": ["ADT", "CHD", "YTH", "SRC", "STU", "INS"],
+    "meta": { "quantity": 1, "weight": 15, "weightUnit": "KG", "weightKg": 15 }
+  },
+  {
+    "id": "cabin_7",
+    "type": "cabin_baggage",
+    "code": "XCAB7",
+    "label": "Extra cabin bag, 7 kg",
+    "price": { "amount": "900.00", "currency": "INR" },
+    "scope": "per_passenger_slice",
+    "maxQuantity": 1,
+    "eligiblePassengerTypes": ["ADT", "CHD", "YTH", "SRC", "STU", "INS"],
+    "meta": { "quantity": 1, "weight": 7, "weightUnit": "KG", "weightKg": 7 }
+  }
+]

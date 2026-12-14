@@ -1,0 +1,16 @@
+[
+  {
+    "id": "lock_24h",
+    "durationHours": 24,
+    "fee": { "amount": "249.00", "currency": "INR" },
+    "capAmount": { "amount": "3000.00", "currency": "INR" },
+    "terms": "Hold this fare for 24 hours. If the fare rises by more than the covered amount you pay the difference; the fee is not refundable."
+  },
+  {
+    "id": "lock_72h",
+    "durationHours": 72,
+    "fee": { "amount": "599.00", "currency": "INR" },
+    "capAmount": { "amount": "5000.00", "currency": "INR" },
+    "terms": "Hold this fare for 72 hours. If the fare rises by more than the covered amount you pay the difference; the fee is not refundable."
+  }
+]

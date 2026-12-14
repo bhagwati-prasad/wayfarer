@@ -1,0 +1,41 @@
+{
+  "summary": {
+    "refundable": "partial",
+    "changeable": true,
+    "changePenalty": { "amount": "3000.00", "currency": "INR" },
+    "cancelPenalty": { "amount": "3500.00", "currency": "INR" },
+    "holdAllowed": true,
+    "notes": [
+      "Changes permitted up to 2 hours before departure against a fee plus fare difference",
+      "Cancellation permitted up to 2 hours before departure against a fee; no-show is non-refundable except taxes"
+    ]
+  },
+  "penalties": [
+    {
+      "type": "change",
+      "when": "before_departure",
+      "amount": { "amount": "3000.00", "currency": "INR" }
+    },
+    {
+      "type": "cancel",
+      "when": "before_departure",
+      "amount": { "amount": "3500.00", "currency": "INR" }
+    },
+    {
+      "type": "no_show",
+      "when": "after_departure",
+      "amount": { "amount": "9795.00", "currency": "INR" }
+    }
+  ],
+  "raw": [
+    {
+      "title": "Penalties",
+      "text": "CANCELLATIONS\n  BEFORE DEPARTURE\n    CHARGE INR 3500 FOR CANCEL/REFUND.\n  AFTER DEPARTURE\n    TICKET IS NON-REFUNDABLE EXCEPT UNUSED TAXES.\nCHANGES\n  BEFORE DEPARTURE\n    CHARGE INR 3000 FOR REISSUE/REVALIDATION PLUS FARE DIFFERENCE."
+    },
+    { "title": "Minimum stay", "text": "NONE" },
+    {
+      "title": "Maximum stay",
+      "text": "TRAVEL FROM LAST STOPOVER MUST COMMENCE NO LATER THAN 12 MONTHS AFTER DEPARTURE FROM FARE ORIGIN."
+    }
+  ]
+}

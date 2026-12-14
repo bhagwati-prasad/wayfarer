@@ -1,0 +1,10 @@
+{
+  "amenities": [
+    { "type": "wifi", "label": "Wi-Fi", "paid": true },
+    { "type": "power", "label": "In-seat power", "paid": false },
+    { "type": "meal", "label": "Meal", "value": "Meal", "paid": false },
+    { "type": "seat_pitch", "label": "Seat pitch", "value": "30 inches" }
+  ],
+  "onTimePct": 82,
+  "warnings": []
+}
