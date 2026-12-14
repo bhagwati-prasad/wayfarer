@@ -250,6 +250,7 @@ import { isIata } from '../utils/validation.js';
  * @property {Record<string, string>} [params]  path parameters
  * @property {Record<string, unknown>} query  query of the function
  * @property {string} [id]  record the read is about (second segment of the cache key)
+ * @property {string} [idParam]  query parameter carrying `id` (left out of the key's `<query>`)
  * @property {string} vary  prefs the answer varies with: `l`ocale, `m`arket, `c`urrency
  * @property {'state'|'storage'|'none'} mode  `state`: kept in `content.cache`; `storage`: kept by
  *   the response cache of `http`; `none`: fresh unless the caller passes `opts.cache`
@@ -982,6 +983,7 @@ export function createContentModule(ctx) {
     const rest = { ...query };
     const parts = [spec.name];
     if (spec.id) parts.push(spec.id);
+    if (spec.idParam) delete rest[spec.idParam];
     if (spec.vary.includes('l')) {
       parts.push(str(rest.locale) || str(p.locale) || '-');
       delete rest.locale;
@@ -1159,6 +1161,7 @@ export function createContentModule(ctx) {
         endpoint: 'content.banners',
         query: defined({ slot: wanted, market, locale }),
         id: wanted,
+        idParam: 'slot',
         vary: 'lm',
         mode: 'state',
       },
