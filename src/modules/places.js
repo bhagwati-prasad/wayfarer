@@ -6,8 +6,9 @@
  * geolocation looked up at call time only), the airline / alliance / aircraft / country / currency /
  * FX reference lists and the most‑recently‑used places kept in storage. Every read is a GET through
  * `ctx.http` with explicit `cache` options (logical keys `places:<name>:…`, scoped by the locale /
- * market / currency the answer depends on, 24 h by default and 1 h for FX; a caller's `opts.cache`
- * wins, `false` forces a fresh read) and the client's in‑flight dedupe. Full places seen in any
+ * market / currency the answer depends on; 24 h by default, 1 h for FX, none for the caller‑specific
+ * geo‑IP lookup; a caller's `opts.cache` wins, `false` forces a fresh read, and an answer the server
+ * marks `no-store` is dropped again) and the client's in‑flight dedupe. Full places seen in any
  * answer are indexed in the `places` slice (`{ byCode }`, memory only, dropped when the locale
  * changes) so `get` / `getMany` skip codes that are already known and other modules can hydrate the
  * partial places of Amadeus responses. It must not keep module‑level mutable state, touch
@@ -841,7 +842,8 @@ export function createPlacesModule(ctx) {
 
   /**
    * Add a caller of `searchDebounced` to the waiting list. Its own `signal` rejects it alone, at
-   * once, with the `AbortError` of that signal.
+   * once, with the `AbortError` of that signal; when it was the last caller waiting, the pending
+   * debounce and the search in flight are cancelled too.
    * @param {AbortSignal|undefined} signal
    * @returns {Promise<Place[]>}
    */
@@ -853,6 +855,11 @@ export function createPlacesModule(ctx) {
         const onAbort = () => {
           waiters = waiters.filter((w) => w !== waiter);
           reject(abortErrorOf(signal));
+          if (waiters.length === 0) {
+            // nobody is left to receive the result: drop the pending and the running search
+            runDebounced.cancel();
+            abortInflight('aborted');
+          }
         };
         signal.addEventListener('abort', onAbort, { once: true });
         waiter.release = () => signal.removeEventListener('abort', onAbort);
@@ -1061,8 +1068,7 @@ export function createPlacesModule(ctx) {
 
   /**
    * Airports around a point or around another airport, nearest first, each with `distanceKm`.
-   * Not cached by default (pass `opts.cache` to keep an answer).
-   * Effects: net `GET /v1/places/nearby` · state `places`.
+   * Effects: net `GET /v1/places/nearby` · storage cache (24 h) · state `places`.
    * @param {IATA | { lat: number, lng: number }} origin
    * @param {{ radiusKm?: number, limit?: number }} [options]
    * @param {RequestOpts} [opts]
@@ -1109,7 +1115,7 @@ export function createPlacesModule(ctx) {
     const r = requestOpts(opts);
     query.radiusKm = radiusKm;
     query.limit = limit;
-    const res = await read('places.nearby', undefined, query, { name: 'nearby', ttlMs: 0 }, r);
+    const res = await read('places.nearby', undefined, query, { name: 'nearby', ttlMs: DAY_MS }, r);
     const list = placesOf(res.data).slice(0, limit);
     remember(list);
     return list;

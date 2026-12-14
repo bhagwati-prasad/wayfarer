@@ -5,7 +5,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { http as msw, HttpResponse } from 'msw';
 import { server } from '../setup.js';
-import { createTestContext, TEST_BASE_URL } from '../helpers/ctx.js';
+import { createTestClient, createTestContext, TEST_BASE_URL } from '../helpers/ctx.js';
+import { resolvePlace } from '../../src/adapters/amadeus/common.js';
 import { createPlacesModule } from '../../src/modules/places.js';
 import { createHandlers } from '../../src/mock/handlers/places.js';
 import placesFixture from '../../src/mock/fixtures/places/places.json';
@@ -702,6 +703,30 @@ describe('places.searchDebounced', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('cancels the pending and the running search when the last waiting caller aborts', async () => {
+    useFakeTimers();
+    const backend = fakeBackend();
+    const { places } = setup({ fetch: backend.fetch }, false);
+    const first = new AbortController();
+    const waiting = settle(places.searchDebounced('lon', {}, { signal: first.signal }));
+    expect(vi.getTimerCount()).toBe(1);
+    first.abort();
+    expect((await waiting).error).toBeInstanceOf(AbortError);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(backend.calls).toHaveLength(0);
+
+    const second = new AbortController();
+    const running = settle(places.searchDebounced('lon', {}, { signal: second.signal }));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(backend.calls).toHaveLength(1);
+    second.abort();
+    expect((await running).error).toBeInstanceOf(AbortError);
+    expect(backend.calls[0].aborted).toBe(true);
+    await macrotask();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('works against the mock backend with real timers', async () => {
     const { t, places } = setup();
     const p1 = places.searchDebounced('he');
@@ -842,6 +867,20 @@ describe('places.getMany', () => {
     );
   });
 
+  it('hydrates the partial places of the Amadeus adapters, from its result and from the slice', async () => {
+    const { t, places } = setup();
+    const dictionaries = { locations: { DEL: { cityCode: 'DEL', countryCode: 'IN' } } };
+    expect(resolvePlace('DEL', dictionaries)).toEqual({
+      code: 'DEL',
+      type: 'city',
+      cityCode: 'DEL',
+      countryCode: 'IN',
+    });
+    const lookup = await places.getMany(['DEL', 'LHR']);
+    expect(resolvePlace('DEL', dictionaries, lookup)).toEqual(DEL);
+    expect(resolvePlace('LHR', dictionaries, t.store.get('places').byCode)).toEqual(byFixture.LHR);
+  });
+
   it('is usable as the places lookup of the adapters (code → full Place)', async () => {
     const { places } = setup();
     const lookup = await places.getMany(['AMD', 'BOM', 'DEL', 'JAI', 'AUH', 'DOH', 'DXB', 'LHR']);
@@ -957,16 +996,21 @@ describe('places.nearby', () => {
     expect(t.store.get('places').byCode.LCY).toEqual(byFixture.LCY);
   });
 
-  it('is not cached unless the caller asks', async () => {
-    const { t, places } = setup();
-    await places.nearby('DEL', { radiusKm: 500 });
-    await places.nearby('DEL', { radiusKm: 500 });
-    expect(network(t)).toHaveLength(2);
-    expect(t.storage.keys('cache:')).toEqual([]);
-    await places.nearby('DEL', { radiusKm: 500 }, { cache: { ttlMs: 60000 } });
-    await places.nearby('DEL', { radiusKm: 500 }, { cache: { ttlMs: 60000 } });
-    expect(network(t)).toHaveLength(3);
+  it('is cached for 24 h per origin and options', async () => {
+    let now = Date.parse('2027-01-10T00:00:00Z');
+    const { t, places } = setup({ now: () => now });
+    const first = await places.nearby('DEL', { radiusKm: 500 });
+    expect(await places.nearby('del', { radiusKm: 500 })).toEqual(first);
+    expect(network(t)).toHaveLength(1);
     expect(t.storage.get(t.storage.keys('cache:')[0]).key).toMatch(/^places:nearby:/);
+    await places.nearby('DEL', { radiusKm: 600 });
+    await places.nearby({ lat: 28.5, lng: 77.1 }, { radiusKm: 500 });
+    expect(network(t)).toHaveLength(3);
+    now += DAY + 1000;
+    await places.nearby('DEL', { radiusKm: 500 });
+    expect(network(t)).toHaveLength(4);
+    await places.nearby('DEL', { radiusKm: 500 }, { cache: false });
+    expect(network(t)).toHaveLength(5);
   });
 
   it('validates origin, radius and limit', async () => {
@@ -1687,6 +1731,36 @@ describe('access gating', () => {
     const { t, places } = setup({ config: { access: { default: 'auth' } } });
     expect(() => places.destroy()).not.toThrow();
     expect(t.emitted('auth:required')).toEqual([]);
+  });
+});
+
+// ── inside a real client ─────────────────────────────────────────────────────────────────────────
+
+describe('inside a client', () => {
+  it('is exposed as client.places, follows setLocale and is destroyed with the client', async () => {
+    server.use(...createHandlers());
+    const client = createTestClient({
+      modules: { places: createPlacesModule },
+      isolate: true,
+      config: { locale: 'en-IN' },
+    });
+    try {
+      client.http.setHeader('Connection', 'close');
+      expect(codes(await client.places.search('lon'))).toEqual(['LON']);
+      expect(Object.keys(client.store.get('places').byCode)).toContain('LHR');
+      client.setLocale('fr-FR');
+      expect(client.store.get('places')).toEqual({ byCode: {} });
+      expect((await client.places.detectLocation({ via: 'ip' })).code).toBe('DEL');
+      expect(client.getPrefs().homeAirport).toBe('DEL');
+      expect(client.places.airlines.logoUrl('AI')).toBe('https://api.ota.com/v1/airlines/AI/logo');
+      client.places.recent.add(DEL);
+      expect(codes(client.places.recent.list())).toEqual(['DEL']);
+    } finally {
+      client.destroy();
+    }
+    const r = await settle(client.places.searchDebounced('lon'));
+    expect(r.error).toBeInstanceOf(AbortError);
+    expect(r.error.reason).toBe('destroyed');
   });
 });
 

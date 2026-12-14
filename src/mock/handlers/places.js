@@ -15,7 +15,6 @@
  * are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer `{ data, meta? }`
  * envelopes with the shapes of `src/types.js` (and a `Cache-Control` header), failures RFC 9457
  * `application/problem+json` documents `{ type, title, status, detail, code, requestId }`.
- *
  * Error scenarios: an unknown place / airline / aircraft code answers `404 NOT_FOUND`; a missing or
  * malformed parameter (`q` shorter than 2 characters, more than 50 `codes`, a bad `limit`, an
  * unknown FX `base`, …) answers `422 VALIDATION_FAILED` with `fieldErrors`; `options.scenarios`
