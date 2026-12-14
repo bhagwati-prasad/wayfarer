@@ -62,7 +62,10 @@ import { shallowEqual } from '../utils/object.js';
  *   `addEventListener` (one stable listener per element and event; replacing the function never
  *   adds a second listener). A non-function value is ignored and no `on*` attribute is ever set.
  * - `value`, `checked`, `selected`, `indeterminate`: set as DOM properties and re-applied on
- *   every render only when they differ from the live value (a caret is never reset needlessly).
+ *   every render only when they differ from the live value (a caret is never reset needlessly);
+ *   `value` is applied after every other prop, so `type` / `min` / `max` / `step` are in place.
+ *   `defaultValue` / `defaultChecked` set the initial value of an uncontrolled field.
+ * - Listener options (`passive`, `capture`) are not supported here: use `ctx.onDom` / `delegate`.
  * - `aria-*`, `data-*`, `draggable`, `spellcheck`, `contenteditable`: `true` / `false` become the
  *   strings `"true"` / `"false"`; any other attribute is boolean (`true` → present, `false` /
  *   `null` / `undefined` → removed).
@@ -586,6 +589,18 @@ function tidyTemplate(kids, parent, svg) {
   return out;
 }
 
+/**
+ * Whether the `<` at `str[at]` opens a tag, a closing tag or a comment (`<p`, `</`, `<!--`, or a
+ * dynamic `<${tag}`); any other `<` (as in `a < b`) is literal text.
+ * @param {string} str @param {number} at @param {boolean} valueFollows  A value follows this chunk.
+ * @returns {boolean}
+ */
+function startsTag(str, at, valueFollows) {
+  const next = str[at + 1];
+  if (next === undefined) return valueFollows;
+  return /[A-Za-z/!]/.test(next);
+}
+
 /** @param {string} c @returns {boolean} */
 function isSpace(c) {
   return c === ' ' || c === '\n' || c === '\t' || c === '\r' || c === '\f';
@@ -677,7 +692,7 @@ function parseTemplate(strings) {
       const c = str[i];
       switch (mode) {
         case TEXT:
-          if (c !== '<') {
+          if (c !== '<' || !startsTag(str, i, s < strings.length - 1)) {
             buf += c;
           } else if (str.startsWith('!--', i + 1)) {
             flushText();
@@ -1078,6 +1093,17 @@ function setProp(el, name, value, prev, svg) {
     if (el[name] !== flag) el[name] = flag;
     return;
   }
+  if (!svg && (name === 'defaultValue' || name === 'defaultChecked') && name in el) {
+    // the initial value of an uncontrolled field: never touches what the user has typed since
+    const initial =
+      name === 'defaultChecked'
+        ? value === true
+        : value === null || value === undefined
+          ? ''
+          : String(value);
+    if (el[name] !== initial) el[name] = initial;
+    return;
+  }
   const attr = name === 'htmlFor' ? 'for' : name;
   if (URL_ATTRS.has(lower) || lower === 'srcset') {
     if (value === null || value === undefined || value === false) {
@@ -1115,10 +1141,13 @@ function applyProps(el, prev, next, svg) {
   }
   for (const name of Object.keys(next)) {
     const value = next[name];
-    if (value !== prev[name] || name === 'value' || name === 'checked') {
+    if (name !== 'value' && (value !== prev[name] || name === 'checked')) {
       setProp(el, name, value, prev[name], svg);
     }
   }
+  // last, once `type`, `min`, `max` and `step` are in place (they decide what a value may be),
+  // and on every render: the live value may have moved away from the last rendered one
+  if ('value' in next) setProp(el, 'value', next.value, prev.value, svg);
   if (next.target === '_blank' && (next.rel === null || next.rel === undefined)) {
     setAttr(el, 'rel', 'noopener noreferrer');
   }
@@ -2907,9 +2936,12 @@ export function createUI(client, options = {}) {
 
   /** @type {UI['unmountAll']} */
   function unmountAll() {
-    for (const disposable of Array.from(disposables).reverse()) {
-      disposables.delete(disposable);
-      dispose(disposable);
+    // a teardown may adopt something new (a closing overlay): go round until nothing is left
+    for (let round = 0; disposables.size > 0 && round < 10; round++) {
+      for (const disposable of Array.from(disposables).reverse()) {
+        disposables.delete(disposable);
+        dispose(disposable);
+      }
     }
     for (const target of Array.from(mounts.keys())) unmount(target);
   }
@@ -3218,7 +3250,10 @@ export function createUI(client, options = {}) {
  *   can do. Each one is wrapped: a thrown error or rejected promise becomes `state.error`, is
  *   emitted as `'error'` and never escapes (the wrapped action then returns / resolves
  *   `undefined`); calls after `destroy()` do nothing. Exposed as `handle.actions` and, when the
- *   name is free, as `handle.<name>`.
+ *   name is free, as `handle.<name>`. Once `setup` has returned, the functions of this very
+ *   object are replaced by their guarded versions (called with the object as `this`), so
+ *   `actions.save` is guarded wherever the builder refers to it; an action that needs another
+ *   one's error should share a plain helper function instead of calling the action.
  * @property {() => any} [getValue]  Value of a form-like builder.
  * @property {(value: any) => void} [setValue]
  * @property {() => ValidationResult} [validate]  Validate and show field errors.
@@ -3360,8 +3395,9 @@ const HANDLE_MEMBERS = new Set([
  *   (`handle.el`) and renders into it; the first render is synchronous, later ones are batched per
  *   microtask (`handle.flush()` applies one at once).
  * - `options.render(state, actions, helpers)` replaces the default view (`helpers.defaultView()`
- *   gives the default markup back), `options.templates` overrides partials for this instance,
- *   `options.className` adds classes to the root element.
+ *   gives the default markup back; a `render` that throws is logged and the default view is used),
+ *   `options.templates` overrides partials for this instance, `options.className` adds classes to
+ *   the root element.
  * - A failing action, view, watcher, listener or timer never throws into the page: the error
  *   becomes `state.error` (shown in a `role="alert"` live region through `toUserMessage`), is
  *   emitted as `'error'`, and is cleared when the action that caused it runs again. An aborted
@@ -3581,7 +3617,7 @@ export function createBuilder(ui, name, container, options, setup) {
   function fail(e, source) {
     if (destroyed || isAbort(e)) return;
     const uiError = /** @type {UiError} */ (toUiError(e || 'Unknown error', source));
-    log(client, 'warn', `${name}: ${source} failed`, { error: uiError.error || uiError.message });
+    log(client, 'debug', `${name}: ${source} failed`, { error: uiError.error || uiError.message });
     commit({ error: uiError });
     emit('error', {
       error: uiError.error,
@@ -3592,12 +3628,16 @@ export function createBuilder(ui, name, container, options, setup) {
   }
 
   /**
-   * Run a callback of the builder; a throw becomes the error state.
-   * @param {string} source @param {() => void} fn
+   * Run a callback of the builder; a throw, or the rejection of a promise it returns, becomes the
+   * error state.
+   * @param {string} source @param {() => unknown} fn
    */
   function guarded(source, fn) {
     try {
-      fn();
+      const out = /** @type {any} */ (fn());
+      if (out && typeof out.then === 'function') {
+        out.then(undefined, (/** @type {unknown} */ error) => fail(error, source));
+      }
     } catch (error) {
       fail(error, source);
     }
@@ -3613,7 +3653,7 @@ export function createBuilder(ui, name, container, options, setup) {
       if (state.error && state.error.source === key) commit({ error: null });
       let out;
       try {
-        out = fn(...args);
+        out = fn.apply(def && def.actions ? def.actions : undefined, args);
       } catch (error) {
         fail(error, key);
         return undefined;
@@ -3638,11 +3678,15 @@ export function createBuilder(ui, name, container, options, setup) {
     if (destroyed) return;
     const set_ = listeners.get(event);
     if (!set_) return;
+    /** @param {unknown} error */
+    const report = (error) =>
+      log(client, 'warn', `${name}: a '${event}' listener failed`, { error });
     for (const fn of Array.from(set_)) {
       try {
-        fn(payload);
+        const out = /** @type {any} */ (fn(payload));
+        if (out && typeof out.then === 'function') out.then(undefined, report);
       } catch (error) {
-        log(client, 'warn', `${name}: a '${event}' listener threw`, { error });
+        report(error);
       }
     }
   }
@@ -3880,40 +3924,63 @@ export function createBuilder(ui, name, container, options, setup) {
       },
       defaultView: () => /** @type {BuilderDefinition} */ (def).view(state, actions, helpers),
     };
-    /** @type {VChild} */
-    let tree;
-    try {
-      tree =
-        typeof opts.render === 'function'
-          ? opts.render(state, actions, helpers)
-          : helpers.defaultView();
-    } catch (error) {
-      // No re-render is asked for here: the error region below shows it, and the view is tried
-      // again on the next change.
-      tree = null;
-      placed = false;
-      if (!isAbort(error)) {
-        const uiError = /** @type {UiError} */ (toUiError(error || 'Unknown error', 'view'));
-        log(client, 'error', `${name}: the view threw`, { error: uiError.error });
-        const prev = state;
-        state = Object.freeze({ ...prev, error: uiError });
-        for (const fn of Array.from(subscribers)) {
-          try {
-            fn(state, prev);
-          } catch {
-            // already reported for regular changes
-          }
+    /**
+     * The view (or the draw) failed: make it the error state without asking for another render.
+     * @param {unknown} error
+     */
+    const viewFailed = (error) => {
+      if (isAbort(error)) return;
+      const uiError = /** @type {UiError} */ (toUiError(error || 'Unknown error', 'view'));
+      log(client, 'error', `${name}: the view failed`, { error: uiError.error });
+      const prev = state;
+      state = Object.freeze({ ...prev, error: uiError });
+      for (const fn of Array.from(subscribers)) {
+        try {
+          fn(state, prev);
+        } catch {
+          // already reported for regular changes
         }
-        emit('error', {
-          error: uiError.error,
-          title: uiError.title,
-          message: uiError.message,
-          source: 'view',
-        });
+      }
+      emit('error', {
+        error: uiError.error,
+        title: uiError.title,
+        message: uiError.message,
+        source: 'view',
+      });
+    };
+    /** @type {VChild} */
+    let tree = null;
+    let custom = typeof opts.render === 'function';
+    if (custom) {
+      try {
+        tree = opts.render(state, actions, helpers);
+      } catch (error) {
+        log(client, 'warn', `${name}: options.render failed; the default view is used`, { error });
+        custom = false;
+        placed = false;
+      }
+    }
+    if (!custom) {
+      try {
+        tree = helpers.defaultView();
+      } catch (error) {
+        tree = null;
+        placed = false;
+        viewFailed(error);
       }
     }
     if (destroyed) return;
-    ui.draw(el, placed ? [tree] : [errorRegion(), tree]);
+    try {
+      ui.draw(el, placed ? [tree] : [errorRegion(), tree]);
+    } catch (error) {
+      // e.g. an element the renderer refuses: show the error instead of a half-drawn view
+      viewFailed(error);
+      try {
+        ui.draw(el, [errorRegion()]);
+      } catch (again) {
+        log(client, 'error', `${name}: the error region could not be drawn`, { error: again });
+      }
+    }
     if (def.afterRender) {
       const hook = def.afterRender;
       guarded('view', () => hook(el, state));
@@ -4130,6 +4197,15 @@ export function createBuilder(ui, name, container, options, setup) {
         if (typeof fn !== 'function' || UNSAFE_KEYS.has(key)) continue;
         actions[key] = wrapAction(key, fn);
         if (!HANDLE_MEMBERS.has(key)) /** @type {any} */ (handle)[key] = actions[key];
+      }
+      // The author's own object now holds the guarded functions too, so `actions.save` is safe
+      // wherever setup code refers to it (an event handler, a timer, another action).
+      for (const key of Object.keys(actions)) {
+        try {
+          def.actions[key] = actions[key];
+        } catch {
+          // a frozen actions object keeps its raw functions; the view still gets the guarded ones
+        }
       }
     }
     Object.freeze(actions);

@@ -429,6 +429,12 @@ describe('html', () => {
     expect(container.innerHTML).not.toContain('comment');
   });
 
+  it('keeps a literal < that does not start a tag', () => {
+    const container = box();
+    render(container, html`<p>2 < 3, 5 <= ${6} and 1 <</p>`);
+    expect(container.querySelector('p')?.textContent).toBe('2 < 3, 5 <= 6 and 1 <');
+  });
+
   it('returns a fragment for several roots', () => {
     const container = box();
     const out = html`<b>a</b> and <i>b</i>`;
@@ -645,6 +651,55 @@ describe('render', () => {
     expect(input.selectionStart).toBe(2);
     render(container, view(''));
     expect(input.value).toBe('');
+  });
+
+  it('applies value after the props that constrain it and supports uncontrolled defaults', () => {
+    const container = box();
+    render(
+      container,
+      h('form', null, [
+        h('input', {
+          value: 3000,
+          type: 'range',
+          min: 0,
+          max: 5000,
+          step: 500,
+          'aria-label': 'Max price',
+        }),
+        h('input', { defaultValue: 'Delhi', 'aria-label': 'From' }),
+        h('input', { type: 'checkbox', defaultChecked: true, 'aria-label': 'Direct' }),
+        h('textarea', { defaultValue: 'note', 'aria-label': 'Notes' }),
+      ])
+    );
+    const [range, from, direct] = /** @type {HTMLInputElement[]} */ (
+      Array.from(container.querySelectorAll('input'))
+    );
+    const notes = /** @type {HTMLTextAreaElement} */ (container.querySelector('textarea'));
+    expect(range.value).toBe('3000');
+    expect(from.value).toBe('Delhi');
+    expect(from.getAttribute('value')).toBe('Delhi');
+    expect(direct.checked).toBe(true);
+    expect(notes.value).toBe('note');
+    type(from, 'Mumbai');
+    direct.checked = false;
+    render(
+      container,
+      h('form', null, [
+        h('input', {
+          value: 3000,
+          type: 'range',
+          min: 0,
+          max: 5000,
+          step: 500,
+          'aria-label': 'Max price',
+        }),
+        h('input', { defaultValue: 'Delhi', 'aria-label': 'From' }),
+        h('input', { type: 'checkbox', defaultChecked: true, 'aria-label': 'Direct' }),
+        h('textarea', { defaultValue: 'note', 'aria-label': 'Notes' }),
+      ])
+    );
+    expect(from.value).toBe('Mumbai');
+    expect(direct.checked).toBe(false);
   });
 
   it('applies checked, select values and removes them again', () => {
@@ -1828,6 +1883,92 @@ describe('createBuilder', () => {
       expect(() => handle.add()).not.toThrow();
       expect(listenerBug).toHaveBeenCalledTimes(1);
       expect(handle.getState().error).toBeNull();
+    });
+
+    it('guards actions wherever the builder refers to them, and async callbacks too', async () => {
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      cleanups.push(() => process.off('unhandledRejection', unhandled));
+      vi.useFakeTimers();
+      const { ui, client, container } = setup({ state: { demo: { n: 0 } } });
+      const warn = vi.spyOn(client.logger, 'warn');
+      const sources = [];
+      const handle = createBuilder(ui, 'raw', container, {}, (ctx) => {
+        const actions = {
+          async load() {
+            throw new NetworkError('offline');
+          },
+          viaThis() {
+            return this.load();
+          },
+        };
+        ctx.watch(
+          (s) => s.demo.n,
+          async (n) => {
+            if (n === 1) throw new TypeError('async watch');
+          }
+        );
+        ctx.listen('search:start', () => Promise.reject(new TypeError('async listen')));
+        ctx.timers.setTimeout(() => actions.load(), 5);
+        ctx.timers.setTimeout(async () => {
+          throw new TypeError('async timer');
+        }, 6);
+        return {
+          actions,
+          // the closure object, not the second argument: still the guarded function
+          view: () => h('button', { type: 'button', onClick: () => actions.load() }, 'Load'),
+        };
+      });
+      handle.on('error', (e) => sources.push(e.source));
+      handle.on('error', () => Promise.reject(new TypeError('async host listener')));
+      click(within(container).getByRole('button', { name: 'Load' }));
+      await handle.viaThis();
+      client.store.set('demo', { n: 1 });
+      await Promise.resolve();
+      client.events.emit('search:start', {});
+      vi.advanceTimersByTime(10);
+      await flush();
+      expect(sources.sort()).toEqual(['listen', 'load', 'load', 'load', 'timer', 'watch']);
+      expect(warn).toHaveBeenCalled();
+      vi.useRealTimers();
+      await flush();
+      expect(unhandled).not.toHaveBeenCalled();
+    });
+
+    it('falls back to the default view when options.render throws and survives a bad tree', async () => {
+      const { ui, client, container } = setup();
+      vi.spyOn(client.logger, 'error');
+      const handle = createBuilder(
+        ui,
+        'robust',
+        container,
+        {
+          render: () => {
+            throw new TypeError('host render bug');
+          },
+        },
+        (ctx) => {
+          ctx.set({ bad: false });
+          return {
+            view: (state) =>
+              state.bad ? h('div', null, h('script', null, 'x')) : h('p', null, 'default'),
+          };
+        }
+      );
+      expect(container.querySelector('p')?.textContent).toBe('default');
+      expect(handle.getState().error).toBeNull();
+
+      // a tree the renderer refuses becomes the error state instead of an exception
+      createBuilder(ui, 'robust', container, {}, () => ({
+        view: () => h('div', null, h('script', null, 'x')),
+      }));
+      const second = /** @type {HTMLElement} */ (container.lastElementChild);
+      expect(second.querySelector('script')).toBeNull();
+      expect(second.textContent).toContain('Check your details');
+      expect(second.children).toHaveLength(1);
+      expect(client.logger.error).toHaveBeenCalled();
+      await flush(2);
+      expect(second.querySelector('[role=alert]')).not.toBeNull();
     });
 
     it('shows a failing view as an error without looping and recovers', async () => {
