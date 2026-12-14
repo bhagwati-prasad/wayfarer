@@ -673,6 +673,35 @@ describe('places.searchDebounced', () => {
     expect(backend.calls[0].aborted).toBe(true);
   });
 
+  it('rejects a caller whose own signal aborts without disturbing the others', async () => {
+    useFakeTimers();
+    const backend = fakeBackend();
+    const { places } = setup({ fetch: backend.fetch }, false);
+    const controller = new AbortController();
+    const first = settle(places.searchDebounced('de', {}, { signal: controller.signal }));
+    const second = places.searchDebounced('del');
+    controller.abort();
+    const r = await first;
+    expect(r.error).toBeInstanceOf(AbortError);
+    expect(r.error.reason).toBe('aborted');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(backend.calls).toHaveLength(1);
+    expect(backend.calls[0].aborted).toBe(false);
+    backend.calls[0].respond([DEL]);
+    expect(await second).toEqual([DEL]);
+
+    // an already aborted signal rejects at once and supersedes nothing
+    const pending = places.searchDebounced('mum');
+    const dead = await settle(places.searchDebounced('mumb', {}, { signal: controller.signal }));
+    expect(dead.error).toBeInstanceOf(AbortError);
+    await expectInvalid(places.searchDebounced('mumb', {}, { signal: {} }), 'opts.signal', 'type');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(backend.calls[1].url).toBe('/v1/places/search?q=mum&limit=8');
+    backend.calls[1].respond([byFixture.BOM]);
+    expect(await pending).toEqual([byFixture.BOM]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('works against the mock backend with real timers', async () => {
     const { t, places } = setup();
     const p1 = places.searchDebounced('he');

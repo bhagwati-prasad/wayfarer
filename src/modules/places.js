@@ -17,7 +17,7 @@
  */
 
 import { AbortError, NotFoundError, ValidationError, isSdkError } from '../errors/index.js';
-import { combineSignals, debounce, deferred } from '../utils/async.js';
+import { combineSignals, debounce } from '../utils/async.js';
 import { chunk, deepEqual, isPlainObject, stableStringify } from '../utils/object.js';
 import { joinUrl, withParams } from '../utils/url.js';
 import { isIata } from '../utils/validation.js';
@@ -71,6 +71,12 @@ import { isIata } from '../utils/validation.js';
  * The `places` slice: every full `Place` seen so far, by IATA code (memory only).
  * @typedef {Object} PlacesState
  * @property {Readonly<Record<IATA, Place>>} byCode
+ */
+
+/**
+ * A caller of `searchDebounced` waiting for the surviving search (`release` drops its abort
+ * listener).
+ * @typedef {{ resolve: (places: Place[]) => void, reject: (error: unknown) => void, release: () => void }} Waiter
  */
 
 /**
@@ -205,6 +211,13 @@ function requestOpts(opts) {
   const o = /** @type {RequestOpts} */ (opts);
   if (!isNil(o.query) && !isPlainObject(o.query)) {
     fail([issue('opts.query', 'type', 'opts.query must be an object')]);
+  }
+  const signal = /** @type {any} */ (o.signal);
+  if (
+    !isNil(signal) &&
+    (typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function')
+  ) {
+    fail([issue('opts.signal', 'type', 'opts.signal must be an AbortSignal')]);
   }
   return o;
 }
@@ -538,7 +551,7 @@ export function createPlacesModule(ctx) {
   const timers = new Set();
   /** Cancels of pending geolocation waits. @type {Set<() => void>} */
   const geoWaits = new Set();
-  /** Callers of `searchDebounced` waiting for the surviving search. @type {Array<import('../utils/async.js').Deferred<Place[]>>} */
+  /** Callers of `searchDebounced` waiting for the surviving search. @type {Waiter[]} */
   let waiters = [];
   /** Abort handle of the debounced search in flight. @type {AbortController|null} */
   let inflight = null;
@@ -565,6 +578,16 @@ export function createPlacesModule(ctx) {
       reason === 'destroyed' ? 'The places module was destroyed' : 'Operation aborted',
       { reason }
     );
+  }
+
+  /**
+   * The error an aborted `signal` stands for: its reason when that is an `SdkError`, else an
+   * `AbortError{reason:'aborted'}`.
+   * @param {AbortSignal} signal
+   * @returns {unknown}
+   */
+  function abortErrorOf(signal) {
+    return isSdkError(signal.reason) ? signal.reason : aborted('aborted');
   }
 
   // ── index of known places ──
@@ -804,18 +827,38 @@ export function createPlacesModule(ctx) {
   }
 
   /**
-   * Hand the outcome of the surviving debounced search to every waiting caller; an outcome that
-   * arrives for a superseded search is dropped (the newer one settles the callers).
-   * @param {number} mine  `sequence` when the search started
-   * @param {AbortController} controller
-   * @param {(waiter: import('../utils/async.js').Deferred<Place[]>) => void} settle
+   * Take every waiting caller off the list and settle it.
+   * @param {(waiter: Waiter) => void} settle
    */
-  function settleWaiters(mine, controller, settle) {
-    if (inflight === controller) inflight = null;
-    if (mine !== sequence) return;
+  function settleWaiters(settle) {
     const list = waiters;
     waiters = [];
-    for (const waiter of list) settle(waiter);
+    for (const waiter of list) {
+      waiter.release();
+      settle(waiter);
+    }
+  }
+
+  /**
+   * Add a caller of `searchDebounced` to the waiting list. Its own `signal` rejects it alone, at
+   * once, with the `AbortError` of that signal.
+   * @param {AbortSignal|undefined} signal
+   * @returns {Promise<Place[]>}
+   */
+  function enlist(signal) {
+    return new Promise((resolve, reject) => {
+      /** @type {Waiter} */
+      const waiter = { resolve, reject, release: () => {} };
+      if (signal) {
+        const onAbort = () => {
+          waiters = waiters.filter((w) => w !== waiter);
+          reject(abortErrorOf(signal));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        waiter.release = () => signal.removeEventListener('abort', onAbort);
+      }
+      waiters.push(waiter);
+    });
   }
 
   const runDebounced = debounce(
@@ -823,6 +866,15 @@ export function createPlacesModule(ctx) {
       const mine = sequence;
       const controller = new AbortController();
       inflight = controller;
+      /**
+       * Hand the outcome to the waiting callers, unless a newer call superseded this search
+       * meanwhile (the newer search settles them).
+       * @param {(waiter: Waiter) => void} settle
+       */
+      const finish = (settle) => {
+        if (inflight === controller) inflight = null;
+        if (mine === sequence) settleWaiters(settle);
+      };
       Promise.resolve()
         .then(() => {
           const r = requestOpts(opts);
@@ -830,8 +882,8 @@ export function createPlacesModule(ctx) {
           return search(query, /** @type {PlaceSearchOptions} */ (options), { ...r, signal });
         })
         .then(
-          (places) => settleWaiters(mine, controller, (w) => w.resolve(places.slice())),
-          (error) => settleWaiters(mine, controller, (w) => w.reject(error))
+          (places) => finish((w) => w.resolve(places.slice())),
+          (error) => finish((w) => w.reject(error))
         );
     },
     DEBOUNCE_MS
@@ -843,8 +895,11 @@ export function createPlacesModule(ctx) {
    * the next call. A superseded caller is not rejected: its promise settles with the outcome of
    * the call that superseded it (results or error), so every pending promise ends up with the
    * latest results. A query below 2 characters cancels what is pending and resolves every caller
-   * with `[]` at once. `destroy()` rejects pending callers with `AbortError{reason:'destroyed'}`.
-   * The debounce timer is the one of `utils/async.debounce` (global `setTimeout`).
+   * with `[]` at once. A caller whose own `opts.signal` aborts is rejected alone with
+   * `AbortError` (the signal of the latest call also aborts the shared search, and with it the
+   * callers it superseded); `destroy()` rejects pending callers with
+   * `AbortError{reason:'destroyed'}`. The debounce timer is the one of `utils/async.debounce`
+   * (global `setTimeout`).
    * Effects: as `search` · timer.
    * @param {string} query
    * @param {PlaceSearchOptions} [options]
@@ -854,27 +909,25 @@ export function createPlacesModule(ctx) {
    */
   function searchDebounced(query, options = {}, opts = {}) {
     let input;
+    let r;
     try {
       input = searchInput(query, options);
-      requestOpts(opts);
+      r = requestOpts(opts);
     } catch (e) {
       return Promise.reject(e);
     }
     if (destroyed) return Promise.reject(aborted('destroyed'));
+    if (r.signal && r.signal.aborted) return Promise.reject(abortErrorOf(r.signal));
     sequence += 1;
     abortInflight('superseded');
     if (input.belowMin) {
       runDebounced.cancel();
-      const list = waiters;
-      waiters = [];
-      for (const waiter of list) waiter.resolve([]);
+      settleWaiters((w) => w.resolve([]));
       return Promise.resolve([]);
     }
-    /** @type {import('../utils/async.js').Deferred<Place[]>} */
-    const waiter = deferred();
-    waiters.push(waiter);
+    const promise = enlist(r.signal);
     runDebounced(query, options, opts);
-    return waiter.promise;
+    return promise;
   }
 
   // ── lookups by code ──
@@ -1073,13 +1126,7 @@ export function createPlacesModule(ctx) {
   function currentPosition(signal) {
     const geo = geolocationApi();
     if (!geo) return Promise.resolve(null);
-    const listens = !!signal && typeof signal.addEventListener === 'function';
-    /** @returns {unknown} the error an aborted `signal` stands for */
-    const abortReason = () => {
-      const reason = signal ? signal.reason : undefined;
-      return isSdkError(reason) ? reason : aborted('aborted');
-    };
-    if (signal && signal.aborted) return Promise.reject(abortReason());
+    if (signal && signal.aborted) return Promise.reject(abortErrorOf(signal));
     return new Promise((resolve, reject) => {
       let done = false;
       /** @param {{ lat: number, lng: number }|null} value @param {unknown} [error] */
@@ -1089,7 +1136,7 @@ export function createPlacesModule(ctx) {
         ctx.timers.clearTimeout(timer);
         timers.delete(timer);
         geoWaits.delete(cancel);
-        if (listens) /** @type {AbortSignal} */ (signal).removeEventListener('abort', onAbort);
+        if (signal) signal.removeEventListener('abort', onAbort);
         if (error) reject(error);
         else resolve(value);
       }
@@ -1097,14 +1144,12 @@ export function createPlacesModule(ctx) {
         finish(null, aborted('destroyed'));
       }
       function onAbort() {
-        finish(null, abortReason());
+        finish(null, abortErrorOf(/** @type {AbortSignal} */ (signal)));
       }
       const timer = ctx.timers.setTimeout(() => finish(null), GEO_TIMEOUT_MS);
       timers.add(timer);
       geoWaits.add(cancel);
-      if (listens) {
-        /** @type {AbortSignal} */ (signal).addEventListener('abort', onAbort, { once: true });
-      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
       try {
         geo.getCurrentPosition(
           (/** @type {any} */ position) => {
@@ -1587,9 +1632,7 @@ export function createPlacesModule(ctx) {
     sequence += 1;
     runDebounced.cancel();
     abortInflight('destroyed');
-    const pending = waiters;
-    waiters = [];
-    for (const waiter of pending) waiter.reject(aborted('destroyed'));
+    settleWaiters((w) => w.reject(aborted('destroyed')));
     for (const cancel of Array.from(geoWaits)) cancel();
     for (const timer of timers) ctx.timers.clearTimeout(timer);
     timers.clear();
