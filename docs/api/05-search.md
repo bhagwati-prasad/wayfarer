@@ -125,7 +125,7 @@ Effects: net `GET /flights/offers/{id}/fare-rules`.
 
 #### `offers.brandedFares(offerId, opts?) → Promise<FareFamily[]>`
 Upsell families (Basic / Standard / Flex …) with feature matrix and price delta; each carries its own `offerId`.
-Effects: net `POST /flights/offers/{id}/upsell` · state `offers.fareFamiliesById`.
+Effects: net `POST /v1/shopping/flight-offers/upselling` (the body carries the offer's raw `FlightOffer`, not its id) · state `offers.fareFamiliesById`.
 
 #### `offers.selectFareFamily(offerId, familyCode) → Promise<Offer>`
 Swap the selection to the family's priced offer. Effects: state `offers.selection` · emit `offer:fareFamilyChanged`, `offer:selected`.
@@ -139,7 +139,7 @@ Fare re‑validation before cart creation. Effects: net `POST /flights/offers/{i
 Throws: `OfferExpiredError`, `OfferUnavailableError`.
 
 #### `offers.availability(offerId, opts?) → Promise<{ seatsLeft?: number, available: boolean }>`
-Effects: net `GET /flights/offers/{id}/availability`.
+Effects: net `POST /v1/shopping/availability/flight-availabilities` (a re‑query by the offer's flights, not a GET by id).
 
 #### `offers.select(offerId, { sliceIndex? } = {}) → void` · `offers.deselect() → void`
 Record the user's pick (combined mode or a slice). Effects: state `offers.selection` · emit `offer:selected|offer:deselected` · telemetry `select_item`.
