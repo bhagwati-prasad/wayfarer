@@ -1,0 +1,128 @@
+[
+  {
+    "code": "IN",
+    "name": "India",
+    "dialCode": "+91",
+    "currency": "INR",
+    "flag": "🇮🇳"
+  },
+  {
+    "code": "AE",
+    "name": "United Arab Emirates",
+    "dialCode": "+971",
+    "currency": "AED",
+    "flag": "🇦🇪"
+  },
+  {
+    "code": "QA",
+    "name": "Qatar",
+    "dialCode": "+974",
+    "currency": "QAR",
+    "flag": "🇶🇦"
+  },
+  {
+    "code": "SG",
+    "name": "Singapore",
+    "dialCode": "+65",
+    "currency": "SGD",
+    "flag": "🇸🇬"
+  },
+  {
+    "code": "TH",
+    "name": "Thailand",
+    "dialCode": "+66",
+    "currency": "THB",
+    "flag": "🇹🇭"
+  },
+  {
+    "code": "HK",
+    "name": "Hong Kong",
+    "dialCode": "+852",
+    "currency": "HKD",
+    "flag": "🇭🇰"
+  },
+  {
+    "code": "JP",
+    "name": "Japan",
+    "dialCode": "+81",
+    "currency": "JPY",
+    "flag": "🇯🇵"
+  },
+  {
+    "code": "KR",
+    "name": "South Korea",
+    "dialCode": "+82",
+    "currency": "KRW",
+    "flag": "🇰🇷"
+  },
+  {
+    "code": "AU",
+    "name": "Australia",
+    "dialCode": "+61",
+    "currency": "AUD",
+    "flag": "🇦🇺"
+  },
+  {
+    "code": "GB",
+    "name": "United Kingdom",
+    "dialCode": "+44",
+    "currency": "GBP",
+    "flag": "🇬🇧"
+  },
+  {
+    "code": "FR",
+    "name": "France",
+    "dialCode": "+33",
+    "currency": "EUR",
+    "flag": "🇫🇷"
+  },
+  {
+    "code": "DE",
+    "name": "Germany",
+    "dialCode": "+49",
+    "currency": "EUR",
+    "flag": "🇩🇪"
+  },
+  {
+    "code": "NL",
+    "name": "Netherlands",
+    "dialCode": "+31",
+    "currency": "EUR",
+    "flag": "🇳🇱"
+  },
+  {
+    "code": "IT",
+    "name": "Italy",
+    "dialCode": "+39",
+    "currency": "EUR",
+    "flag": "🇮🇹"
+  },
+  {
+    "code": "TR",
+    "name": "Türkiye",
+    "dialCode": "+90",
+    "currency": "TRY",
+    "flag": "🇹🇷"
+  },
+  {
+    "code": "US",
+    "name": "United States",
+    "dialCode": "+1",
+    "currency": "USD",
+    "flag": "🇺🇸"
+  },
+  {
+    "code": "CA",
+    "name": "Canada",
+    "dialCode": "+1",
+    "currency": "CAD",
+    "flag": "🇨🇦"
+  },
+  {
+    "code": "KW",
+    "name": "Kuwait",
+    "dialCode": "+965",
+    "currency": "KWD",
+    "flag": "🇰🇼"
+  }
+]

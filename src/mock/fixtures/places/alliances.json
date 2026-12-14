@@ -1,0 +1,37 @@
+[
+  {
+    "code": "star",
+    "name": "Star Alliance",
+    "airlines": [
+      "AI",
+      "LH",
+      "SQ",
+      "TG",
+      "NH",
+      "TK",
+      "UA"
+    ]
+  },
+  {
+    "code": "oneworld",
+    "name": "oneworld",
+    "airlines": [
+      "BA",
+      "QR",
+      "CX",
+      "JL",
+      "QF",
+      "AA"
+    ]
+  },
+  {
+    "code": "skyteam",
+    "name": "SkyTeam",
+    "airlines": [
+      "AF",
+      "KL",
+      "KE",
+      "DL"
+    ]
+  }
+]

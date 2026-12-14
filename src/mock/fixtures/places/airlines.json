@@ -1,0 +1,163 @@
+[
+  {
+    "code": "6E",
+    "name": "IndiGo",
+    "logoUrl": "https://api.ota.com/v1/airlines/6E/logo",
+    "lowCost": true
+  },
+  {
+    "code": "AI",
+    "name": "Air India",
+    "logoUrl": "https://api.ota.com/v1/airlines/AI/logo",
+    "alliance": "Star Alliance",
+    "lowCost": false
+  },
+  {
+    "code": "IX",
+    "name": "Air India Express",
+    "logoUrl": "https://api.ota.com/v1/airlines/IX/logo",
+    "lowCost": true
+  },
+  {
+    "code": "SG",
+    "name": "SpiceJet",
+    "logoUrl": "https://api.ota.com/v1/airlines/SG/logo",
+    "lowCost": true
+  },
+  {
+    "code": "QP",
+    "name": "Akasa Air",
+    "logoUrl": "https://api.ota.com/v1/airlines/QP/logo",
+    "lowCost": true
+  },
+  {
+    "code": "BA",
+    "name": "British Airways",
+    "logoUrl": "https://api.ota.com/v1/airlines/BA/logo",
+    "alliance": "oneworld",
+    "lowCost": false
+  },
+  {
+    "code": "EK",
+    "name": "Emirates",
+    "logoUrl": "https://api.ota.com/v1/airlines/EK/logo",
+    "lowCost": false
+  },
+  {
+    "code": "EY",
+    "name": "Etihad Airways",
+    "logoUrl": "https://api.ota.com/v1/airlines/EY/logo",
+    "lowCost": false
+  },
+  {
+    "code": "QR",
+    "name": "Qatar Airways",
+    "logoUrl": "https://api.ota.com/v1/airlines/QR/logo",
+    "alliance": "oneworld",
+    "lowCost": false
+  },
+  {
+    "code": "LH",
+    "name": "Lufthansa",
+    "logoUrl": "https://api.ota.com/v1/airlines/LH/logo",
+    "alliance": "Star Alliance",
+    "lowCost": false
+  },
+  {
+    "code": "AF",
+    "name": "Air France",
+    "logoUrl": "https://api.ota.com/v1/airlines/AF/logo",
+    "alliance": "SkyTeam",
+    "lowCost": false
+  },
+  {
+    "code": "KL",
+    "name": "KLM Royal Dutch Airlines",
+    "logoUrl": "https://api.ota.com/v1/airlines/KL/logo",
+    "alliance": "SkyTeam",
+    "lowCost": false
+  },
+  {
+    "code": "SQ",
+    "name": "Singapore Airlines",
+    "logoUrl": "https://api.ota.com/v1/airlines/SQ/logo",
+    "alliance": "Star Alliance",
+    "lowCost": false
+  },
+  {
+    "code": "TG",
+    "name": "Thai Airways",
+    "logoUrl": "https://api.ota.com/v1/airlines/TG/logo",
+    "alliance": "Star Alliance",
+    "lowCost": false
+  },
+  {
+    "code": "CX",
+    "name": "Cathay Pacific",
+    "logoUrl": "https://api.ota.com/v1/airlines/CX/logo",
+    "alliance": "oneworld",
+    "lowCost": false
+  },
+  {
+    "code": "JL",
+    "name": "Japan Airlines",
+    "logoUrl": "https://api.ota.com/v1/airlines/JL/logo",
+    "alliance": "oneworld",
+    "lowCost": false
+  },
+  {
+    "code": "NH",
+    "name": "All Nippon Airways",
+    "logoUrl": "https://api.ota.com/v1/airlines/NH/logo",
+    "alliance": "Star Alliance",
+    "lowCost": false
+  },
+  {
+    "code": "KE",
+    "name": "Korean Air",
+    "logoUrl": "https://api.ota.com/v1/airlines/KE/logo",
+    "alliance": "SkyTeam",
+    "lowCost": false
+  },
+  {
+    "code": "QF",
+    "name": "Qantas",
+    "logoUrl": "https://api.ota.com/v1/airlines/QF/logo",
+    "alliance": "oneworld",
+    "lowCost": false
+  },
+  {
+    "code": "TK",
+    "name": "Turkish Airlines",
+    "logoUrl": "https://api.ota.com/v1/airlines/TK/logo",
+    "alliance": "Star Alliance",
+    "lowCost": false
+  },
+  {
+    "code": "UA",
+    "name": "United Airlines",
+    "logoUrl": "https://api.ota.com/v1/airlines/UA/logo",
+    "alliance": "Star Alliance",
+    "lowCost": false
+  },
+  {
+    "code": "AA",
+    "name": "American Airlines",
+    "logoUrl": "https://api.ota.com/v1/airlines/AA/logo",
+    "alliance": "oneworld",
+    "lowCost": false
+  },
+  {
+    "code": "DL",
+    "name": "Delta Air Lines",
+    "logoUrl": "https://api.ota.com/v1/airlines/DL/logo",
+    "alliance": "SkyTeam",
+    "lowCost": false
+  },
+  {
+    "code": "U2",
+    "name": "easyJet",
+    "logoUrl": "https://api.ota.com/v1/airlines/U2/logo",
+    "lowCost": true
+  }
+]

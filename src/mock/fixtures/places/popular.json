@@ -1,0 +1,58 @@
+{
+  "default": [
+    "DEL",
+    "BOM",
+    "DXB",
+    "LON",
+    "SIN",
+    "BKK",
+    "NYC",
+    "BLR",
+    "PAR",
+    "TYO"
+  ],
+  "markets": {
+    "IN": [
+      "DEL",
+      "BOM",
+      "BLR",
+      "GOI",
+      "DXB",
+      "SIN",
+      "BKK",
+      "LON",
+      "HYD",
+      "MAA"
+    ],
+    "AE": [
+      "DXB",
+      "AUH",
+      "DEL",
+      "BOM",
+      "LON",
+      "DOH",
+      "IST",
+      "COK"
+    ],
+    "GB": [
+      "LON",
+      "NYC",
+      "DXB",
+      "PAR",
+      "AMS",
+      "DEL",
+      "IST",
+      "MIL"
+    ],
+    "US": [
+      "NYC",
+      "LAX",
+      "SFO",
+      "LON",
+      "PAR",
+      "TYO",
+      "DEL",
+      "FRA"
+    ]
+  }
+}

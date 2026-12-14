@@ -1,0 +1,58 @@
+[
+  {
+    "code": "320",
+    "name": "Airbus A320"
+  },
+  {
+    "code": "321",
+    "name": "Airbus A321"
+  },
+  {
+    "code": "32N",
+    "name": "Airbus A320neo"
+  },
+  {
+    "code": "32Q",
+    "name": "Airbus A321neo"
+  },
+  {
+    "code": "333",
+    "name": "Airbus A330-300"
+  },
+  {
+    "code": "359",
+    "name": "Airbus A350-900"
+  },
+  {
+    "code": "388",
+    "name": "Airbus A380-800"
+  },
+  {
+    "code": "738",
+    "name": "Boeing 737-800"
+  },
+  {
+    "code": "7M8",
+    "name": "Boeing 737 MAX 8"
+  },
+  {
+    "code": "77W",
+    "name": "Boeing 777-300ER"
+  },
+  {
+    "code": "788",
+    "name": "Boeing 787-8"
+  },
+  {
+    "code": "789",
+    "name": "Boeing 787-9"
+  },
+  {
+    "code": "AT7",
+    "name": "ATR 72"
+  },
+  {
+    "code": "E90",
+    "name": "Embraer 190"
+  }
+]

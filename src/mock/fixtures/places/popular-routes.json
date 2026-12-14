@@ -1,0 +1,114 @@
+[
+  {
+    "origin": "DEL",
+    "destination": "BOM",
+    "price": {
+      "amount": "4850.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "BOM",
+    "destination": "DEL",
+    "price": {
+      "amount": "4920.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "DEL",
+    "destination": "BLR",
+    "price": {
+      "amount": "5630.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "BLR",
+    "destination": "DEL",
+    "price": {
+      "amount": "5710.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "BOM",
+    "destination": "GOI",
+    "price": {
+      "amount": "2890.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "DEL",
+    "destination": "GOI",
+    "price": {
+      "amount": "5240.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "DEL",
+    "destination": "DXB",
+    "price": {
+      "amount": "14200.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "BOM",
+    "destination": "DXB",
+    "price": {
+      "amount": "12850.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "DEL",
+    "destination": "LON",
+    "price": {
+      "amount": "38900.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "BOM",
+    "destination": "SIN",
+    "price": {
+      "amount": "19400.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "BLR",
+    "destination": "HYD",
+    "price": {
+      "amount": "2450.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "DEL",
+    "destination": "NYC",
+    "price": {
+      "amount": "62300.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "LON",
+    "destination": "NYC",
+    "price": {
+      "amount": "34100.00",
+      "currency": "INR"
+    }
+  },
+  {
+    "origin": "DXB",
+    "destination": "LON",
+    "price": {
+      "amount": "29800.00",
+      "currency": "INR"
+    }
+  }
+]
