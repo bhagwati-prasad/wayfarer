@@ -10,10 +10,11 @@
  * storage), saved instruments, receipt and refunds, and it emits the `payment:*` events. It must
  * stay isolated: nothing under `src/modules` may import it and it imports nothing from there (the
  * booking step after a successful payment is the optional `onPaid` callback); it only uses
- * `src/errors`, `src/utils` and type references. It never stores, persists or logs card numbers,
- * CVCs, gateway tokens or client secrets, never calls `fetch` itself (the injected `http` does),
- * touches `window` / `document` at call time only (SSR‑safe), keeps no module‑level mutable state
- * and raises only the error classes of `src/errors/index.js`.
+ * `src/errors`, `src/utils` and type references. Card numbers, CVCs and gateway tokens never enter
+ * the store, storage or a log line; the gateway client secret stays in memory (on the current
+ * intent) and is never persisted or logged. The port never calls `fetch` itself (the injected
+ * `http` does), touches `window` / `document` at call time only (SSR‑safe), keeps no module‑level
+ * mutable state and raises only the error classes of `src/errors/index.js`.
  */
 
 import {
