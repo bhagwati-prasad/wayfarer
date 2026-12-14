@@ -2696,3 +2696,116 @@ describe('fromPricingResponse — chargeable bags already on the offer', () => {
     );
   });
 });
+
+describe('enums on the wire — card brands and contact purposes', () => {
+  it('quotes card fees only for brands of the PaymentBrand enum', SLOW, () => {
+    const { body, query } = toPricingRequest(ROUNDTRIP_2, {
+      payments: [
+        { brand: 'RuPay' },
+        { brand: 'upi', bin: '508500 12' },
+        { brand: 'visa ixaris' },
+        { brand: 'Master Card', binNumber: '5555-55' },
+        { brand: 'PYTON' },
+      ],
+    });
+    expect(body.data.payments).toEqual([
+      { binNumber: 508500, flightOfferIds: ['2'] },
+      { brand: 'VISA_IXARIS', flightOfferIds: ['2'] },
+      { brand: 'MASTERCARD', binNumber: 555555, flightOfferIds: ['2'] },
+      { brand: 'PYTON', flightOfferIds: ['2'] },
+    ]);
+    expect(query.include).toEqual(['credit-card-fees']);
+    expectValid(PRICING, 'FlightOfferPricingIn', withRfcOffers(body.data));
+    // Nothing Amadeus could quote: no payments, no include.
+    const none = toPricingRequest(ROUNDTRIP_2, { payments: [{ brand: 'RuPay' }] });
+    expect(none.body.data.payments).toBeUndefined();
+    expect(none.query).toEqual({ forceClass: true });
+  });
+
+  it('sends a contact purpose only as a ContactPurpose value', SLOW, () => {
+    expect(toContact(CONTACT, 'standard-without-transmission').purpose).toBe(
+      'STANDARD_WITHOUT_TRANSMISSION'
+    );
+    expect(toContact(CONTACT, 'Invoice').purpose).toBe('INVOICE');
+    expect(toContact(CONTACT, undefined).purpose).toBe('STANDARD');
+    const odd = toContact(CONTACT, 'billing');
+    expect(odd.purpose).toBe('STANDARD');
+    expect(odd.emailAddress).toBe('lead@example.com');
+    expectValid(ORDERS, 'Contact', odd);
+  });
+
+  it('does not let a hostile wire id re-point the prototype of the id map', () => {
+    const { map } = toPricingRequest([{ ...ROUNDTRIP_2, id: '__proto__' }]);
+    expect(Object.getPrototypeOf(map.offers)).toBe(Object.prototype);
+    expect(Object.keys(map.offers)).toEqual([]);
+    expect(map.byIndex).toHaveLength(1);
+  });
+});
+
+describe('toAdditionalServices — combined offers', () => {
+  it('refuses a combined offer: its flight offers are folded one at a time', () => {
+    const request = toPricingRequest([OUT_2, IN_3]);
+    const { combined } = fromPricingResponse(
+      { data: { flightOffers: copy(request.body.data.flightOffers) } },
+      { ctx: CTX, map: request.map }
+    );
+    const selection = [{ id: 'sel', serviceId: '1', type: 'baggage', quantity: 1 }];
+    let error;
+    try {
+      toAdditionalServices(selection, combined);
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error.issues).toEqual([
+      {
+        path: 'offer.raw',
+        code: 'combined_offer',
+        message: expect.any(String),
+        params: { offers: 2 },
+      },
+    ]);
+    const folded = combined.raw.map((raw) => toAdditionalServices(selection, raw));
+    expect(folded.map((offer) => offer.id)).toEqual(['2', '3']);
+    expect(servicesOf(folded[1])[0]).toEqual([{ chargeableCheckedBags: { id: '1', quantity: 1 } }]);
+    // … and the pair goes back out renumbered, bags included.
+    const next = toPricingRequest(folded);
+    expect(next.body.data.flightOffers.map((o) => o.id)).toEqual(['1', '2']);
+    expect(servicesOf(next.body.data.flightOffers[1])[3]).toEqual([
+      { chargeableCheckedBags: { id: '1', quantity: 1 } },
+    ]);
+  });
+});
+
+describe('included maps — shapes the spec examples allow (C-35)', () => {
+  const price = { amount: '5', currencyCode: 'EUR' };
+
+  it('reads one entry given bare, a list, and a map with stray members', () => {
+    expect(
+      fromBags({ quantity: 1, name: 'CHECKED_BAG', price }).map((s) => [s.id, s.label])
+    ).toEqual([['1', '1 bag']]);
+    expect(fromOtherServices({ name: 'FAST_TRACK', price }).map((s) => s.id)).toEqual([
+      'other-services:1',
+    ]);
+    expect(fromCreditCardFees({ brand: 'VISA', amount: '3', currency: 'EUR' })).toHaveLength(1);
+    expect(
+      fromBags([{ name: 'CHECKED_BAG', price }, null, { name: 'CABIN_BAG', price }]).map((s) => [
+        s.id,
+        s.type,
+      ])
+    ).toEqual([
+      ['1', 'baggage'],
+      ['3', 'cabin_baggage'],
+    ]);
+    expect(
+      fromBags({ 4: { name: 'CHECKED_BAG', price }, note: 'two options', 5: null }).map((s) => s.id)
+    ).toEqual(['4']);
+  });
+
+  it('accepts either spelling of the response type (C-21)', () => {
+    const singular = { ...pricingFx, data: { ...pricingFx.data, type: 'flight-offer-pricing' } };
+    expect(pricingFx.data.type).toBe('flight-offers-pricing');
+    expect(fromPricingResponse(singular, { ctx: CTX }).offers[0].id).toBe('s1:1');
+    expect(toPricingRequest(PRICED).body.data.type).toBe('flight-offers-pricing');
+  });
+});

@@ -209,9 +209,17 @@ function objects(list) {
 
 /** Entries of a wire map (`included.bags`), tolerating an array or a single object (C‑35). */
 function mapEntries(map) {
-  if (Array.isArray(map)) return map.map((v, i) => [String(i + 1), v]).filter(([, v]) => isObject(v));
+  if (Array.isArray(map))
+    return map.map((v, i) => [String(i + 1), v]).filter(([, v]) => isObject(v));
   if (!isObject(map)) return [];
-  if (!Object.values(map).some(isObject) && Object.keys(map).length > 0) return [['1', map]];
+  // One entry given bare: nothing but scalars, or the members of an entry itself (a `price`, an
+  // `amount`, a `name`) where a map would have ids for keys.
+  const bare =
+    (Object.keys(map).length > 0 && !Object.values(map).some(isObject)) ||
+    (isObject(map.price) && map.price.amount !== undefined) ||
+    (map.amount !== undefined && !isObject(map.amount)) ||
+    (map.name !== undefined && !isObject(map.name));
+  if (bare) return [['1', map]];
   return Object.entries(map).filter(([, v]) => isObject(v));
 }
 
@@ -236,22 +244,22 @@ function titleize(code) {
 
 /** Latin letters that NFKD does not decompose → their customary ASCII spelling. */
 const LATIN_SPELLINGS = Object.freeze({
-  'ß': 'ss',
-  'æ': 'ae',
-  'Æ': 'AE',
-  'ø': 'o',
-  'Ø': 'O',
-  'œ': 'oe',
-  'Œ': 'OE',
-  'đ': 'd',
-  'Đ': 'D',
-  'ð': 'd',
-  'Ð': 'D',
-  'þ': 'th',
-  'Þ': 'Th',
-  'ł': 'l',
-  'Ł': 'L',
-  'ı': 'i',
+  ß: 'ss',
+  æ: 'ae',
+  Æ: 'AE',
+  ø: 'o',
+  Ø: 'O',
+  œ: 'oe',
+  Œ: 'OE',
+  đ: 'd',
+  Đ: 'D',
+  ð: 'd',
+  Ð: 'D',
+  þ: 'th',
+  Þ: 'Th',
+  ł: 'l',
+  Ł: 'L',
+  ı: 'i',
 });
 
 /**
@@ -321,7 +329,8 @@ function isWireOffer(v) {
 /** Raw `FlightOffer` out of an `Offer` (`.raw`) or a wire object. */
 function rawOf(offer) {
   if (!isObject(offer)) return undefined;
-  if (isObject(offer.raw) && (offer.raw.itineraries || offer.raw.travelerPricings)) return offer.raw;
+  if (isObject(offer.raw) && (offer.raw.itineraries || offer.raw.travelerPricings))
+    return offer.raw;
   return offer;
 }
 
@@ -552,12 +561,33 @@ function normaliseInclude(include, withCardFees) {
   ];
 }
 
-/** SDK or wire card brand → `PaymentBrand` (unknown values upper‑cased, C‑35). */
+/** `PaymentBrand` of the pricing spec: the only card brands Amadeus quotes a fee for (§2.8). */
+const PAYMENT_BRANDS = new Set([
+  'VISA',
+  'AMERICAN_EXPRESS',
+  'MASTERCARD',
+  'VISA_ELECTRON',
+  'VISA_DEBIT',
+  'MASTERCARD_DEBIT',
+  'MAESTRO',
+  'DINERS',
+  'MASTERCARD_IXARIS',
+  'VISA_IXARIS',
+  'MASTERCARD_AIRPLUS',
+  'UATP_AIRPLUS',
+  'PYTON',
+]);
+
+/**
+ * SDK or wire card brand → `PaymentBrand`. A brand outside the enum (RuPay, a wallet, …) has no
+ * Amadeus‑side fee and would fail the whole pricing request on its schema: it gives `undefined`.
+ */
 function toBrand(v) {
   const text = str(v);
   if (!text) return undefined;
   const key = text.toLowerCase().replace(/[\s_]+/g, '-');
-  return own(CARD_BRANDS, key) ?? text.toUpperCase().replace(/[\s-]+/g, '_');
+  const brand = own(CARD_BRANDS, key) ?? text.toUpperCase().replace(/[\s-]+/g, '_');
+  return PAYMENT_BRANDS.has(brand) ? brand : undefined;
 }
 
 /**
@@ -573,7 +603,8 @@ function toPayments(payments, map, offerIds) {
     const bin = digits(p.binNumber ?? p.bin);
     if (bin && bin.length >= 6) entry.binNumber = Number(bin.slice(0, 6));
     // A bare id is a list of one (the spec's own example writes `flightOfferIds: "1"`, C‑35).
-    const named = p.flightOfferIds === undefined || p.flightOfferIds === null ? undefined : p.flightOfferIds;
+    const named =
+      p.flightOfferIds === undefined || p.flightOfferIds === null ? undefined : p.flightOfferIds;
     const ids =
       named === undefined
         ? offerIds
@@ -632,12 +663,13 @@ function keepIds(offers) {
     const id = String(offer.id);
     /** @type {Record<string, string>} */
     const segments = {};
+    // `put` keeps a hostile wire id (`__proto__`) from re‑pointing the tables' prototype.
     for (const { segment } of rawSegments(offer)) {
       const sid = String(segment.id);
-      segments[sid] = sid;
-      result.map.segments[sid] = { index, offerId: id, id: sid };
+      put(segments, sid, sid);
+      put(result.map.segments, sid, { index, offerId: id, id: sid });
     }
-    result.map.offers[id] = { index, id };
+    put(result.map.offers, id, { index, id });
     result.map.byIndex.push({ id, segments });
     result.offers.push(offer);
   });
@@ -646,7 +678,9 @@ function keepIds(offers) {
 
 /** True when the list looks like SDK `Traveler`s rather than Amadeus ones. */
 function isSdkTravelers(list) {
-  return list.some((t) => t.firstName !== undefined || t.lastName !== undefined || t.dob !== undefined);
+  return list.some(
+    (t) => t.firstName !== undefined || t.lastName !== undefined || t.dob !== undefined
+  );
 }
 
 /**
@@ -716,7 +750,8 @@ export function toPricingRequest(rawOffers, options = {}) {
       ],
     });
   }
-  const renumbered = offers.length > 1 || !idsUnique(offers) ? renumberOffers(offers) : keepIds(offers);
+  const renumbered =
+    offers.length > 1 || !idsUnique(offers) ? renumberOffers(offers) : keepIds(offers);
   const offerIds = renumbered.offers.map((offer) => String(offer.id));
 
   /** @type {Record<string, unknown>} */
@@ -750,7 +785,13 @@ export function toPricingRequest(rawOffers, options = {}) {
 const PHONE_TYPES = Object.freeze({ mobile: 'MOBILE', landline: 'LANDLINE', fax: 'FAX' });
 
 /** Wire document types `toIdentityDocument` can produce. */
-const WIRE_DOCUMENT_TYPES = new Set(['VISA', 'PASSPORT', 'IDENTITY_CARD', 'KNOWN_TRAVELER', 'REDRESS']);
+const WIRE_DOCUMENT_TYPES = new Set([
+  'VISA',
+  'PASSPORT',
+  'IDENTITY_CARD',
+  'KNOWN_TRAVELER',
+  'REDRESS',
+]);
 
 /** Passenger types that may act as the lead traveler (carry the booking contact). */
 const LEAD_TYPES = new Set(['ADT', 'SRC', 'YTH', 'STU']);
@@ -798,7 +839,8 @@ export function fromIdentityDocument(doc) {
   if (!isObject(doc)) return undefined;
   const wireType = str(doc.documentType);
   const mapped = wireType ? fromWire(DOCUMENT_TYPE, wireType) : undefined;
-  const type = mapped !== undefined && own(DOCUMENT_TYPE.toWire, mapped) !== undefined ? mapped : 'other';
+  const type =
+    mapped !== undefined && own(DOCUMENT_TYPE.toWire, mapped) !== undefined ? mapped : 'other';
   /** @type {TravelDocument & { raw: Record<string, unknown> }} */
   const out = {
     type: /** @type {TravelDocument['type']} */ (type),
@@ -869,8 +911,12 @@ function toGender(t, pricing) {
   const gender = str(t.gender);
   const detail = str(t.genderDetail)?.toLowerCase();
   const wire =
-    gender?.toUpperCase() === 'X' && detail === 'undisclosed' ? 'UNDISCLOSED' : toWire(GENDER, gender);
-  return wire !== undefined && (pricing ? PRICING_GENDERS : ORDER_GENDERS).has(wire) ? wire : undefined;
+    gender?.toUpperCase() === 'X' && detail === 'undisclosed'
+      ? 'UNDISCLOSED'
+      : toWire(GENDER, gender);
+  return wire !== undefined && (pricing ? PRICING_GENDERS : ORDER_GENDERS).has(wire)
+    ? wire
+    : undefined;
 }
 
 /** Documents of an SDK traveler, KTN / redress included (C‑24). */
@@ -880,7 +926,8 @@ function toDocuments(t) {
     .filter((doc) => doc !== undefined);
   // A number already listed among the documents is not sent twice.
   const add = (documentType, number) => {
-    if (!number || out.some((doc) => doc.documentType === documentType && doc.number === number)) return;
+    if (!number || out.some((doc) => doc.documentType === documentType && doc.number === number))
+      return;
     out.push({ documentType, number, holder: true });
   };
   add('KNOWN_TRAVELER', str(t.knownTravelerNumber));
@@ -1066,20 +1113,25 @@ export function toTravelers(travelers, contact, slots, options = {}) {
   });
 }
 
-/** SDK / wire purpose → `ContactPurpose`. */
+/** `ContactPurpose` of the order specs. */
+const CONTACT_PURPOSES = new Set(['STANDARD', 'INVOICE', 'STANDARD_WITHOUT_TRANSMISSION']);
+
+/**
+ * SDK / wire purpose → `ContactPurpose` (any letter case, spaces or hyphens for underscores); a purpose
+ * the enum does not know is sent as a `STANDARD` contact rather than as an invalid value.
+ */
 function toPurpose(purpose) {
-  const text = str(purpose)?.toUpperCase();
-  if (!text) return 'STANDARD';
-  if (text === 'STANDARD' || text === 'INVOICE' || text === 'STANDARD_WITHOUT_TRANSMISSION') {
-    return text;
-  }
-  return text.replace(/[\s-]+/g, '_');
+  const text = str(purpose)
+    ?.toUpperCase()
+    .replace(/[\s-]+/g, '_');
+  return text !== undefined && CONTACT_PURPOSES.has(text) ? text : 'STANDARD';
 }
 
 /**
- * SDK `Contact` → Amadeus `Contact` for `contacts[]` (§3.10, C‑26). `purpose` `'standard'` (default) maps
- * email, phone (digits only), postal `address` (Latin `cityName`), `company` → `companyName` and
- * `language`; `'invoice'` serialises the GST block: `gst.company` → `companyName`, `gst.email` (else the
+ * SDK `Contact` → Amadeus `Contact` for `contacts[]` (§3.10, C‑26). `purpose` is one of the
+ * `ContactPurpose` values in any spelling (anything else counts as `'standard'`). `'standard'`
+ * (default) maps email, phone (digits only), postal `address` (Latin `cityName`), `company` →
+ * `companyName` and `language`; `'invoice'` serialises the GST block: `gst.company` → `companyName`, `gst.email` (else the
  * contact email) → `emailAddress`, `gst.address` (free text) → `address.lines[0]` with the contact's
  * country when known (the GST number itself travels as an INVOICE remark, built by `orders.js`).
  * `options.addressee` (a traveler) fills `addresseeName`. Non‑object input gives `undefined`.
@@ -1133,7 +1185,11 @@ const DEFAULT_AGE_RULES = Object.freeze({
 });
 
 /** Name constraints: OTA config in production; GDS Latin charset and the 59‑character PNR line. */
-const DEFAULT_NAME_RULES = Object.freeze({ maxLength: 35, charset: 'latin', maxCombinedLength: 59 });
+const DEFAULT_NAME_RULES = Object.freeze({
+  maxLength: 35,
+  charset: 'latin',
+  maxCombinedLength: 59,
+});
 
 /** Document types a `documentRequired` flag accepts (C‑24). */
 const DOCUMENT_TYPES = Object.freeze(['passport', 'national_id', 'visa']);
@@ -1144,7 +1200,11 @@ const PHONE_COUNTRY_PATTERN = '^[0-9+]{2,5}$';
 /** Discount sub‑types behind the two discount flags. */
 const DISCOUNT_SUBTYPES = Object.freeze({
   spanishResidentDiscountRequired: ['SPANISH_RESIDENT'],
-  airFranceDiscountRequired: ['AIR_FRANCE_DOMESTIC', 'AIR_FRANCE_COMBINED', 'AIR_FRANCE_METROPOLITAN'],
+  airFranceDiscountRequired: [
+    'AIR_FRANCE_DOMESTIC',
+    'AIR_FRANCE_COMBINED',
+    'AIR_FRANCE_METROPOLITAN',
+  ],
 });
 
 /** Merge a `FieldRule` into a path‑keyed table: `required` OR‑ed, `options` united, first `pattern` kept. */
@@ -1189,12 +1249,13 @@ function travelerRules(pc) {
   const documents = new Map();
   const flag = (key) => (typeof pc[key] === 'boolean' ? pc[key] : undefined);
   const gender = flag('genderRequired');
-  if (gender !== undefined) mergeField(fields, { path: 'gender', required: gender, options: ['M', 'F'] });
+  if (gender !== undefined)
+    mergeField(fields, { path: 'gender', required: gender, options: ['M', 'F'] });
   const dob = flag('dateOfBirthRequired');
   if (dob !== undefined) mergeField(fields, { path: 'dob', required: dob });
-  const document = flag('documentRequired');
-  if (document !== undefined) {
-    mergeDocument(documents, { types: [...DOCUMENT_TYPES], required: document });
+  const documentRequired = flag('documentRequired');
+  if (documentRequired !== undefined) {
+    mergeDocument(documents, { types: [...DOCUMENT_TYPES], required: documentRequired });
   }
   const issuanceCity = flag('documentIssuanceCityRequired');
   if (issuanceCity !== undefined) {
@@ -1261,7 +1322,8 @@ export function fromBookingRequirements(br, travelerPricings, options = {}) {
   for (const pc of conditions) {
     const travelerId = str(pc.travelerId);
     const type = (travelerId && types.get(travelerId)) || 'ADT';
-    if (!perTypeTables.has(type)) perTypeTables.set(type, { fields: new Map(), documents: new Map() });
+    if (!perTypeTables.has(type))
+      perTypeTables.set(type, { fields: new Map(), documents: new Map() });
     const typed = /** @type {NonNullable<ReturnType<typeof perTypeTables.get>>} */ (
       perTypeTables.get(type)
     );
@@ -1429,7 +1491,8 @@ function allowanceLabel(bag) {
   const weightText = weight !== undefined ? `${weight} ${unit ?? 'KG'}` : undefined;
   if (quantity !== undefined && quantity > 0 && weightText) return `${quantity} × ${weightText}`;
   if (weightText) return weightText;
-  if (quantity !== undefined && quantity > 0) return `${quantity} ${quantity === 1 ? 'bag' : 'bags'}`;
+  if (quantity !== undefined && quantity > 0)
+    return `${quantity} ${quantity === 1 ? 'bag' : 'bags'}`;
   return undefined;
 }
 
@@ -1448,8 +1511,10 @@ function serviceBase(id, entry, ctx) {
   const meta = { segmentIds: location.segmentIds, travelerIds };
   put(meta, 'offerId', location.offerId);
   put(meta, 'sdkOfferId', location.sdkOfferId);
-  if (typeof entry.bookableByItinerary === 'boolean') meta.bookableByItinerary = entry.bookableByItinerary;
-  if (typeof entry.bookableByTraveler === 'boolean') meta.bookableByTraveler = entry.bookableByTraveler;
+  if (typeof entry.bookableByItinerary === 'boolean')
+    meta.bookableByItinerary = entry.bookableByItinerary;
+  if (typeof entry.bookableByTraveler === 'boolean')
+    meta.bookableByTraveler = entry.bookableByTraveler;
   if (additionalCollection) meta.additionalCollection = true;
   if (descriptions.length) meta.descriptions = descriptions;
   return {
@@ -1742,7 +1807,9 @@ function diffOffers(previous, current, warnings) {
     const travelersAfter = travelerTotals(after);
     // Likewise per traveler: a side without any traveler pricing cannot be compared.
     const comparable = travelersBefore.size > 0 && travelersAfter.size > 0;
-    for (const id of comparable ? uniq([...travelersBefore.keys(), ...travelersAfter.keys()]) : []) {
+    for (const id of comparable
+      ? uniq([...travelersBefore.keys(), ...travelersAfter.keys()])
+      : []) {
       const from = travelersBefore.get(id);
       const to = travelersAfter.get(id);
       if (travelersBefore.has(id) !== travelersAfter.has(id) || !sameMoney(from, to)) {
@@ -1806,7 +1873,10 @@ function seatSegments(rawOffers, ctx) {
         const services = isObject(detail.additionalServices) ? detail.additionalServices : {};
         const segmentId = str(detail.segmentId);
         if (segmentId === undefined) continue;
-        if (!isObject(services.chargeableSeat) && str(services.chargeableSeatNumber) === undefined) {
+        if (
+          !isObject(services.chargeableSeat) &&
+          str(services.chargeableSeatNumber) === undefined
+        ) {
           continue;
         }
         const id = scopeId(offerId, segmentId);
@@ -1845,7 +1915,8 @@ function priceChargeableBags(offer, raw, services) {
       [item.cabin, 'chargeableCabinBags', 'cabin_baggage'],
     ]) {
       const id = str(isObject(carried[key]) ? carried[key].id : undefined);
-      const option = id === undefined ? undefined : bags.find((s) => s.id === id && s.type === type);
+      const option =
+        id === undefined ? undefined : bags.find((s) => s.id === id && s.type === type);
       const rule = objects(rules).find((r) => r.included === false);
       if (option && rule) rule.price = { ...option.price };
     }
@@ -1910,7 +1981,8 @@ export function fromPricingResponse(envelope, options = {}) {
       fromFlightOffer(fo, { ...offerCtx, sessionId: sessionOf(ctx, index) })
     );
     const mine = warnings.filter((w) => warningOfferIndex(w) === index);
-    if (mine.length) offer.warnings = [...(Array.isArray(offer.warnings) ? offer.warnings : []), ...mine];
+    if (mine.length)
+      offer.warnings = [...(Array.isArray(offer.warnings) ? offer.warnings : []), ...mine];
     return offer;
   });
 
@@ -1926,7 +1998,11 @@ export function fromPricingResponse(envelope, options = {}) {
     })
   );
   const travelerPricings = rawOffers.flatMap((fo) => objects(fo.travelerPricings));
-  const requirements = fromBookingRequirements(data.bookingRequirements, travelerPricings, o.requirements);
+  const requirements = fromBookingRequirements(
+    data.bookingRequirements,
+    travelerPricings,
+    o.requirements
+  );
   const included = isObject(env.included) ? env.included : {};
   // The `included` maps speak the ids of the response: they are located in the offers as returned and
   // reported through the map.
@@ -2020,18 +2096,32 @@ function catalogueService(selection, services) {
  * (`meta.travelerIds`) it is sold for — and a bag is sent as Amadeus prices it: `quantity` = selected
  * units × the pieces of the bag option, plus its `weight` / `weightUnit`.
  *
- * `rawOffer` may be an `Offer` (its `raw` is used). Fold before `toPricingRequest` renumbers the ids.
- * Returns the new wire object; the input is never mutated.
+ * `rawOffer` may be an `Offer` (its `raw` is used) — one flight offer: a combined `Offer` is folded
+ * offer by offer (`combined.raw`). Fold before `toPricingRequest` renumbers the ids. Returns the new
+ * wire object; the input is never mutated.
  * @param {SelectedAncillary[]|null|undefined} selectedAncillaries
  * @param {Record<string, unknown>|Offer} rawOffer
  * @param {{ services?: Service[], catalog?: AncillaryCatalog }} [options]
  * @returns {Record<string, unknown>}
+ * @throws {ValidationError} when `rawOffer` is a combined `Offer` (several flight offers)
  */
 export function toAdditionalServices(selectedAncillaries, rawOffer, options = {}) {
   const o = isObject(options) ? options : {};
   const catalogue = objects(
     Array.isArray(o.services) ? o.services : isObject(o.catalog) ? o.catalog.services : undefined
   );
+  if (isObject(rawOffer) && Array.isArray(rawOffer.raw)) {
+    throw new ValidationError('Ancillaries are folded into one flight offer at a time', {
+      issues: [
+        {
+          path: 'offer.raw',
+          code: 'combined_offer',
+          message: 'a combined offer holds several flight offers: fold each of them separately',
+          params: { offers: rawOffer.raw.length },
+        },
+      ],
+    });
+  }
   const source = rawOf(rawOffer);
   const offer = /** @type {Record<string, any>} */ (isObject(source) ? clone(source) : {});
   const offerId = str(offer.id);
@@ -2069,7 +2159,9 @@ export function toAdditionalServices(selectedAncillaries, rawOffer, options = {}
     const sliceIndex = num(tail(selection.sliceId));
     if (segmentId !== undefined) segmentIds = [segmentId];
     else if (sliceIndex !== undefined) {
-      segmentIds = segments.filter((s) => s.itinerary === sliceIndex).map((s) => String(s.segment.id));
+      segmentIds = segments
+        .filter((s) => s.itinerary === sliceIndex)
+        .map((s) => String(s.segment.id));
     }
     const soldOn = idList(meta.segmentIds);
     if (soldOn.length) segmentIds = segmentIds.filter((id) => soldOn.includes(id));
@@ -2140,9 +2232,21 @@ function combinePrice(offers) {
     fees: sumPart(prices, (p) => p.fees) ?? zero(currency),
     perPax: sumPart(prices, (p) => p.perPax) ?? zero(currency),
   };
-  put(out, 'discounts', sumPart(prices, (p) => p.discounts));
-  put(out, 'ancillaries', sumPart(prices, (p) => p.ancillaries));
-  put(out, 'refundableTaxes', sumPart(prices, (p) => p.refundableTaxes));
+  put(
+    out,
+    'discounts',
+    sumPart(prices, (p) => p.discounts)
+  );
+  put(
+    out,
+    'ancillaries',
+    sumPart(prices, (p) => p.ancillaries)
+  );
+  put(
+    out,
+    'refundableTaxes',
+    sumPart(prices, (p) => p.refundableTaxes)
+  );
   const items = prices.flatMap((p) => (Array.isArray(p.items) ? p.items : []));
   if (items.length) out.items = items;
   const margins = prices.flatMap((p) => (Array.isArray(p.margins) ? p.margins : []));
@@ -2314,16 +2418,19 @@ export function combineOffers(pricedOffers, ctx = {}) {
   const expected = currencies[0];
   const mismatch = currencies.findIndex((cur) => cur !== expected);
   if (mismatch >= 0) {
-    throw new ValidationError('Offers cannot be combined: they are priced in different currencies', {
-      issues: [
-        {
-          path: `offers[${mismatch}].price.total.currency`,
-          code: 'currency_mismatch',
-          message: `expected ${expected || 'one currency'}, got ${currencies[mismatch] || 'none'}`,
-          params: { expected, actual: currencies[mismatch] },
-        },
-      ],
-    });
+    throw new ValidationError(
+      'Offers cannot be combined: they are priced in different currencies',
+      {
+        issues: [
+          {
+            path: `offers[${mismatch}].price.total.currency`,
+            code: 'currency_mismatch',
+            message: `expected ${expected || 'one currency'}, got ${currencies[mismatch] || 'none'}`,
+            params: { expected, actual: currencies[mismatch] },
+          },
+        ],
+      }
+    );
   }
 
   const session = str(c.sessionId);
@@ -2335,9 +2442,11 @@ export function combineOffers(pricedOffers, ctx = {}) {
     }
     return text;
   };
-  const ids = Array.isArray(c.ids) && c.ids.length === offers.length ? c.ids.map(unscoped) : undefined;
+  const ids =
+    Array.isArray(c.ids) && c.ids.length === offers.length ? c.ids.map(unscoped) : undefined;
   const wireIds =
-    ids ?? offers.map((o) => wireIdOf(o, session !== undefined ? unscoped : (id) => unscopeId(id).id));
+    ids ??
+    offers.map((o) => wireIdOf(o, session !== undefined ? unscoped : (id) => unscopeId(id).id));
   const first = offers[0];
 
   /** @type {TicketGroup[]} */
