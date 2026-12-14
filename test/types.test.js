@@ -405,7 +405,6 @@ describe('npm run types (tsc -p tsconfig.types.json)', () => {
     expect(dts).toMatch(/gatewayPayload\?: object;/);
     // Fields the Amadeus adapters set: the wall-clock flag on Segment, Layover and Booking, and a
     // payment method that may come without an amount.
-    expect(dts.match(/^\s*localTimeOnly\?: boolean;/gm)).toHaveLength(3);
     for (const name of ['Segment', 'Layover', 'Booking']) {
       const body = new RegExp(`^export type ${name} = \\{[\\s\\S]*?^\\};`, 'm').exec(dts);
       expect(body, name).not.toBeNull();

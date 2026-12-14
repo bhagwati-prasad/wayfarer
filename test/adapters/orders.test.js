@@ -1399,6 +1399,12 @@ describe('toPatchRequest', () => {
     expect(
       issueOf({ seats: [good, { passengerId: '2', segmentId: '2', detail: 'window' }] }, booking)
     ).toMatchObject({ path: 'seats[1]', code: 'not_found' });
+    // … and an empty service id does not turn that into a seat product
+    const blank = { passengerId: '2', segmentId: '2', detail: 'window', serviceId: '' };
+    expect(issueOf({ seats: [good, blank] }, booking)).toMatchObject({
+      path: 'seats[1]',
+      code: 'not_found',
+    });
     expect(
       issueOf({ seats: [good], otherServices: [{ type: 'lounge', passengerId: '1' }] }, booking)
     ).toMatchObject({ path: 'otherServices[0]', code: 'not_found' });

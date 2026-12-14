@@ -1891,7 +1891,7 @@ function buildLayovers(segments) {
  * a duration (`0` = unknown), a wait measured on the wall clock across an airport change (two
  * airports, possibly two zones) or at an unknown airport, or timestamps that give no wait at all
  * (unparseable, or the next flight leaving "before" the previous one lands). Guessed parts are never
- * added up. A wall‑clock wait at one and the same airport is exact and counts.
+ * added up. A wall‑clock wait at one and the same airport is read off a single clock and counts.
  * @param {Segment[]} segments
  * @returns {number|undefined}
  */
