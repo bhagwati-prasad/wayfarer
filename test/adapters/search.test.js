@@ -665,6 +665,22 @@ describe('toSearchRequest', () => {
       issueKeys(validationError(() => toSearchRequest(MULTI_CITY, { limits: { maxLegs: 2 } })))
     ).toEqual(['slices:too_many']);
     expect(() => toSearchRequest(undefined)).toThrow(ValidationError);
+    // A well-formed string that is no calendar day, and a currency that is no ISO code.
+    expect(
+      issueKeys(
+        validationError(() =>
+          toSearchRequest({
+            ...ONE_WAY,
+            slices: [{ ...ONE_WAY.slices[0], date: '2026-02-30' }],
+            currency: 'rupees',
+          })
+        )
+      )
+    ).toEqual(['slices[0].date:invalid_date', 'currency:invalid_currency']);
+    expect(
+      toSearchRequest({ ...ONE_WAY, slices: [{ ...ONE_WAY.slices[0], date: '2028-02-29' }] })
+        .originDestinations[0].departureDateTimeRange.date
+    ).toBe('2028-02-29');
   });
 
   it('normalises codes and dates without mutating the params', () => {
@@ -756,6 +772,19 @@ describe('toQuickSearchQuery', () => {
     });
     expectValidQuery(query);
     expect(toQuickSearchQuery({ ...ONE_WAY, maxStops: 0 }).nonStop).toBe(true);
+    // Empty filters and a maxStops that directOnly overrides are no reason to leave the fast path.
+    const relaxed = toQuickSearchQuery({
+      ...ONE_WAY,
+      slices: [{ ...ONE_WAY.slices[0], timeWindow: {}, flexDays: 0 }],
+      via: { include: [] },
+      includeNearby: false,
+      nearbyRadiusKm: 100,
+      directOnly: true,
+      maxStops: 2,
+      fareTypes: ['regular'],
+    });
+    expect(relaxed).toEqual({ ...query, travelClass: 'ECONOMY', nonStop: true });
+    expectValidQuery(relaxed);
   });
 
   it('reports what the GET path cannot express as unsupported', () => {
@@ -1355,6 +1384,11 @@ describe('fromSearchResponse — search-roundtrip.json', () => {
       ttlMs: 15 * 60 * 1000,
     });
     expect(ttl.meta.expiresAt).toBe('2026-11-01T10:15:00.000Z');
+    // A default TTL of 20 minutes applies to a bare clock; an absurd clock gives no expiry.
+    expect(
+      fromSearchResponse(roundtripFx, { now: Date.UTC(2026, 10, 1, 10, 0, 0) }).meta.expiresAt
+    ).toBe('2026-11-01T10:20:00.000Z');
+    expect(fromSearchResponse(roundtripFx, { now: 1e300 }).meta.expiresAt).toBe('');
     expect(fromSearchResponse(roundtripFx, { sessionId: 's1' }).meta.expiresAt).toBe('');
     // lastTicketingDate never becomes the expiry (C-7).
     expect(fromSearchResponse(roundtripFx, { sessionId: 's1' }).offers[0].expiresAt).toBe('');
@@ -1937,6 +1971,30 @@ describe('fromFlightOffer', () => {
     );
     expect(same.billing).toBeUndefined();
     expect(same.price.billing).toEqual(inr('32017.54'));
+  });
+
+  it('marks a brand feature as a fee when any segment charges for it', () => {
+    const raw = JSON.parse(snapshot(rawById(roundtripFx, '2')));
+    const [first, second] = raw.travelerPricings[0].fareDetailsBySegment;
+    second.brandedFare = 'ECOFLEX';
+    second.amenities = [
+      { code: '0B3', description: 'MEAL', isChargeable: true, amenityType: 'MEAL' },
+      { description: 'LOUNGE ACCESS', isChargeable: false, amenityType: 'LOUNGE' },
+      {},
+    ];
+    const { fareFamily } = fromFlightOffer(raw, { sessionId: 's1' });
+    expect(fareFamily.code).toBe('ECOVALUE+ECOFLEX');
+    expect(fareFamily.name).toBe('ECO VALUE');
+    expect(fareFamily.brandedFareBySegment).toEqual({ 's1:2:2': 'ECOVALUE', 's1:2:11': 'ECOFLEX' });
+    expect(fareFamily.features.map((f) => [f.code, f.included])).toEqual([
+      ['0GO', true],
+      ['0B3', 'fee'],
+      ['050', 'fee'],
+      ['059', 'fee'],
+      ['05Z', true],
+      ['LOUNGE:LOUNGE ACCESS', true],
+    ]);
+    expect(first.amenities).toHaveLength(5);
   });
 
   it('degrades gracefully on malformed offers', () => {

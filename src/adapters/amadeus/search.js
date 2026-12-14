@@ -142,10 +142,13 @@ const MAX_INCLUDED_CONNECTION_POINTS = 2;
 const MAX_EXCLUDED_CONNECTION_POINTS = 3;
 const MAX_GET_PAX = 9;
 const DEFAULT_SESSION_TTL_MS = 20 * 60 * 1000;
+/** Largest time value a `Date` can hold (±100 000 000 days around the epoch). */
+const MAX_DATE_MS = 8.64e15;
 const LB_TO_KG = 0.4536;
 const SEATS_UNLIMITED = 9;
 const IATA_RE = /^[A-Z]{3}$/;
 const CARRIER_RE = /^[0-9A-Z]{2}$/;
+const CURRENCY_RE = /^[A-Z]{3}$/;
 const CORPORATE_CODE_RE = /^[0-9A-Z]{6}$/;
 const CLOCK_RE = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/;
 /** A timestamp that ends in a UTC offset (`Z`, `+05:30`, `-0400`). */
@@ -213,6 +216,30 @@ function uniq(list) {
 function code(v) {
   const s = str(v)?.trim().toUpperCase();
   return s || undefined;
+}
+
+/** `YYYY-MM-DD` of a date or date‑time string when it names a real calendar day, else `undefined`. */
+function calendarDate(v) {
+  const date = normalizeDate(/** @type {string} */ (v));
+  if (!date) return undefined;
+  const [year, month, day] = date.split('-').map(Number);
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  const real =
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day;
+  return real ? date : undefined;
+}
+
+/** ISO‑4217 shaped currency code (upper‑cased) or `undefined`; a malformed one is reported. */
+function currencyCode(v, issues) {
+  const value = code(v);
+  if (value === undefined) return undefined;
+  if (!CURRENCY_RE.test(value)) {
+    issues.push(issue('currency', 'invalid_currency', 'currency must be a three-letter ISO code'));
+    return undefined;
+  }
+  return value;
 }
 
 /** One decimal place. */
@@ -296,11 +323,15 @@ function safeDayDiff(a, b) {
   }
 }
 
-/** ISO expiry `now + ttlMs` when a clock value is given (the facade TTL fallback, C‑4). */
+/**
+ * ISO expiry `now + ttlMs` (default 20 min) when the caller hands over its clock value — the fallback
+ * for a facade that sends no `meta.expiresAt` (C‑4). `undefined` without a clock or out of `Date` range.
+ */
 function expiryFrom(now, ttlMs) {
   const at = num(now);
   if (at === undefined) return undefined;
-  return new Date(at + (num(ttlMs) ?? DEFAULT_SESSION_TTL_MS)).toISOString();
+  const ms = at + (num(ttlMs) ?? DEFAULT_SESSION_TTL_MS);
+  return Math.abs(ms) <= MAX_DATE_MS ? new Date(ms).toISOString() : undefined;
 }
 
 /** Earliest of a list of ISO timestamps (string compare on same‑format values), `undefined` when none. */
@@ -442,7 +473,7 @@ function buildOriginDestinations(params, options, issues) {
     const s = isObject(slice) ? slice : {};
     const origin = code(s.origin);
     const destination = code(s.destination);
-    const date = normalizeDate(s.date);
+    const date = calendarDate(s.date);
     if (!origin || !IATA_RE.test(origin)) {
       issues.push(
         issue(`${path}.origin`, 'invalid_iata', 'origin must be a three-letter IATA code')
@@ -738,10 +769,10 @@ function sourceList(values) {
  * @param {SearchParams} params
  * @param {SearchRequestOptions} [options]
  * @returns {GetFlightOffersQuery}
- * @throws {ValidationError} with `issues[]` for missing / malformed slices, IATA, carrier or corporate
- *   codes, more than 6 slices, more than 9 seated or 18 travelers, more lap infants than adults, no
- *   traveler, `flexDays` > 3, invalid time windows, and the C‑13 combination of nearby airports with
- *   `flexDays` / `timeWindow` (code `'incompatible'`)
+ * @throws {ValidationError} with `issues[]` for missing / malformed slices, dates that are no calendar
+ *   day, IATA, carrier, corporate or currency codes, more than 6 slices, more than 9 seated or 18
+ *   travelers, more lap infants than adults, no traveler, `flexDays` > 3, invalid time windows, and
+ *   the C‑13 combination of nearby airports with `flexDays` / `timeWindow` (code `'incompatible'`)
  */
 export function toSearchRequest(params, options = {}) {
   const p = isObject(params) ? params : {};
@@ -763,10 +794,10 @@ export function toSearchRequest(params, options = {}) {
     originDestinations.map((od) => od.id),
     issues
   );
+  const currency = currencyCode(p.currency ?? o.currency, issues);
   if (issues.length) throw new ValidationError('Invalid search parameters', { issues });
   /** @type {GetFlightOffersQuery} */
   const body = {};
-  const currency = code(p.currency ?? o.currency);
   if (currency) body.currencyCode = currency;
   body.originDestinations = originDestinations;
   body.travelers = travelers;
@@ -803,7 +834,7 @@ export function toQuickSearchQuery(params, options = {}) {
   const first = slices[0] ?? {};
   const origin = code(first.origin);
   const destination = code(first.destination);
-  const departureDate = normalizeDate(first.date);
+  const departureDate = calendarDate(first.date);
   if (slices.length === 0 || !origin || !destination || !departureDate) {
     issues.push(issue('slices[0]', 'required', 'origin, destination and date are required'));
   }
@@ -819,7 +850,7 @@ export function toQuickSearchQuery(params, options = {}) {
   }
   if (slices.length > 2) unsupported('slices', 'multi-city');
   const second = slices[1];
-  const returnDate = second ? normalizeDate(second.date) : undefined;
+  const returnDate = second ? calendarDate(second.date) : undefined;
   if (second && (code(second.origin) !== destination || code(second.destination) !== origin)) {
     unsupported('slices[1]', 'an open-jaw return');
   }
@@ -888,6 +919,7 @@ export function toQuickSearchQuery(params, options = {}) {
     unsupported('alliances', 'alliances without a carrier expansion');
   }
   const excluded = carrierList(airlines.exclude, [], 'airlines.exclude', issues);
+  const currency = currencyCode(p.currency ?? o.currency, issues);
   if (issues.length) throw new ValidationError('Invalid quick search parameters', { issues });
 
   /** @type {Record<string, string|number|boolean>} */
@@ -901,7 +933,6 @@ export function toQuickSearchQuery(params, options = {}) {
   if (included) query.includedAirlineCodes = included.join(',');
   if (excluded) query.excludedAirlineCodes = excluded.join(',');
   if (p.directOnly === true || maxStops === 0) query.nonStop = true;
-  const currency = code(p.currency ?? o.currency);
   if (currency) query.currencyCode = currency;
   const maxPrice = clampInt(o.maxPrice, 1, Number.MAX_SAFE_INTEGER);
   if (maxPrice !== undefined) query.maxPrice = maxPrice;
@@ -1624,7 +1655,7 @@ export function fromItinerary(it, ctx = {}) {
   const arrivalAt = last?.arrivalAt ?? '';
   /** @type {Slice} */
   const slice = {
-    id: c.offerId ? `${c.offerId}:${sliceIndex}` : String(sliceIndex),
+    id: scopeId(c.offerId, sliceIndex),
     origin: first ? { ...first.origin } : placeOf(undefined, undefined, undefined),
     destination: last ? { ...last.destination } : placeOf(undefined, undefined, undefined),
     departureAt,
@@ -1654,9 +1685,11 @@ function seatedPax(params) {
  * `FareFamily` of the offer itself from the branded‑fare fields of the first ADULT (§3.2, §3.9):
  * `code` = the distinct `brandedFare` codes joined by `'+'`, `name` ← `brandedFareLabel` (else the
  * code), `features` = the union over segments of `amenities[]` (`{ code, label: description, included:
- * isChargeable ? 'fee' : true, detail: amenityType, type }`), `brandedFareBySegment` keyed by SDK
- * segment id, `isCurrent: true`, a zero `priceDelta` and `tier: 0` (the rank among its siblings is
- * only known once the upsell answers). `undefined` when the offer carries no brand (non‑GDS content).
+ * isChargeable ? 'fee' : true, detail: amenityType, type }`, keyed by the amenity code, else
+ * `amenityType:description`; chargeable on any segment ⇒ `'fee'`), `brandedFareBySegment` keyed by
+ * SDK segment id, `isCurrent: true`, a zero `priceDelta` and `tier: 0` (the rank among its siblings
+ * is only known once the upsell answers). `undefined` when the offer carries no brand (non‑GDS
+ * content).
  */
 function offerFareFamily(tp0, offerId, currency) {
   const details = objects(readEither(tp0, 'fareDetailsBySegment', 'fareDetailBySegment'));
@@ -1675,14 +1708,17 @@ function offerFareFamily(tp0, offerId, currency) {
     for (const a of objects(d.amenities)) {
       const amenityType = str(a.amenityType);
       const description = str(a.description);
-      const key = str(a.code) ?? `${amenityType ?? 'OTHER'}:${description ?? ''}`;
-      if (features.has(key)) continue;
+      const key = str(a.code) ?? [amenityType, description].filter(Boolean).join(':');
+      if (!key) continue;
+      const included = a.isChargeable === true ? 'fee' : true;
+      const known = features.get(key);
+      if (known) {
+        // Chargeable on any segment means the brand does not include it everywhere.
+        if (included === 'fee') known.included = 'fee';
+        continue;
+      }
       /** @type {import('../../types.js').FareFamily['features'][number]} */
-      const feature = {
-        code: key,
-        label: description ?? amenityType ?? key,
-        included: a.isChargeable === true ? 'fee' : true,
-      };
+      const feature = { code: key, label: description ?? key, included };
       if (amenityType) {
         feature.detail = amenityType;
         feature.type = fromWire(AMENITY_TYPE, amenityType);
@@ -1719,7 +1755,9 @@ function ticketGroups(offerId, slices, validating, owner, multiple, dict) {
   const segments = slices.flatMap((s) => s.segments);
   const carriers = uniq(validating);
   if (!multiple || carriers.length < 2) {
-    return [{ id: `${offerId}:t1`, segmentIds: segments.map((seg) => seg.id), carrier: owner }];
+    return [
+      { id: scopeId(offerId, 't1'), segmentIds: segments.map((seg) => seg.id), carrier: owner },
+    ];
   }
   /** @type {string[][]} */
   const buckets = carriers.map(() => []);
@@ -1734,7 +1772,7 @@ function ticketGroups(offerId, slices, validating, owner, multiple, dict) {
   return buckets
     .map((segmentIds, k) => ({ segmentIds, carrier: resolveCarrier(carriers[k], dict) ?? owner }))
     .filter((group) => group.segmentIds.length > 0)
-    .map((group, k) => ({ id: `${offerId}:t${k + 1}`, ...group }));
+    .map((group, k) => ({ id: scopeId(offerId, `t${k + 1}`), ...group }));
 }
 
 /**
