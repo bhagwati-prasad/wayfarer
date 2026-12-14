@@ -9,8 +9,10 @@ import {
   isNoUpsell,
 } from '../../src/adapters/amadeus/upsell.js';
 import * as upsellModule from '../../src/adapters/amadeus/upsell.js';
-import { fromSearchResponse } from '../../src/adapters/amadeus/search.js';
+import { fromSearchResponse, mergeOneWaySearches } from '../../src/adapters/amadeus/search.js';
+import { combineOffers } from '../../src/adapters/amadeus/pricing.js';
 import { fromIssueArray } from '../../src/adapters/amadeus/common.js';
+import { deepFreeze } from '../../src/utils/object.js';
 import { NotFoundError, ValidationError } from '../../src/errors/index.js';
 import { expectValid } from '../helpers/swagger.js';
 
@@ -28,6 +30,7 @@ const upsellFx = load('upsell.json');
 const roundtripFx = load('search-roundtrip.json');
 const onewayOutFx = load('search-oneway-out.json');
 const onewayInFx = load('search-oneway-in.json');
+const multicityFx = load('search-multicity.json');
 const noUpsellFx = load('errors/39397-no-upsell-offers.json');
 const invalidFormatFx = load('errors/477-invalid-format.json');
 const sellFailureFx = load('errors/34651-segment-sell-failure.json');
@@ -40,6 +43,8 @@ const IN_13 = roundtripFx.data.find((o) => o.id === '13');
 /** The same flights from two fan‑out searches: offer id `'2'` and segment id `'2'` on both. */
 const FANOUT_OUT = onewayOutFx.data.find((o) => o.id === '2');
 const FANOUT_IN = onewayInFx.data.find((o) => o.id === '2');
+/** The fixtures own the calendar: the outbound day is read from them, never written out here. */
+const OUT_DAY = BASE.itineraries[0].segments[0].departure.at.slice(0, 10);
 
 const CTX = { sessionId: 's1' };
 const snapshot = (v) => JSON.stringify(v);
@@ -533,7 +538,7 @@ describe('fromUpsell on the upsell fixture', () => {
       id: 's1:u2:3:2',
       flightNumber: '865',
       marketingCarrier: { code: 'AI', name: 'AIR INDIA' },
-      departureAt: '2026-11-20T07:00:00',
+      departureAt: `${OUT_DAY}T07:00:00`,
       localTimeOnly: true,
       cabin: 'economy',
       bookingClass: 'U',
@@ -548,7 +553,8 @@ describe('fromUpsell on the upsell fixture', () => {
     ]);
     expect(flex.passengers[0].unit.total).toEqual({ amount: '17066.75', currency: 'INR' });
     expect(flex.bookableSeats).toBe(4);
-    expect(flex.lastTicketingDate).toBe('2026-10-21');
+    expect(flex.lastTicketingDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(flex.lastTicketingDate).toBe(upsellFx.data[2].lastTicketingDate.slice(0, 10));
     expect(flex).not.toHaveProperty('sliceIndex');
   });
 
@@ -613,7 +619,7 @@ describe('fromUpsell on the upsell fixture', () => {
       tz: 'Asia/Kolkata',
     });
     expect(segment.destination.name).toBe('Chhatrapati Shivaji Maharaj International');
-    expect(segment.departureAt).toBe('2026-11-20T07:00:00+05:30');
+    expect(segment.departureAt).toBe(`${OUT_DAY}T07:00:00+05:30`);
     expect(segment).not.toHaveProperty('localTimeOnly');
     expect(hydrated.offers[1].slices[1].origin.city).toBe('Mumbai');
   });
@@ -740,8 +746,8 @@ describe('fromUpsell ranking and deltas', () => {
     expect(mixed.families[0].isCurrent).toBe(true);
   });
 
-  it('ranks verbatim amounts numerically and reports a zero delta when figures do not compute', () => {
-    // No currency: `toMoney` keeps the amounts verbatim and `utils/money` refuses to compare them.
+  it('ranks and subtracts verbatim amounts exactly when the currency is missing (C-2, C-35)', () => {
+    // No currency: `toMoney` keeps the amounts verbatim and `utils/money` refuses the operands.
     const verbatim = copy(upsellFx);
     for (const fo of verbatim.data) delete fo.price.currency;
     verbatim.data.reverse();
@@ -749,12 +755,56 @@ describe('fromUpsell ranking and deltas', () => {
     delete base.price.currency;
     const out = fromUpsell(verbatim, { baseOffers: [base], ctx: CTX });
 
+    // The figures are still decimals of one (unknown) currency: the delta is computed, not zeroed.
     expect(out.families.map((f) => [f.code, f.tier, f.priceDelta])).toEqual([
-      ['ECOVALUE', 1, { amount: '0', currency: '' }],
-      ['ECOCLASSIC', 2, { amount: '0', currency: '' }],
-      ['ECOFLEX', 3, { amount: '0', currency: '' }],
+      ['ECOVALUE', 1, { amount: '0.00', currency: '' }],
+      ['ECOCLASSIC', 2, { amount: '7182.00', currency: '' }],
+      ['ECOFLEX', 3, { amount: '16758.00', currency: '' }],
     ]);
 
+    // An upsold fare below the base gives a negative delta, at the finer of the two scales.
+    const cheaper = copy(verbatim);
+    cheaper.data.find((fo) => fo.id === '1').price.grandTotal = '32017.5';
+    const below = fromUpsell(cheaper, { baseOffers: [base], ctx: CTX });
+    expect(below.families[0].priceDelta).toEqual({ amount: '-0.04', currency: '' });
+  });
+
+  it('never ranks through floats: totals beyond 2^53 keep their order and their cents', () => {
+    const huge = copy(upsellFx);
+    const totals = ['9007199254740993.10', '9007199254740992.20', '9007199254740993.05'];
+    huge.data.forEach((fo, i) => {
+      delete fo.price.currency;
+      fo.price.grandTotal = totals[i];
+    });
+    const base = copy(BASE);
+    base.price = { total: '9007199254740992.00', grandTotal: '9007199254740992.00' };
+    const out = fromUpsell(huge, { baseOffers: [base], ctx: CTX });
+
+    // As doubles the three totals are 9007199254740992 or ...994: two of them would tie.
+    expect(out.families.map((f) => [f.code, f.tier, f.priceDelta.amount])).toEqual([
+      ['ECOCLASSIC', 1, '0.20'],
+      ['ECOFLEX', 2, '1.05'],
+      ['ECOVALUE', 3, '1.10'],
+    ]);
+
+    // With a currency the same figures go through utils/money, to the same cents.
+    const inr = copy(huge);
+    for (const fo of inr.data) fo.price.currency = 'INR';
+    base.price.currency = 'INR';
+    expect(
+      fromUpsell(inr, { baseOffers: [base], ctx: CTX }).families.map((f) => [
+        f.code,
+        f.tier,
+        f.priceDelta,
+      ])
+    ).toEqual([
+      ['ECOCLASSIC', 1, { amount: '0.20', currency: 'INR' }],
+      ['ECOFLEX', 2, { amount: '1.05', currency: 'INR' }],
+      ['ECOVALUE', 3, { amount: '1.10', currency: 'INR' }],
+    ]);
+  });
+
+  it('reports a zero delta when the figures do not compute, and ranks such offers last', () => {
     // An offer without any price ranks last and never breaks the others.
     const unpriced = copy(upsellFx);
     delete unpriced.data[0].price;
@@ -764,6 +814,18 @@ describe('fromUpsell ranking and deltas', () => {
       ['ECOFLEX', 2, '16758.00'],
       ['ECOVALUE', 3, '0'],
     ]);
+
+    // A total that is not a number ranks after the decimals and claims no difference; the wire
+    // figure stays on raw.
+    const garbled = copy(upsellFx);
+    garbled.data[1].price.grandTotal = 'N/A';
+    const out = fromUpsell(garbled, { baseOffers: [BASE], ctx: CTX });
+    expect(out.families.map((f) => [f.code, f.tier, f.priceDelta])).toEqual([
+      ['ECOVALUE', 1, { amount: '0.00', currency: 'INR' }],
+      ['ECOFLEX', 2, { amount: '16758.00', currency: 'INR' }],
+      ['ECOCLASSIC', 3, { amount: '0.00', currency: 'INR' }],
+    ]);
+    expect(out.offers[2].raw.price.grandTotal).toBe('N/A');
   });
 
   it('names content without brands after its fare basis, then its wire id', () => {
@@ -943,10 +1005,11 @@ describe('fromUpsell per slice (oneWayUpselledCombinations)', SLOW, () => {
     });
 
     expect(Object.keys(out.bySliceOffer)).toEqual(['s1-0:2', 's1-1:2']);
+    // Bases of other scopes keep their whole id in the upsell scope (same wire id '2' twice).
     expect(out.bySliceOffer['s1-0:2'].map((f) => f.offerId)).toEqual([
-      's1:u2+2:1',
-      's1:u2+2:2',
-      's1:u2+2:3',
+      's1:us1-0:2+s1-1:2:1',
+      's1:us1-0:2+s1-1:2:2',
+      's1:us1-0:2+s1-1:2:3',
     ]);
     expect(out.bySliceOffer['s1-1:2'].map((f) => [f.code, f.priceDelta.amount])).toEqual([
       ['ECOVALUE', '0.00'],
@@ -1002,6 +1065,69 @@ describe('fromUpsell per slice (oneWayUpselledCombinations)', SLOW, () => {
     expect(out.families[3].priceDelta).toEqual({ amount: '0.00', currency: 'INR' });
   });
 
+  it('handles more than two slices (multi-city): one base, one slice index, one ranking each', () => {
+    /** A copy of a fixture offer at a given total, optionally under a new id and brand. */
+    const priced = (source, total, id = source.id, brand) => {
+      const fo = copy(source);
+      fo.id = id;
+      fo.price = { ...fo.price, total, grandTotal: total };
+      if (brand) {
+        for (const tp of fo.travelerPricings) {
+          for (const d of tp.fareDetailsBySegment) {
+            d.brandedFare = brand;
+            delete d.brandedFareLabel;
+          }
+        }
+      }
+      return fo;
+    };
+    const slice = (id) => multicityFx.data.find((o) => o.id === id && o.oneWay === true);
+    const bases = [
+      priced(slice('5'), '5000.00'),
+      priced(slice('7'), '6000.00'),
+      priced(slice('9'), '7000.00'),
+    ];
+    const envelope = {
+      meta: {
+        count: 5,
+        oneWayUpselledCombinations: [
+          { flightOfferId: '5', upselledFlightOfferIds: ['1', '2'] },
+          { flightOfferId: '7', upselledFlightOfferIds: ['3'] },
+          // An upsold id may repeat a base's wire id ('5'): they live in different scopes.
+          { flightOfferId: '9', upselledFlightOfferIds: ['4', '5'] },
+        ],
+      },
+      data: [
+        priced(bases[0], '5600.00', '1', 'FLEX'),
+        priced(bases[0], '5300.00', '2', 'PLUS'),
+        priced(bases[1], '6450.50', '3', 'PLUS'),
+        priced(bases[2], '7100.00', '4', 'PLUS'),
+        priced(bases[2], '7900.00', '5', 'FLEX'),
+      ],
+      dictionaries: multicityFx.dictionaries,
+    };
+
+    expect(upsellRequest(bases).data.flightOffers.map((o) => o.id)).toEqual(['5', '7', '9']);
+    const out = fromUpsell(envelope, { baseOffers: bases, ctx: CTX });
+
+    expect(
+      out.families.map((f) => [f.sliceIndex, f.code, f.tier, f.offerId, f.priceDelta.amount])
+    ).toEqual([
+      [0, 'PLUS', 1, 's1:u5+7+9:2', '300.00'],
+      [0, 'FLEX', 2, 's1:u5+7+9:1', '600.00'],
+      [1, 'PLUS', 1, 's1:u5+7+9:3', '450.50'],
+      [2, 'PLUS', 1, 's1:u5+7+9:4', '100.00'],
+      [2, 'FLEX', 2, 's1:u5+7+9:5', '900.00'],
+    ]);
+    expect(Object.keys(out.bySliceOffer)).toEqual(['s1:5', 's1:7', 's1:9']);
+    expect(out.bySliceOffer['s1:7'].map((f) => f.offerId)).toEqual(['s1:u5+7+9:3']);
+    expect(out.offers.map((o) => o.sliceIndex)).toEqual([0, 0, 1, 2, 2]);
+    expect(out.offers.map((o) => o.slices.length)).toEqual([1, 1, 1, 1, 1]);
+    expect(out.offers[2].slices[0].segments[0].flightNumber).toBe(
+      bases[1].itineraries[0].segments[0].number
+    );
+  });
+
   it('puts offers of no known base last, priced against their cheapest sibling', () => {
     const envelope = perSliceEnvelope();
     delete envelope.meta;
@@ -1016,6 +1142,216 @@ describe('fromUpsell per slice (oneWayUpselledCombinations)', SLOW, () => {
     expect(out.families.slice(3).map((f) => f.isCurrent)).toEqual([false, false, false]);
     expect(out.bySliceOffer['s1:10']).toHaveLength(3);
     expect(out.bySliceOffer['s1:2']).toEqual([]);
+  });
+});
+
+// ── id scoping (C-3, C-8) ───────────────────────────────────────────────────────────────────────
+
+describe('fromUpsell id scoping across fan-out slices and odd answers', SLOW, () => {
+  /** Fan-out session: both slices answer with wire ids '1'..'n' under their own scope. */
+  const fanout = mergeOneWaySearches([onewayOutFx, onewayInFx], {
+    sessionId: 's1',
+    sessionIds: ['s1-0', 's1-1'],
+  });
+  const fanOut = fanout.sliceOffers[0].find((o) => o.raw.id === '2');
+  const fanIn = fanout.sliceOffers[1].find((o) => o.raw.id === '2');
+  /** A one-slice answer for one base: three brands of the given slice of the fixture. */
+  const sliceAnswer = (itineraryIndex) => ({
+    data: upsellFx.data.map((fo, i) => sliceOf(fo, itineraryIndex, String(i + 1), fo.price.total)),
+    dictionaries: upsellFx.dictionaries,
+  });
+
+  it('never gives two slices that share a wire id the same upsell ids', () => {
+    expect([fanOut.id, fanIn.id]).toEqual(['s1-0:2', 's1-1:2']);
+    const outbound = fromUpsell(sliceAnswer(0), { baseOffers: [fanOut], ctx: CTX });
+    const inbound = fromUpsell(sliceAnswer(1), { baseOffers: [fanIn], ctx: CTX });
+
+    expect(outbound.offers.map((o) => o.id)).toEqual([
+      's1:us1-0:2:1',
+      's1:us1-0:2:2',
+      's1:us1-0:2:3',
+    ]);
+    expect(inbound.offers.map((o) => o.id)).toEqual([
+      's1:us1-1:2:1',
+      's1:us1-1:2:2',
+      's1:us1-1:2:3',
+    ]);
+    const all = [...outbound.offers, ...inbound.offers].map((o) => o.id);
+    expect(new Set(all).size).toBe(6);
+    // Segment ids nest under the offer id, so they differ too.
+    expect(outbound.offers[0].slices[0].segments[0].id).toBe('s1:us1-0:2:1:2');
+    expect(inbound.offers[0].slices[0].segments[0].id).toBe('s1:us1-1:2:1:11');
+    expect(outbound.families.map((f) => f.sliceIndex)).toEqual([0, 0, 0]);
+    expect(inbound.families.map((f) => f.sliceIndex)).toEqual([1, 1, 1]);
+  });
+
+  it('scopes under the slice session when that is the context, or when no context is given', () => {
+    const own = fromUpsell(sliceAnswer(0), { baseOffers: [fanOut], ctx: { sessionId: 's1-0' } });
+    expect(own.offers.map((o) => o.id)).toEqual(['s1-0:u2:1', 's1-0:u2:2', 's1-0:u2:3']);
+
+    // Without ctx.sessionId the session of the SDK base offer is the scope.
+    const bare = fromUpsell(sliceAnswer(1), { baseOffers: [fanIn] });
+    expect(bare.offers.map((o) => o.id)).toEqual(['s1-1:u2:1', 's1-1:u2:2', 's1-1:u2:3']);
+    expect(Object.keys(bare.bySliceOffer)).toEqual(['s1-1:2']);
+  });
+
+  it('keys a combined fan-out offer by the slice offers it was combined from', () => {
+    const combined = combineOffers([fanOut, fanIn], { sessionId: 's1' });
+    // Both parts carry the wire id '2': only the slice ids still tell them apart.
+    expect(combined.raw.map((raw) => raw.id)).toEqual(['2', '2']);
+    expect(combined.slices.map((slice) => slice.id)).toEqual(['s1-0:2:0', 's1-1:2:0']);
+
+    const body = upsellRequest(combined, {
+      payments: [{ brand: 'visa', flightOfferIds: [fanIn.id] }],
+    });
+    expect(body.data.flightOffers.map((o) => o.id)).toEqual(['1', '2']);
+    expect(body.data.payments).toEqual([{ brand: 'VISA', flightOfferIds: ['2'] }]);
+
+    const out = fromUpsell(perSliceEnvelope(['1', '2']), { baseOffers: [combined], ctx: CTX });
+    expect(Object.keys(out.bySliceOffer)).toEqual(['s1-0:2', 's1-1:2']);
+    expect(out.bySliceOffer['s1-0:2'].map((f) => [f.sliceIndex, f.code])).toEqual([
+      [0, 'ECOVALUE'],
+      [0, 'ECOCLASSIC'],
+      [0, 'ECOFLEX'],
+    ]);
+    expect(out.bySliceOffer['s1-1:2'].map((f) => [f.sliceIndex, f.priceDelta.amount])).toEqual([
+      [1, '0.00'],
+      [1, '3570.31'],
+      [1, '9570.31'],
+    ]);
+  });
+
+  it('does not let an Offer without a raw FlightOffer shift the request positions', () => {
+    // toUpsellRequest cannot send it, so the body holds the two others as '1' and '2'.
+    const foreign = { id: 'other:99', slices: [], passengers: [] };
+    expect(upsellRequest([foreign, fanOut, fanIn]).data.flightOffers.map((o) => o.id)).toEqual([
+      '1',
+      '2',
+    ]);
+    const out = fromUpsell(perSliceEnvelope(['1', '2']), {
+      baseOffers: [foreign, fanOut, fanIn],
+      ctx: CTX,
+    });
+
+    expect(Object.keys(out.bySliceOffer)).toEqual(['other:99', 's1-0:2', 's1-1:2']);
+    expect(out.bySliceOffer['other:99']).toEqual([]);
+    expect(out.bySliceOffer['s1-0:2'].map((f) => f.priceDelta.amount)).toEqual([
+      '0.00',
+      '3412.15',
+      '8412.15',
+    ]);
+    expect(out.bySliceOffer['s1-1:2'].map((f) => f.priceDelta.amount)).toEqual([
+      '0.00',
+      '3570.31',
+      '9570.31',
+    ]);
+    // The offer that was not sent is no part of the upsell scope either.
+    expect(out.offers[0].id).toBe('s1:us1-0:2+s1-1:2:1');
+    // Values that are no offer at all are ignored.
+    expect(
+      Object.keys(fromUpsell({ data: [] }, { baseOffers: [null, {}, 'x', 7] }).bySliceOffer)
+    ).toEqual([]);
+  });
+
+  it('lets the flights decide whether flightOfferId is a wire id or a request position', () => {
+    // Unique wire ids '2' and '1': sent as they are, yet both readings of the meta name a base.
+    const first = { ...copy(OUT_10), id: '2' };
+    const second = { ...copy(IN_13), id: '1' };
+    expect(upsellRequest([first, second]).data.flightOffers.map((o) => o.id)).toEqual(['2', '1']);
+    const answer = (flightOfferIds) => perSliceEnvelope(flightOfferIds);
+
+    // Amadeus answers with the wire ids: '2' is the outbound base.
+    const byWireId = fromUpsell(answer(['2', '1']), { baseOffers: [first, second], ctx: CTX });
+    expect(byWireId.bySliceOffer['s1:2'].map((f) => [f.offerId, f.priceDelta.amount])).toEqual([
+      ['s1:u2+1:1', '0.00'],
+      ['s1:u2+1:2', '3412.15'],
+      ['s1:u2+1:3', '8412.15'],
+    ]);
+    expect(byWireId.bySliceOffer['s1:1'].map((f) => f.offerId)).toEqual([
+      's1:u2+1:4',
+      's1:u2+1:5',
+      's1:u2+1:6',
+    ]);
+
+    // A facade that numbers the request itself answers '1' for the first offer: same result.
+    const byPosition = fromUpsell(answer(['1', '2']), { baseOffers: [first, second], ctx: CTX });
+    expect(byPosition.families).toEqual(byWireId.families);
+    expect(byPosition.bySliceOffer['s1:2'].map((f) => f.sliceIndex)).toEqual([0, 0, 0]);
+  });
+
+  it('keeps upsold ids unique when wire ids are missing or repeat (C-35)', () => {
+    const repeated = copy(upsellFx);
+    repeated.data[1].id = '1';
+    delete repeated.data[2].id;
+    const before = snapshot(repeated);
+    const out = fromUpsell(repeated, { baseOffers: [BASE], ctx: CTX });
+
+    expect(out.offers.map((o) => o.id)).toEqual(['s1:u2:1', 's1:u2:1#2', 's1:u2:#3']);
+    expect(out.families.map((f) => [f.code, f.offerId])).toEqual([
+      ['ECOVALUE', 's1:u2:1'],
+      ['ECOCLASSIC', 's1:u2:1#2'],
+      ['ECOFLEX', 's1:u2:#3'],
+    ]);
+    expect(Object.keys(out.families[1].brandedFareBySegment)).toEqual([
+      's1:u2:1#2:2',
+      's1:u2:1#2:11',
+    ]);
+    // The wire payload is the untouched FlightOffer, whatever id the SDK gave it.
+    out.offers.forEach((offer, i) => expect(offer.raw).toBe(repeated.data[i]));
+    expect(out.offers[2].raw).not.toHaveProperty('id');
+    expect(snapshot(repeated)).toBe(before);
+  });
+
+  it('gives the offers the tier of their family and accepts frozen input', () => {
+    const envelope = deepFreeze(copy(upsellFx));
+    const base = deepFreeze(copy(BASE));
+    const out = fromUpsell(envelope, { baseOffers: [base], ctx: CTX });
+
+    expect(out.offers.map((o) => [o.fareFamily.code, o.fareFamily.tier])).toEqual([
+      ['ECOVALUE', 1],
+      ['ECOCLASSIC', 2],
+      ['ECOFLEX', 3],
+    ]);
+    out.offers.forEach((offer, i) => {
+      expect(offer.fareFamily.offerId).toBe(out.families[i].offerId);
+      expect(offer.fareFamily.tier).toBe(out.families[i].tier);
+    });
+    // Frozen input: any write to the envelope or the base would have thrown.
+    expect(toUpsellRequest(base).data.flightOffers[0]).toEqual(base);
+  });
+});
+
+describe('toUpsellRequest payments against the offers of the body', SLOW, () => {
+  it('keeps only the offers of the request and skips a payment that pays none of them', () => {
+    const body = upsellRequest([OUT_10, IN_13], {
+      payments: [
+        { brand: 'visa', flightOfferIds: ['13', 's1:10', '13', 'gone', 99] },
+        { brand: 'amex', flightOfferIds: ['7', '8', '9', '10', '11', '12', '14'] },
+        { brand: 'maestro', flightOfferIds: ['s1:77'] },
+        { brand: 'diners', flightOfferIds: [] },
+      ],
+    });
+
+    expect(body.data.payments).toEqual([
+      { brand: 'VISA', flightOfferIds: ['13', '10'] },
+      { brand: 'AMERICAN_EXPRESS', flightOfferIds: ['10'] },
+      { brand: 'DINERS', flightOfferIds: ['10', '13'] },
+    ]);
+    for (const payment of body.data.payments) {
+      expectValid(UPSELL, 'Payment', payment);
+      expect(payment.flightOfferIds.length).toBeLessThanOrEqual(body.data.flightOffers.length);
+    }
+  });
+
+  it('sends the first six digits of a card number only', () => {
+    const body = upsellRequest(BASE, {
+      payments: [{ brand: 'mastercard', bin: '5555 5555 5555 4444' }],
+    });
+
+    expect(body.data.payments).toEqual([
+      { brand: 'MASTERCARD', binNumber: 555555, flightOfferIds: ['2'] },
+    ]);
+    expect(JSON.stringify(body.data.payments)).not.toContain('4444');
   });
 });
 

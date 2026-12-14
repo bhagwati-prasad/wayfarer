@@ -14,6 +14,7 @@ import * as availabilityModule from '../../src/adapters/amadeus/availability.js'
 import { fromSearchResponse } from '../../src/adapters/amadeus/search.js';
 import { combineOffers } from '../../src/adapters/amadeus/pricing.js';
 import { OfferUnavailableError, ValidationError } from '../../src/errors/index.js';
+import { deepFreeze } from '../../src/utils/object.js';
 import { expectValid } from '../helpers/swagger.js';
 
 const AVAILABILITY = 'FlightAvailabilitiesSearch';
@@ -29,8 +30,9 @@ const load = (name) => JSON.parse(readFileSync(resolve(FIXTURES, name), 'utf8'))
 const availabilityFx = load('availability.json');
 const onewayOutFx = load('search-oneway-out.json');
 const roundtripFx = load('search-roundtrip.json');
+const multicityFx = load('search-multicity.json');
 
-/** DEL → BOM on 2026-11-20 for 2 adults, 1 child and 1 lap infant (3 seated). */
+/** DEL → BOM on the fixtures' travel day for 2 adults, 1 child and 1 lap infant (3 seated). */
 const offerOf = (id) => onewayOutFx.data.find((o) => o.id === id);
 const INDIGO_R = offerOf('1'); // 6E2134 06:10, class R → 2 seats in the fixture
 const AIR_INDIA_U = offerOf('2'); // AI865 07:00, class U → 3 seats
@@ -39,6 +41,11 @@ const INDIGO_STOP_R = offerOf('4'); // 6E6011 14:20 (technical stop JAI), class 
 const EXPRESS_Q = offerOf('5'); // IX1135 21:30: not in the availability fixture
 const SPICEJET_S = offerOf('7'); // SG8701 05:45: segment closed NOT_AVAILABLE
 const ROUNDTRIP_2 = roundtripFx.data.find((o) => o.id === '2'); // AI865 out, AI864 back
+
+/** The fixtures own the calendar: the travel days are read from them, never written out here. */
+const DAY = AIR_INDIA_U.itineraries[0].segments[0].departure.at.slice(0, 10);
+const BACK_DAY = ROUNDTRIP_2.itineraries[1].segments[0].departure.at.slice(0, 10);
+const NEXT_DAY = new Date(Date.parse(`${DAY}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 
 const TRAVELERS = [
   { id: '1', travelerType: 'ADULT' },
@@ -148,6 +155,15 @@ describe('adapters/amadeus/availability exports', () => {
       expectValid(AVAILABILITY, 'FlightAvailability', rfc(availability));
     }
   });
+
+  it('works on fixtures that describe one travel day (the tests read the dates from them)', () => {
+    expect(DAY).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(BACK_DAY > DAY).toBe(true);
+    expect(NEXT_DAY > DAY).toBe(true);
+    // The availability answer and the round trip's outbound are for the day of the one-way search.
+    expect(availabilityFx.data[1].segments[0].departure.at).toBe(`${DAY}T07:00:00`);
+    expect(ROUNDTRIP_2.itineraries[0].segments[0].departure.at).toBe(`${DAY}T07:00:00`);
+  });
 });
 
 // ── toAvailabilityRequest ───────────────────────────────────────────────────────────────────────
@@ -163,7 +179,7 @@ describe('toAvailabilityRequest from an offer', SLOW, () => {
           id: '1',
           originLocationCode: 'DEL',
           destinationLocationCode: 'BOM',
-          departureDateTime: { date: '2026-11-20', time: '07:00:00' },
+          departureDateTime: { date: DAY, time: '07:00:00' },
         },
       ],
       travelers: TRAVELERS,
@@ -200,7 +216,7 @@ describe('toAvailabilityRequest from an offer', SLOW, () => {
         id: '1',
         originLocationCode: 'DEL',
         destinationLocationCode: 'BOM',
-        departureDateTime: { date: '2026-11-20', time: '09:40:00' },
+        departureDateTime: { date: DAY, time: '09:40:00' },
       },
     ]);
     expect(body.searchCriteria).toEqual({
@@ -218,13 +234,13 @@ describe('toAvailabilityRequest from an offer', SLOW, () => {
         id: '1',
         originLocationCode: 'DEL',
         destinationLocationCode: 'BOM',
-        departureDateTime: { date: '2026-11-20', time: '07:00:00' },
+        departureDateTime: { date: DAY, time: '07:00:00' },
       },
       {
         id: '2',
         originLocationCode: 'BOM',
         destinationLocationCode: 'DEL',
-        departureDateTime: { date: '2026-11-27', time: '18:00:00' },
+        departureDateTime: { date: BACK_DAY, time: '18:00:00' },
       },
     ]);
     expect(body.travelers).toEqual(TRAVELERS);
@@ -248,7 +264,7 @@ describe('toAvailabilityRequest from an offer', SLOW, () => {
     const zoned = fromSearchResponse(onewayOutFx, { sessionId: 's1', places: PLACES }).offers[2];
     const withoutRaw = omitRaw(zoned);
 
-    expect(zoned.slices[0].segments[0].departureAt).toBe('2026-11-20T09:40:00+05:30');
+    expect(zoned.slices[0].segments[0].departureAt).toBe(`${DAY}T09:40:00+05:30`);
     expect(availabilityRequest(local)).toEqual(expected);
     expect(availabilityRequest(zoned)).toEqual(expected);
     // Without the raw FlightOffer the slices and passenger groups are read instead.
@@ -275,7 +291,7 @@ describe('toAvailabilityRequest from an offer', SLOW, () => {
       { id: '9', travelerType: 'YOUNG' },
     ]);
     expect(body.originDestinations[0].departureDateTime).toEqual({
-      date: '2026-11-20',
+      date: DAY,
       time: '07:00:00',
     });
     expect(body.searchCriteria.class).toBe('U');
@@ -319,8 +335,8 @@ describe('toAvailabilityRequest from an offer', SLOW, () => {
     expect(
       body.originDestinations.map((od) => [od.id, od.originLocationCode, od.departureDateTime])
     ).toEqual([
-      ['1', 'DEL', { date: '2026-11-20', time: '07:00:00' }],
-      ['2', 'BOM', { date: '2026-11-27', time: '18:00:00' }],
+      ['1', 'DEL', { date: DAY, time: '07:00:00' }],
+      ['2', 'BOM', { date: BACK_DAY, time: '18:00:00' }],
     ]);
     expect(body.travelers).toEqual(TRAVELERS);
     expect(body.searchCriteria.class).toBe('U');
@@ -374,8 +390,8 @@ describe('toAvailabilityRequest from search params', SLOW, () => {
   const PARAMS = {
     tripType: 'round_trip',
     slices: [
-      { origin: 'del', destination: 'BOM', date: '2026-11-20', timeWindow: { from: '6:00' } },
-      { origin: 'BOM', destination: 'DEL', date: '2026-11-27T00:00:00.000Z' },
+      { origin: 'del', destination: 'BOM', date: DAY, timeWindow: { from: '6:00' } },
+      { origin: 'BOM', destination: 'DEL', date: `${BACK_DAY}T00:00:00.000Z` },
     ],
     passengers: { adults: 2, children: 1, infants: 1, infantsSeated: 1, youth: 1, seniors: 1 },
     cabin: 'premium_economy',
@@ -396,7 +412,7 @@ describe('toAvailabilityRequest from search params', SLOW, () => {
           id: '1',
           originLocationCode: 'DEL',
           destinationLocationCode: 'BOM',
-          departureDateTime: { date: '2026-11-20', time: '06:00:00' },
+          departureDateTime: { date: DAY, time: '06:00:00' },
           includedConnectionPoints: ['AMD'],
           excludedConnectionPoints: ['JAI', 'HYD', 'BLR'],
         },
@@ -404,7 +420,7 @@ describe('toAvailabilityRequest from search params', SLOW, () => {
           id: '2',
           originLocationCode: 'BOM',
           destinationLocationCode: 'DEL',
-          departureDateTime: { date: '2026-11-27' },
+          departureDateTime: { date: BACK_DAY },
           includedConnectionPoints: ['AMD'],
           excludedConnectionPoints: ['JAI', 'HYD', 'BLR'],
         },
@@ -439,7 +455,7 @@ describe('toAvailabilityRequest from search params', SLOW, () => {
     const body = availabilityRequest(
       {
         tripType: 'one_way',
-        slices: [{ origin: 'DEL', destination: 'BOM', date: '2026-11-20' }],
+        slices: [{ origin: 'DEL', destination: 'BOM', date: DAY }],
         passengers: { adults: 1, children: 0, infants: 0 },
         directOnly: true,
       },
@@ -452,7 +468,7 @@ describe('toAvailabilityRequest from search params', SLOW, () => {
           id: '1',
           originLocationCode: 'DEL',
           destinationLocationCode: 'BOM',
-          departureDateTime: { date: '2026-11-20' },
+          departureDateTime: { date: DAY },
         },
       ],
       travelers: [{ id: '1', travelerType: 'ADULT' }],
@@ -472,7 +488,7 @@ describe('toAvailabilityRequest from search params', SLOW, () => {
           {
             origin: 'DELHI',
             destination: 'BOM',
-            date: '2026-11-20',
+            date: DAY,
             timeWindow: { from: '25:00' },
           },
           { origin: 'BOM', destination: '', date: 'soon' },
@@ -503,7 +519,7 @@ describe('toAvailabilityRequest from search params', SLOW, () => {
       }
       return [];
     };
-    const slice = { origin: 'DEL', destination: 'BOM', date: '2026-11-20' };
+    const slice = { origin: 'DEL', destination: 'BOM', date: DAY };
 
     expect(issuesOf(undefined)).toEqual([
       ['slices', 'required'],
@@ -624,6 +640,50 @@ describe('readAvailabilityClasses / readBookableSeats', () => {
     }
   });
 
+  it('reads the example spelling of the allotment and looks past a null under the schema key', () => {
+    const allotment = { mode: 'FREE', tourReference: 'HOLIDAY_TOUR', remainingSeats: '4' };
+    const example = {
+      availabilityClasses: null,
+      classAvailabilities: [
+        { availabilty: '9', class: 'C', allotmentDetails: allotment },
+        { numberOfBookableSeats: null, availabilty: '3', class: 'D' },
+        {
+          availabilty: '2',
+          class: 'E',
+          tourAllotment: { mode: 'FORCED' },
+          allotmentDetails: allotment,
+        },
+      ],
+    };
+    const classes = readAvailabilityClasses(example);
+
+    expect(classes.map(omitRaw)).toEqual([
+      { class: 'C', seats: 9, available: true, tourAllotment: allotment },
+      { class: 'D', seats: 3, available: true },
+      { class: 'E', seats: 2, available: true, tourAllotment: { mode: 'FORCED' } },
+    ]);
+    expect(classes[0].tourAllotment).toBe(allotment);
+    // An empty list under the schema key does not hide the example spelling either.
+    expect(
+      readAvailabilityClasses({
+        availabilityClasses: [],
+        classAvailabilities: [{ availabilty: '5', class: 'M' }],
+      }).map((c) => [c.class, c.seats])
+    ).toEqual([['M', 5]]);
+  });
+
+  it('takes only plain decimals for a seat count', () => {
+    for (const odd of ['0x10', '1e1', '+4', '-1', ' ', 'Infinity', 'NaN', true, [], {}, NaN]) {
+      expect(readBookableSeats({ numberOfBookableSeats: odd })).toBeUndefined();
+    }
+    expect(readBookableSeats({ numberOfBookableSeats: ' 4 ' })).toBe(4);
+    expect(readBookableSeats({ numberOfBookableSeats: '4.0' })).toBe(4);
+    expect(readBookableSeats({ numberOfBookableSeats: 0 })).toBe(0);
+    // A value that is no count under the schema key does not hide the example spelling.
+    expect(readBookableSeats({ numberOfBookableSeats: null, availabilty: '7' })).toBe(7);
+    expect(readBookableSeats({ numberOfBookableSeats: '0x10', availability: 5 })).toBe(5);
+  });
+
   it('reads seat counts as whole numbers from either spelling', () => {
     expect(readBookableSeats({ numberOfBookableSeats: 9 })).toBe(9);
     expect(readBookableSeats({ numberOfBookableSeats: '4' })).toBe(4);
@@ -694,7 +754,7 @@ describe('matchSegments', () => {
   it('compares local times to the minute and flight numbers without leading zeros', () => {
     const variant = withSegment('865', (segment) => {
       segment.number = '0865';
-      segment.departure.at = '2026-11-20T07:00:30';
+      segment.departure.at = `${DAY}T07:00:30`;
       segment.carrierCode = 'ai';
     });
 
@@ -703,12 +763,12 @@ describe('matchSegments', () => {
 
   it('reports a flight that now leaves at another time, and one that is gone', () => {
     const moved = withSegment('865', (segment) => {
-      segment.departure.at = '2026-11-20T08:15:00';
+      segment.departure.at = `${DAY}T08:15:00`;
     });
     const [rescheduled] = matchSegments(AIR_INDIA_U, moved);
 
     expect(rescheduled.matched).toBe(false);
-    expect(rescheduled.rescheduledTo).toBe('2026-11-20T08:15:00');
+    expect(rescheduled.rescheduledTo).toBe(`${DAY}T08:15:00`);
     expect(rescheduled).not.toHaveProperty('segment');
 
     const [gone] = matchSegments(EXPRESS_Q, availabilityFx);
@@ -722,7 +782,7 @@ describe('matchSegments', () => {
 
     // Another day is another flight, not a reschedule.
     const nextDay = withSegment('865', (segment) => {
-      segment.departure.at = '2026-11-21T07:00:00';
+      segment.departure.at = `${NEXT_DAY}T07:00:00`;
     });
     expect(matchSegments(AIR_INDIA_U, nextDay)[0]).not.toHaveProperty('rescheduledTo');
   });
@@ -916,7 +976,7 @@ describe('fromAvailability for a given offer', () => {
     ]);
 
     const moved = withSegment('865', (segment) => {
-      segment.departure.at = '2026-11-20T08:15:00';
+      segment.departure.at = `${DAY}T08:15:00`;
     });
     expect(fromAvailability(moved, { offer: AIR_INDIA_U })).toMatchObject({
       available: false,
@@ -1117,8 +1177,8 @@ describe('fromAvailability as unpriced slice offers', () => {
     const direct = offers[1].slices[0];
     expect(direct).toMatchObject({
       id: 'a1:2:0',
-      departureAt: '2026-11-20T07:00:00',
-      arrivalAt: '2026-11-20T09:15:00',
+      departureAt: `${DAY}T07:00:00`,
+      arrivalAt: `${DAY}T09:15:00`,
       durationMinutes: 135,
       stops: 0,
       dayChange: 0,
@@ -1134,8 +1194,8 @@ describe('fromAvailability as unpriced slice offers', () => {
       marketingCarrier: { code: 'AI', name: 'AIR INDIA' },
       operatingCarrier: { code: 'AI', name: 'AIR INDIA' },
       aircraft: { code: '321', name: 'AIRBUS A321' },
-      departureAt: '2026-11-20T07:00:00',
-      arrivalAt: '2026-11-20T09:15:00',
+      departureAt: `${DAY}T07:00:00`,
+      arrivalAt: `${DAY}T09:15:00`,
       durationMinutes: 135,
       terminals: { from: '3', to: '2' },
       localTimeOnly: true,
@@ -1165,8 +1225,8 @@ describe('fromAvailability as unpriced slice offers', () => {
     expect(withStop.stops).toBe(0);
     expect(withStop.segments[0].technicalStops).toHaveLength(1);
     expect(withStop.segments[0].technicalStops[0]).toMatchObject({
-      arrivalAt: '2026-11-20T15:15:00',
-      departureAt: '2026-11-20T16:00:00',
+      arrivalAt: `${DAY}T15:15:00`,
+      departureAt: `${DAY}T16:00:00`,
       durationMinutes: 45,
     });
     expect(withStop.segments[0].technicalStops[0].airport.code).toBe('JAI');
@@ -1221,13 +1281,13 @@ describe('fromAvailability as unpriced slice offers', () => {
       tz: 'Asia/Kolkata',
     });
     expect(slice.destination.name).toBe('Chhatrapati Shivaji Maharaj International');
-    expect(slice.departureAt).toBe('2026-11-20T09:40:00+05:30');
-    expect(slice.arrivalAt).toBe('2026-11-20T13:55:00+05:30');
+    expect(slice.departureAt).toBe(`${DAY}T09:40:00+05:30`);
+    expect(slice.arrivalAt).toBe(`${DAY}T13:55:00+05:30`);
     expect(slice.segments[1].origin.name).toBe('Ahmedabad');
     expect(slice.segments[0]).not.toHaveProperty('localTimeOnly');
     expect(slice.layovers[0].durationMinutes).toBe(75);
     expect(hydrated[3].slices[0].segments[0].technicalStops[0]).toMatchObject({
-      arrivalAt: '2026-11-20T15:15:00+05:30',
+      arrivalAt: `${DAY}T15:15:00+05:30`,
     });
     expect(hydrated[3].slices[0].segments[0].technicalStops[0].airport.name).toBe('Jaipur');
     expect(hydrated[0].expiresAt).toBe('2026-10-01T10:20:00Z');
@@ -1273,5 +1333,409 @@ describe('fromAvailability as unpriced slice offers', () => {
       expect(fromAvailability(empty, {})).toEqual([]);
       expect(fromAvailability(empty, { offer: null })).toEqual([]);
     }
+  });
+});
+
+// ── hardening ───────────────────────────────────────────────────────────────────────────────────
+
+describe('toAvailabilityRequest hardening', () => {
+  const slice = { origin: 'DEL', destination: 'BOM', date: DAY };
+  const issuesOf = (input, options) => {
+    try {
+      toAvailabilityRequest(input, options);
+    } catch (e) {
+      expect(e).toBeInstanceOf(ValidationError);
+      return e.issues.map((i) => [i.path, i.code]);
+    }
+    return [];
+  };
+
+  it('rejects absurd passenger counts without ever building them', () => {
+    // Without a cap these would allocate one traveler per passenger and never come back.
+    expect(issuesOf({ slices: [slice], passengers: { adults: 1e12 } })).toEqual([
+      ['passengers', 'too_many'],
+    ]);
+    expect(issuesOf({ slices: [slice], passengers: { adults: 1e12, infants: 1e12 } })).toEqual([
+      ['passengers', 'too_many'],
+    ]);
+    expect(issuesOf({ slices: [slice], passengers: { adults: 1, infants: 1e12 } })).toEqual([
+      ['passengers.infants', 'infants_exceed_adults'],
+    ]);
+    expect(issuesOf({ slices: [slice], passengers: { adults: '1e12', children: 2.9 } })).toEqual([
+      ['passengers', 'too_many'],
+    ]);
+
+    const sdk = omitRaw(fromSearchResponse(onewayOutFx, { sessionId: 's1' }).offers[1]);
+    expect(issuesOf({ ...sdk, passengers: [{ type: 'ADT', count: 1e12 }] })).toEqual([
+      ['passengers', 'too_many'],
+    ]);
+    expect(issuesOf({ ...sdk, passengers: [{ type: 'ADT', count: 18 }] })).toEqual([]);
+    expect(
+      toAvailabilityRequest({ ...sdk, passengers: [{ type: 'ADT', count: 18 }] }).travelers
+    ).toHaveLength(18);
+  });
+
+  it('checks the calendar date and the clock of the first departure of an offer', () => {
+    const at = (value) => {
+      const offer = copy(AIR_INDIA_U);
+      offer.itineraries[0].segments[0].departure.at = value;
+      return offer;
+    };
+
+    expect(issuesOf(at('2027-02-30T07:00:00'))).toEqual([['slices[0].date', 'invalid_date']]);
+    expect(issuesOf(at('2027-13-01T07:00:00'))).toEqual([['slices[0].date', 'invalid_date']]);
+    expect(issuesOf(at('tomorrow'))).toEqual([['slices[0].date', 'invalid_date']]);
+    // A time that is no clock time is not sent; the date alone still makes a valid query.
+    expect(
+      toAvailabilityRequest(at(`${DAY}T27:99:00`)).originDestinations[0].departureDateTime
+    ).toEqual({ date: DAY });
+    expect(toAvailabilityRequest(at(DAY)).originDestinations[0].departureDateTime).toEqual({
+      date: DAY,
+    });
+    // An offset or a `Z` never moves the wall clock (C-1): the string already reads in airport time.
+    for (const suffix of ['+05:30', '-08:00', 'Z', '.000']) {
+      expect(
+        toAvailabilityRequest(at(`${DAY}T23:30:00${suffix}`)).originDestinations[0]
+          .departureDateTime
+      ).toEqual({ date: DAY, time: '23:30:00' });
+    }
+  });
+
+  it('reports an unknown cabin instead of sending it and accepts loose spellings', () => {
+    const query = (cabin) =>
+      toAvailabilityRequest({ slices: [slice], passengers: { adults: 1 }, cabin }).searchCriteria;
+
+    expect(issuesOf({ slices: [slice], passengers: { adults: 1 }, cabin: 'suite' })).toEqual([
+      ['cabin', 'invalid_cabin'],
+    ]);
+    expect(issuesOf({ slices: [slice], passengers: { adults: 1 }, cabin: 7 })).toEqual([
+      ['cabin', 'invalid_cabin'],
+    ]);
+    for (const cabin of ['premium_economy', 'Premium Economy', 'PREMIUM-ECONOMY']) {
+      expect(query(cabin).flightFilters.cabinRestrictions).toEqual([
+        { cabin: 'PREMIUM_ECONOMY', originDestinationIds: ['1'] },
+      ]);
+    }
+    expect(query('FIRST').flightFilters.cabinRestrictions[0].cabin).toBe('FIRST');
+    for (const none of [undefined, null, ''])
+      expect(query(none)).toEqual({ includeClosedContent: true });
+  });
+
+  it('ties lap infants to ADULT travelers before the other adult fares', () => {
+    const family = copy(AIR_INDIA_U);
+    const [adult, , , infant] = family.travelerPricings;
+    delete infant.associatedAdultId;
+    family.travelerPricings = [
+      { ...adult, travelerId: '1', travelerType: 'SENIOR' },
+      { ...adult, travelerId: '2', travelerType: 'YOUNG' },
+      { ...adult, travelerId: '3', travelerType: 'ADULT' },
+      { ...infant, travelerId: '4' },
+      { ...infant, travelerId: '5' },
+    ];
+
+    expect(toAvailabilityRequest(family).travelers).toEqual([
+      { id: '1', travelerType: 'SENIOR' },
+      { id: '2', travelerType: 'YOUNG' },
+      { id: '3', travelerType: 'ADULT' },
+      { id: '4', travelerType: 'HELD_INFANT', associatedAdultId: '3' },
+      { id: '5', travelerType: 'HELD_INFANT', associatedAdultId: '1' },
+    ]);
+  });
+
+  it('names a content source this API does not serve on the non-enumerable meta', () => {
+    const ndc = toAvailabilityRequest({ ...AIR_INDIA_U, source: 'NDC' }, { sources: ['GDS'] });
+
+    expect(ndc.sources).toEqual(['GDS']);
+    expect(ndc.meta).toEqual({
+      method: 'POST',
+      headers: { 'X-HTTP-Method-Override': 'GET' },
+      uncoveredSource: 'NDC',
+    });
+    expect(Object.isFrozen(ndc.meta)).toBe(true);
+    expect(JSON.parse(JSON.stringify(ndc))).not.toHaveProperty('meta');
+    for (const source of ['GDS', 'LTC', 'PYTON', 'EAC', 'gds', undefined]) {
+      expect(toAvailabilityRequest({ ...AIR_INDIA_U, source }).meta).not.toHaveProperty(
+        'uncoveredSource'
+      );
+    }
+    expect(
+      toAvailabilityRequest({ slices: [slice], passengers: { adults: 1 }, sources: ['NDC'] }).meta
+    ).not.toHaveProperty('uncoveredSource');
+  });
+
+  it('accepts frozen input', () => {
+    const offer = deepFreeze(copy(ROUNDTRIP_2));
+    const params = deepFreeze({
+      slices: [{ ...slice, timeWindow: { from: '06:00' } }],
+      passengers: { adults: 2, infants: 1 },
+      airlines: { include: ['AI'] },
+      via: { include: ['AMD'] },
+    });
+
+    expect(toAvailabilityRequest(offer).originDestinations).toHaveLength(2);
+    expect(toAvailabilityRequest(params).travelers).toHaveLength(3);
+    expect(matchSegments(offer, deepFreeze(copy(availabilityFx)))).toHaveLength(2);
+  });
+});
+
+// ── static fallback (§2.3) ──────────────────────────────────────────────────────────────────────
+
+describe('more than two slices (multi-city)', SLOW, () => {
+  const offer = multicityFx.data.find((o) => o.itineraries.length === 3);
+  const classOf = (segmentId) =>
+    offer.travelerPricings[0].fareDetailsBySegment.find((d) => d.segmentId === segmentId).class;
+  /** An answer made of the offer's own flights, one availability per slice, `seats(i)` in its class. */
+  const answerWith = (seats) => ({
+    data: offer.itineraries.map((itinerary, i) => ({
+      type: 'flight-availability',
+      id: String(i + 1),
+      originDestinationId: String(i + 1),
+      source: 'GDS',
+      segments: itinerary.segments.map((segment) => ({
+        ...copy(segment),
+        availabilityClasses: [{ class: classOf(segment.id), numberOfBookableSeats: seats(i) }],
+      })),
+    })),
+  });
+
+  it('builds one origin-destination per slice, in order, from each first departure', () => {
+    const body = availabilityRequest(offer);
+
+    expect(body.originDestinations).toEqual(
+      offer.itineraries.map((itinerary, i) => ({
+        id: String(i + 1),
+        originLocationCode: itinerary.segments[0].departure.iataCode,
+        destinationLocationCode: itinerary.segments.at(-1).arrival.iataCode,
+        departureDateTime: {
+          date: itinerary.segments[0].departure.at.slice(0, 10),
+          time: itinerary.segments[0].departure.at.slice(11, 19),
+        },
+      }))
+    );
+    expect(body.originDestinations.map((od) => od.id)).toEqual(['1', '2', '3']);
+  });
+
+  it('judges every slice and takes the smallest count, whatever the order of the answer', () => {
+    const answer = answerWith((i) => 8 - 2 * i);
+    answer.data.reverse();
+    const result = fromAvailability(answer, { offer });
+
+    expect(result.classes.map((c) => [c.sliceIndex, c.matched, c.available, c.seats])).toEqual([
+      [0, true, true, 8],
+      [1, true, true, 6],
+      [2, true, true, 4],
+    ]);
+    expect(result).toMatchObject({ available: true, seatsLeft: 4, bookableSeats: 4 });
+    expect(matchSegments(offer, answer).map((m) => m.availability.originDestinationId)).toEqual([
+      '1',
+      '2',
+      '3',
+    ]);
+
+    // One closed slice is enough to lose the offer; the others stay matched.
+    answer.data.find((a) => a.originDestinationId === '3').segments[0].closedStatus = 'DEPARTED';
+    const closed = fromAvailability(answer, { offer });
+    expect(closed).toMatchObject({ available: false, reason: 'withdrawn' });
+    expect(closed.seatsLeft).toBeUndefined();
+    expect(closed.classes.map((c) => c.available)).toEqual([true, true, false]);
+
+    // Unpriced offers of the same answer carry the slice they answer.
+    expect(fromAvailability(answer).map((o) => o.sliceIndex)).toEqual([2, 1, 0]);
+  });
+});
+
+describe('fromAvailability static fallback', () => {
+  /** AI865 for 2 adults + 1 child + 1 lap infant (3 seated), with the static count stated. */
+  const withSeats = (seats, extra = {}) => {
+    const offer = { ...copy(AIR_INDIA_U), ...extra };
+    if (seats === undefined) delete offer.numberOfBookableSeats;
+    else offer.numberOfBookableSeats = seats;
+    return offer;
+  };
+
+  it('answers an NDC offer from its own numberOfBookableSeats, never from GDS inventory', () => {
+    const ndc = withSeats(4, { source: 'NDC' });
+    const result = fromAvailability(availabilityFx, { offer: ndc });
+
+    expect(result).toEqual({
+      available: true,
+      seatsLeft: 4,
+      bookableSeats: 4,
+      classes: [],
+      reason: undefined,
+      static: true,
+      raw: availabilityFx,
+    });
+
+    // The GDS answer says the flight is cancelled / gone: that is not this offer's inventory.
+    const cancelled = withSegment('865', (segment) => {
+      segment.closedStatus = 'CANCELLED';
+    });
+    expect(fromAvailability(cancelled, { offer: ndc })).toMatchObject({
+      available: true,
+      static: true,
+    });
+    expect(fromAvailability({ data: [] }, { offer: ndc })).toMatchObject({
+      available: true,
+      seatsLeft: 4,
+      static: true,
+    });
+    // The same flight as GDS content is judged live.
+    const live = fromAvailability(cancelled, { offer: withSeats(4) });
+    expect(live).toMatchObject({ available: false, reason: 'schedule_changed' });
+    expect(live).not.toHaveProperty('static');
+  });
+
+  it('compares the static count to the seated party and keeps 9 as "9 or more" (C-9)', () => {
+    const scarce = fromAvailability(undefined, { offer: withSeats(2, { source: 'NDC' }) });
+    expect(scarce).toMatchObject({
+      available: false,
+      reason: 'sold_out',
+      seatsLeft: 2,
+      bookableSeats: 2,
+      static: true,
+    });
+
+    const exact = fromAvailability(undefined, { offer: withSeats('3', { source: 'ndc' }) });
+    expect(exact).toMatchObject({ available: true, seatsLeft: 3, bookableSeats: 3 });
+
+    const plenty = fromAvailability(undefined, { offer: withSeats(9, { source: 'NDC' }) });
+    expect(plenty).toMatchObject({ available: true, bookableSeats: 9, static: true });
+    expect(plenty.seatsLeft).toBeUndefined();
+
+    // No count stated: nothing is claimed, and the offer is not withdrawn on no evidence.
+    const silent = fromAvailability(undefined, { offer: withSeats(undefined, { source: 'NDC' }) });
+    expect(silent).toMatchObject({ available: true, classes: [], static: true });
+    expect(silent.seatsLeft).toBeUndefined();
+    expect(silent.reason).toBeUndefined();
+    expect(silent).not.toHaveProperty('bookableSeats');
+  });
+
+  it('is used on request for any offer when no live answer could be had', () => {
+    const offer = withSeats(4);
+
+    // No answer and no request for the fallback: nothing confirms the offer.
+    expect(fromAvailability(undefined, { offer })).toMatchObject({
+      available: false,
+      reason: 'withdrawn',
+    });
+    expect(fromAvailability(undefined, { offer, static: true })).toMatchObject({
+      available: true,
+      seatsLeft: 4,
+      bookableSeats: 4,
+      classes: [],
+      static: true,
+    });
+    // Only `true` asks for it.
+    expect(fromAvailability(availabilityFx, { offer, static: 'yes' })).not.toHaveProperty('static');
+    expect(fromAvailability(availabilityFx, { offer, static: false })).toMatchObject({
+      available: true,
+      seatsLeft: 3,
+    });
+  });
+
+  it('takes the smallest count of a combined offer and the SDK fields of an Offer without raw', () => {
+    const session = fromSearchResponse(roundtripFx, { sessionId: 's1' });
+    const outbound = session.sliceOffers[0].find((o) => o.id === 's1:10');
+    const inbound = session.sliceOffers[1].find((o) => o.id === 's1:13');
+    const combined = combineOffers([outbound, inbound], { sessionId: 's1' });
+    const raws = [
+      { ...combined.raw[0], numberOfBookableSeats: 7 },
+      { ...combined.raw[1], numberOfBookableSeats: 5 },
+    ];
+    expect(
+      fromAvailability(undefined, { offer: { ...combined, raw: raws }, static: true })
+    ).toMatchObject({ available: true, seatsLeft: 5, bookableSeats: 5, static: true });
+
+    const sdk = omitRaw(fromSearchResponse(onewayOutFx, { sessionId: 's1' }).offers[1]);
+    expect(
+      fromAvailability(undefined, {
+        offer: { ...sdk, bookableSeats: 6, seatsLeft: 6 },
+        static: true,
+      })
+    ).toMatchObject({ available: true, seatsLeft: 6, bookableSeats: 6 });
+    const withoutCount = { ...sdk };
+    delete withoutCount.bookableSeats;
+    expect(
+      fromAvailability(undefined, { offer: { ...withoutCount, seatsLeft: 2 }, static: true })
+    ).toMatchObject({ available: false, reason: 'sold_out', seatsLeft: 2 });
+    // One NDC slice is enough: no part of the offer is judged on another source's inventory.
+    const mixed = [raws[0], { ...raws[1], source: 'NDC' }];
+    expect(fromAvailability(availabilityFx, { offer: { ...combined, raw: mixed } })).toMatchObject({
+      available: true,
+      bookableSeats: 5,
+      static: true,
+    });
+    const request = toAvailabilityRequest({
+      ...combined,
+      raw: [{ ...raws[0], source: 'LTC' }, mixed[1]],
+    });
+    expect(request.sources).toEqual(['LTC']);
+    expect(request.meta.uncoveredSource).toBe('NDC');
+    // An SDK offer of NDC content falls back on its own.
+    expect(
+      fromAvailability(availabilityFx, { offer: { ...sdk, source: 'NDC', bookableSeats: 9 } })
+    ).toMatchObject({ available: true, bookableSeats: 9, static: true });
+  });
+
+  it('does not make an offer out of anything else', () => {
+    for (const none of [{}, { slices: [] }, 'x', 7]) {
+      const result = fromAvailability(availabilityFx, { offer: none, static: true });
+      expect(result).toMatchObject({ available: false, reason: 'withdrawn', classes: [] });
+      expect(result).not.toHaveProperty('static');
+    }
+  });
+});
+
+// ── unpriced offers: ids, cabin-matched emissions, immutability ─────────────────────────────────
+
+describe('fromAvailability unpriced offers, odd answers', () => {
+  it('keeps ids unique when an availability id is missing or repeats (C-35)', () => {
+    const odd = copy(availabilityFx);
+    delete odd.data[0].id; // position 1, but '1' is taken below
+    odd.data[1].id = '1';
+    odd.data[2].id = '1';
+    delete odd.data[3].id; // position 4: free
+    const offers = fromAvailability(odd, { ctx: { sessionId: 'a1' } });
+
+    expect(offers.map((o) => o.id)).toEqual(['a1:#1', 'a1:1', 'a1:1#3', 'a1:4', 'a1:5']);
+    expect(new Set(offers.map((o) => o.id)).size).toBe(5);
+    expect(offers[2].slices[0].id).toBe('a1:1#3:0');
+    expect(offers[2].slices[0].segments[0].id).toBe('a1:1#3:3');
+    offers.forEach((offer, i) => expect(offer.raw).toBe(odd.data[i]));
+  });
+
+  it('reads the CO2 figure of the requested cabin, the first one listed without a cabin', () => {
+    const withEmissions = copy(availabilityFx);
+    withEmissions.data[1].segments[0].co2Emissions = [
+      { weight: 90, weightUnit: 'KG', cabin: 'ECONOMY' },
+      { weight: 180, weightUnit: 'KG', cabin: 'BUSINESS' },
+    ];
+    const emissionsOf = (ctx) => {
+      const offer = fromAvailability(withEmissions, { ctx })[1];
+      return [offer.emissionsKg, offer.slices[0].segments[0].emissionsKg];
+    };
+
+    expect(emissionsOf({ cabin: 'business' })).toEqual([180, 180]);
+    expect(emissionsOf({ params: { cabin: 'economy' } })).toEqual([90, 90]);
+    expect(emissionsOf({})).toEqual([90, 90]);
+    // The cabin is still only the requested one, and no fare is invented for it.
+    const [, business] = fromAvailability(withEmissions, { ctx: { cabin: 'business' } });
+    expect(business.slices[0].segments[0].cabin).toBe('business');
+    expect(business.slices[0].segments[0]).not.toHaveProperty('bookingClass');
+    expect(business.slices[0].segments[0]).not.toHaveProperty('fareBasis');
+    expect(business.slices[0]).not.toHaveProperty('fareBrand');
+    expect(fromAvailability(withEmissions)[1].slices[0].segments[0]).not.toHaveProperty('cabin');
+  });
+
+  it('accepts a frozen envelope, in both modes', () => {
+    const envelope = deepFreeze(copy(availabilityFx));
+    const offer = deepFreeze(copy(CONNECTION_S));
+
+    expect(fromAvailability(envelope, { ctx: { sessionId: 'a1', cabin: 'economy' } })).toHaveLength(
+      5
+    );
+    expect(fromAvailability(envelope, { offer })).toMatchObject({ available: true, seatsLeft: 5 });
+    expect(fromAvailability(envelope, { offer, static: true }).static).toBe(true);
   });
 });

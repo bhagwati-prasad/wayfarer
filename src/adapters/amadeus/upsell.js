@@ -12,11 +12,12 @@
  * or partial `Place`s built from `dictionaries.locations` (C‑19, through `search.js#fromFlightOffer`).
  * It must not re‑implement the `FlightOffer` → `Offer` mapping (that is `search.js`) nor decide what an
  * empty upsell means for the UI (the module hides the step). The only error constructed is a
- * `ValidationError` for a request that cannot be built (no offer, more than six).
+ * `ValidationError` for a request that cannot be built (no offer, more than six). Prices are compared
+ * and subtracted as decimal strings (`utils/money`, exact digit arithmetic otherwise), never as floats.
  */
 
 import { ValidationError } from '../../errors/index.js';
-import { compare as compareMoney, subtract as subtractMoney } from '../../utils/money.js';
+import { subtract as subtractMoney } from '../../utils/money.js';
 import { clone } from '../../utils/object.js';
 import {
   AMENITY_TYPE,
@@ -64,7 +65,7 @@ import { fromFlightOffer } from './search.js';
  * @property {ConvertContext} [ctx]  Session id, `dictionaries`, `places` / `tz`, `expiresAt`, `params`
  *   handed to `fromFlightOffer`
  * @property {string} [scope]  Id scope of the upsold offers; defaults to
- *   `scopeId(ctx.sessionId, 'u' + <base wire ids joined by '+'>)` (see `fromUpsell`)
+ *   `scopeId(ctx.sessionId, 'u' + <base offer ids joined by '+'>)` (see `fromUpsell`)
  */
 
 /**
@@ -163,6 +164,29 @@ function rawsOf(entry) {
   return isWireOffer(entry) ? [entry] : [];
 }
 
+/**
+ * SDK ids of the slice offers a combined split‑mode `Offer` was made of, one per raw `FlightOffer`.
+ * The combined offer keeps the slices of its parts, and a slice id is `${offerId}:${index}`, so the id
+ * of each part is read back from the first slice it contributed — the only place the scope of a
+ * fan‑out slice offer survives (C‑8: `s1-0:2` and `s1-1:2` combine into `s1:2+2`). An entry is
+ * `undefined` when the slices do not tell (the caller then scopes the wire id itself).
+ * @param {Record<string, any>} combined
+ * @param {Record<string, any>[]} raws  `combined.raw` filtered to wire offers
+ * @returns {(string|undefined)[]}
+ */
+function sliceOfferIds(combined, raws) {
+  const slices = Array.isArray(combined.slices) ? combined.slices : [];
+  let cursor = 0;
+  return raws.map((raw) => {
+    const sliceId = isObject(slices[cursor]) ? str(slices[cursor].id) : undefined;
+    cursor += objects(raw.itineraries).length;
+    const wire = wireId(raw.id);
+    if (!sliceId || wire === undefined || !sliceId.endsWith(':0')) return undefined;
+    const offerId = sliceId.slice(0, -2);
+    return offerId === wire || offerId.endsWith(`:${wire}`) ? offerId : undefined;
+  });
+}
+
 /** Segments of a raw offer in itinerary order. @returns {Record<string, any>[]} */
 function rawSegments(raw) {
   return objects(raw?.itineraries).flatMap((it) => objects(it.segments));
@@ -186,23 +210,69 @@ function totalOf(raw) {
   return money ? { amount: money.amount, currency: money.currency } : undefined;
 }
 
-/** Three‑way `Money` comparison; numeric fallback when `utils/money` rejects the operands. */
-function compareTotals(a, b) {
-  try {
-    return compareMoney(a, b);
-  } catch {
-    const diff = Number(a.amount) - Number(b.amount);
-    return diff < 0 ? -1 : diff > 0 ? 1 : 0;
-  }
+/**
+ * A plain decimal string (`'32017.54'`, `'6'`, `'-0.5'`) as an exact scaled integer, `undefined` for
+ * anything else. Amounts never go through a float (C‑2).
+ * @param {unknown} text
+ * @returns {{ units: bigint, scale: number }|undefined}
+ */
+function parseDecimal(text) {
+  const m = /^([+-])?(\d*)(?:\.(\d*))?$/.exec(typeof text === 'string' ? text.trim() : '');
+  if (!m) return undefined;
+  const whole = m[2];
+  const fraction = m[3] ?? '';
+  if (whole === '' && fraction === '') return undefined;
+  const units = BigInt(`${whole}${fraction}`);
+  return { units: m[1] === '-' ? -units : units, scale: fraction.length };
 }
 
-/** `a − b`, `undefined` when the figures do not compute (different currencies, verbatim amounts). */
+/** Both decimals as integers of one common scale. @returns {[bigint, bigint, number]} */
+function alignDecimals(x, y) {
+  const scale = Math.max(x.scale, y.scale);
+  return [
+    x.units * 10n ** BigInt(scale - x.scale),
+    y.units * 10n ** BigInt(scale - y.scale),
+    scale,
+  ];
+}
+
+/** Scaled integer back to a decimal string with exactly `scale` fraction digits. */
+function formatDecimal(units, scale) {
+  const digits = (units < 0n ? -units : units).toString().padStart(scale + 1, '0');
+  const sign = units < 0n ? '-' : '';
+  if (scale === 0) return `${sign}${digits}`;
+  return `${sign}${digits.slice(0, digits.length - scale)}.${digits.slice(digits.length - scale)}`;
+}
+
+/**
+ * Three‑way comparison of two grand totals by their exact decimal value (the amounts were normalised
+ * by `toMoney`, so within one currency this is `utils/money#compare`); a figure that is not a decimal
+ * ranks after every figure that is. Across currencies the order is only a stable convention.
+ */
+function compareTotals(a, b) {
+  const x = parseDecimal(a.amount);
+  const y = parseDecimal(b.amount);
+  if (!x || !y) return x ? -1 : y ? 1 : 0;
+  const [p, q] = alignDecimals(x, y);
+  return p < q ? -1 : p > q ? 1 : 0;
+}
+
+/**
+ * `a − b`: through `utils/money` for ISO currencies; for two verbatim figures of the same unknown or
+ * missing currency by exact digit arithmetic (the currency stays as it came, C‑35). `undefined` when
+ * the figures do not compute (different currencies, amounts that are not decimals).
+ */
 function difference(a, b) {
   if (!a || !b) return undefined;
   try {
     return subtractMoney(a, b);
   } catch {
-    return undefined;
+    if (a.currency !== b.currency) return undefined;
+    const x = parseDecimal(a.amount);
+    const y = parseDecimal(b.amount);
+    if (!x || !y) return undefined;
+    const [p, q, scale] = alignDecimals(x, y);
+    return { amount: formatDecimal(p - q, scale), currency: a.currency };
   }
 }
 
@@ -254,7 +324,10 @@ function toBrand(v) {
 
 /**
  * `payments[]` of the body: brand mapped, `binNumber` as the integer the schema declares (first six
- * digits), `flightOfferIds` translated to the ids the offers carry in the body (defaults to all).
+ * digits — never more of the card number), `flightOfferIds` translated to the ids the offers carry in
+ * the body. A payment that names no offer pays them all; ids that are not in the body are left out
+ * (the schema allows one to six ids of the request), and a payment whose named offers are all
+ * elsewhere is skipped.
  * @param {unknown} payments
  * @param {Map<string, string>} aliases  SDK / wire offer id → id in the request body
  * @param {string[]} requestIds
@@ -263,6 +336,7 @@ function toBrand(v) {
 function toPayments(payments, aliases, requestIds) {
   /** @type {Record<string, any>[]} */
   const out = [];
+  const inBody = new Set(requestIds);
   for (const p of objects(payments)) {
     /** @type {Record<string, any>} */
     const entry = {};
@@ -271,14 +345,14 @@ function toPayments(payments, aliases, requestIds) {
     const bin = String(p.binNumber ?? p.bin ?? '').replace(/\D+/g, '');
     if (bin.length >= 6) entry.binNumber = Number(bin.slice(0, 6));
     if (Object.keys(entry).length === 0) continue;
-    const ids = Array.isArray(p.flightOfferIds)
-      ? uniq(
-          p.flightOfferIds
-            .filter((id) => id !== null && id !== undefined && id !== '')
-            .map((id) => aliases.get(String(id)) ?? aliases.get(tail(id)) ?? tail(id))
-        )
-      : requestIds;
-    entry.flightOfferIds = ids.length ? ids : requestIds;
+    const named = (Array.isArray(p.flightOfferIds) ? p.flightOfferIds : []).filter(
+      (id) => id !== null && id !== undefined && id !== ''
+    );
+    const ids = uniq(
+      named.map((id) => aliases.get(String(id)) ?? aliases.get(tail(id)) ?? tail(id))
+    ).filter((id) => inBody.has(id));
+    if (named.length > 0 && ids.length === 0) continue;
+    entry.flightOfferIds = ids.length ? ids : [...requestIds];
     out.push(entry);
     if (out.length === MAX_PAYMENTS) break;
   }
@@ -293,9 +367,11 @@ function toPayments(payments, aliases, requestIds) {
  * deep‑copied and sent with their own ids, so `meta.oneWayUpselledCombinations[].flightOfferId` of the
  * response names them directly; only when offer or segment ids are missing or collide across the body
  * (per‑slice offers of fan‑out searches, C‑3) are they renumbered with `common.renumberOffers` (offers
- * `'1'..'n'` in input order — `fromUpsell` resolves those by position). `payments` (card brand / BIN /
- * offers, at most six) ask for form‑of‑payment fees; their `flightOfferIds` accept SDK or wire ids and
- * default to every offer.
+ * `'1'..'n'` in input order — `fromUpsell` resolves those by position). An entry without a raw
+ * `FlightOffer` (an `Offer` of another provider, a stray value) is not sent — `fromUpsell` gives such a
+ * base no family. `payments` (card brand / BIN / offers, at most six) ask for form‑of‑payment fees;
+ * their `flightOfferIds` accept SDK or wire ids of the offers sent (others are dropped) and default to
+ * every offer.
  * @param {Record<string, any>[]|Record<string, any>|Offer[]|Offer} rawOffers
  * @param {{ payments?: UpsellPaymentInput[] }} [options]
  * @returns {UpsellRequest}
@@ -310,10 +386,11 @@ export function toUpsellRequest(rawOffers, options = {}) {
   const sdkIds = [];
   for (const input of inputs) {
     const raws = rawsOf(input);
-    for (const raw of raws) {
+    const partIds = isObject(input) && Array.isArray(input.raw) ? sliceOfferIds(input, raws) : [];
+    raws.forEach((raw, k) => {
       sources.push(raw);
-      sdkIds.push(raws.length === 1 && raw !== input ? str(input.id) : undefined);
-    }
+      sdkIds.push(partIds[k] ?? (raws.length === 1 && raw !== input ? str(input.id) : undefined));
+    });
   }
   if (sources.length === 0) {
     throw new ValidationError('At least one flight offer is required for an upsell', {
@@ -462,15 +539,20 @@ function brandOf(raw) {
 
 /**
  * @typedef {Object} BaseEntry
- * @property {Record<string, any>} raw  The raw `FlightOffer` that was sent
+ * @property {Record<string, any>} raw  The raw `FlightOffer` that was sent (`{}` when there is none)
+ * @property {boolean} sent  The entry has a raw `FlightOffer`, i.e. `toUpsellRequest` sent it
+ * @property {boolean} sdk  `id` is the id of an SDK `Offer` (given, or read back from a combined one)
  * @property {string} id  SDK id of the base (slice) offer
  * @property {number|undefined} sliceIndex
  */
 
 /**
- * The base offers as sent, one entry per raw `FlightOffer`: an `Offer` keeps its SDK `id` and
- * `sliceIndex`; a combined split‑mode `Offer` (`raw[]`) yields one entry per slice; a raw offer gets
- * `scopeId(sessionId, id)`. A one‑way raw offer without a slice index takes its position.
+ * The base offers, one entry per raw `FlightOffer` plus one per `Offer` that has none: an `Offer` keeps
+ * its SDK `id` and `sliceIndex`; a combined split‑mode `Offer` (`raw[]`) yields one entry per slice,
+ * under the id of the slice offer it was combined from (`sliceOfferIds`, else the wire id scoped under
+ * the combined offer's session); a raw offer gets `scopeId(sessionId, id)`. A one‑way raw offer without
+ * a slice index takes its position. An `Offer` without a raw `FlightOffer` was not sent
+ * (`toUpsellRequest` skips it): it keeps its `bySliceOffer` entry but takes no request position.
  * @returns {BaseEntry[]}
  */
 function baseEntries(baseOffers, sessionId) {
@@ -480,18 +562,30 @@ function baseEntries(baseOffers, sessionId) {
   for (const input of inputs) {
     if (!isObject(input)) continue;
     if (Array.isArray(input.raw)) {
-      const scope = unscopeId(str(input.id)).sessionId ?? sessionId;
-      input.raw.filter(isWireOffer).forEach((raw, index) => {
-        out.push({ raw, id: scopeId(scope, wireId(raw.id) ?? ''), sliceIndex: index });
+      const scope = unscopeId(str(input.id), sessionId).sessionId ?? sessionId;
+      const raws = input.raw.filter(isWireOffer);
+      const partIds = sliceOfferIds(input, raws);
+      raws.forEach((raw, index) => {
+        out.push({
+          raw,
+          sent: true,
+          sdk: partIds[index] !== undefined,
+          id: partIds[index] ?? scopeId(scope, wireId(raw.id) ?? ''),
+          sliceIndex: index,
+        });
       });
       continue;
     }
-    // An `Offer` without a usable `raw` keeps its place (positions matter) with nothing to compare.
-    const raw = isWireOffer(input.raw) ? input.raw : isWireOffer(input) ? input : {};
+    const raw = isWireOffer(input.raw) ? input.raw : isWireOffer(input) ? input : undefined;
     const isSdk = raw !== input;
+    const sdkId = isSdk ? str(input.id) : undefined;
+    // Neither a wire offer nor an identifiable `Offer`: nothing was sent and nothing can be keyed.
+    if (!raw && sdkId === undefined) continue;
     out.push({
-      raw,
-      id: (isSdk ? str(input.id) : undefined) ?? scopeId(sessionId, wireId(raw.id) ?? ''),
+      raw: raw ?? {},
+      sent: raw !== undefined,
+      sdk: sdkId !== undefined,
+      id: sdkId ?? scopeId(sessionId, wireId(raw?.id) ?? ''),
       sliceIndex: isSdk ? num(input.sliceIndex) : undefined,
     });
   }
@@ -502,11 +596,47 @@ function baseEntries(baseOffers, sessionId) {
 }
 
 /**
+ * Session the upsold offers are scoped under: `ctx.sessionId`, else the one session every SDK base
+ * offer belongs to (`undefined` when they disagree or none is known).
+ * @param {BaseEntry[]} bases
+ * @param {string|undefined} sessionId
+ * @returns {string|undefined}
+ */
+function homeSession(bases, sessionId) {
+  if (sessionId !== undefined) return sessionId;
+  const scopes = uniq(bases.filter((b) => b.sent && b.sdk).map((b) => unscopeId(b.id).sessionId));
+  return scopes.length === 1 ? scopes[0] : undefined;
+}
+
+/**
+ * Default id scope of the upsold offers (C‑3): `scopeId(home, 'u' + <base ids joined by '+'>)`, each
+ * base id taken relative to `home` (`s1:10` under `s1` → `10`) and whole when it lives in another
+ * scope — the per‑slice sessions of a fan‑out (`s1-0:2`, `s1-1:2`) share wire ids, and their upsells
+ * must not share SDK ids.
+ * @param {BaseEntry[]} bases
+ * @param {string|undefined} home
+ * @returns {string}
+ */
+function defaultScope(bases, home) {
+  const prefix = home === undefined ? undefined : `${home}:`;
+  const tokens = bases
+    .filter((base) => base.sent)
+    .map((base) =>
+      prefix !== undefined && base.id.startsWith(prefix) ? base.id.slice(prefix.length) : base.id
+    );
+  return scopeId(home, `u${tokens.join('+')}`);
+}
+
+/**
  * Base offer (index into `bases`, `-1` when unknown) of every upsold offer (C‑20): first through
- * `meta.oneWayUpselledCombinations[] { flightOfferId, upselledFlightOfferIds[] }` — `flightOfferId` is
- * read as a wire id when the bases were sent with their own ids and every entry names one of them, else
- * as the 1‑based position of a renumbered request —, then by flight signature (an upsell flies the very
- * segments of its base), then the single base when there is only one.
+ * `meta.oneWayUpselledCombinations[] { flightOfferId, upselledFlightOfferIds[] }`, then by flight
+ * signature (an upsell flies the very segments of its base), then the single base when only one was
+ * sent. `flightOfferId` names an offer of the request: by its wire id when the bases were sent with
+ * their own ids and every entry names one of them, else by its 1‑based position (a renumbered request,
+ * or a facade that numbers the offers itself). When both readings are possible (wire ids `'2'`, `'1'`)
+ * the flights decide: the reading under which more upsold offers fly the segments of their base wins,
+ * the wire ids on a tie. Positions count the offers that were sent, so a base without a raw
+ * `FlightOffer` never shifts them.
  * @param {Record<string, any>[]} data
  * @param {unknown} combinations
  * @param {BaseEntry[]} bases
@@ -515,40 +645,87 @@ function baseEntries(baseOffers, sessionId) {
 function assignBases(data, combinations, bases) {
   /** @type {number[]} */
   const result = data.map(() => -1);
-  if (bases.length === 0) return result;
+  /** Indexes into `bases` of the offers of the request, in request order. */
+  const sent = bases.map((base, index) => (base.sent ? index : -1)).filter((index) => index >= 0);
+  if (sent.length === 0) return result;
   const combos = objects(combinations)
     .map((c) => ({
       id: wireId(c.flightOfferId),
       upsold: (Array.isArray(c.upselledFlightOfferIds) ? c.upselledFlightOfferIds : []).map(String),
     }))
     .filter((c) => c.id !== undefined);
-  const wireIds = bases.map((base) => wireId(base.raw.id));
-  const byWireId =
-    !needsRenumbering(bases.map((base) => base.raw)) && combos.every((c) => wireIds.includes(c.id));
-  /** @type {Map<string, number>} */
-  const listed = new Map();
-  for (const combo of combos) {
-    const position = Number(combo.id);
-    const index = byWireId
-      ? wireIds.indexOf(combo.id)
-      : Number.isInteger(position) && position >= 1 && position <= bases.length
-        ? position - 1
-        : -1;
-    if (index < 0) continue;
-    for (const upsoldId of combo.upsold) if (!listed.has(upsoldId)) listed.set(upsoldId, index);
+  const wireIds = sent.map((index) => wireId(bases[index].raw.id));
+  const signatures = bases.map((base) => (base.sent ? signatureOf(base.raw) : ''));
+  const flown = data.map(signatureOf);
+
+  const byWireId = (id) => {
+    const at = wireIds.indexOf(id);
+    return at < 0 ? -1 : sent[at];
+  };
+  const byPosition = (id) => {
+    const position = /^\d+$/.test(id) ? Number(id) : 0;
+    return position >= 1 && position <= sent.length ? sent[position - 1] : -1;
+  };
+  /** One reading of the meta: upsold wire id → base index. */
+  const read = (resolve) => {
+    /** @type {Map<string, number>} */
+    const listed = new Map();
+    for (const combo of combos) {
+      const index = resolve(/** @type {string} */ (combo.id));
+      if (index < 0) continue;
+      for (const upsoldId of combo.upsold) if (!listed.has(upsoldId)) listed.set(upsoldId, index);
+    }
+    return listed;
+  };
+  /** Upsold offers that fly the segments of the base a reading gives them. */
+  const agreement = (listed) =>
+    data.reduce((n, fo, i) => {
+      const id = wireId(fo.id);
+      const index = id === undefined ? undefined : listed.get(id);
+      return index !== undefined && flown[i] !== '' && flown[i] === signatures[index] ? n + 1 : n;
+    }, 0);
+
+  const wireReadable =
+    !needsRenumbering(sent.map((index) => bases[index].raw)) &&
+    combos.every((c) => wireIds.includes(c.id));
+  let listed = read(wireReadable ? byWireId : byPosition);
+  if (wireReadable && combos.every((c) => byPosition(/** @type {string} */ (c.id)) >= 0)) {
+    const positional = read(byPosition);
+    if (agreement(positional) > agreement(listed)) listed = positional;
   }
-  const signatures = bases.map((base) => signatureOf(base.raw));
+
   data.forEach((fo, i) => {
     const id = wireId(fo.id);
     if (id !== undefined && listed.has(id)) {
       result[i] = /** @type {number} */ (listed.get(id));
       return;
     }
-    const signature = signatureOf(fo);
-    const bySignature = signature === '' ? -1 : signatures.indexOf(signature);
-    result[i] = bySignature >= 0 ? bySignature : bases.length === 1 ? 0 : -1;
+    const bySignature = flown[i] === '' ? -1 : signatures.indexOf(flown[i]);
+    result[i] = bySignature >= 0 ? bySignature : sent.length === 1 ? sent[0] : -1;
   });
   return result;
+}
+
+/**
+ * Wire ids the upsold offers are converted under, by position in `data`: the offer's own id, or a
+ * positional stand‑in (`'#3'`, `'2#3'`) when it is missing or repeats an earlier one (C‑35) — two
+ * offers of one answer never share an SDK id, or one fare family would silently select another's offer.
+ * @param {Record<string, any>[]} data
+ * @returns {string[]}
+ */
+function conversionIds(data) {
+  const own = data.map((fo) => wireId(fo.id));
+  const taken = new Set(own.filter((id) => id !== undefined));
+  const seen = new Set();
+  return own.map((id, index) => {
+    let unique = id;
+    if (unique === undefined || seen.has(unique)) {
+      unique = `${id ?? ''}#${index + 1}`;
+      while (taken.has(unique) || seen.has(unique)) unique += '#';
+    }
+    seen.add(unique);
+    return unique;
+  });
 }
 
 /**
@@ -558,25 +735,32 @@ function assignBases(data, combinations, bases) {
  *
  * - a full `Offer` through `search.js#fromFlightOffer(fo, { ...ctx, dictionaries, sessionId: scope })`
  *   (untouched `FlightOffer` on `raw`, `isUpsell` ← `isUpsellOffer`, `sliceIndex` copied from a
- *   per‑slice base). Upsell ids restart at `'1'` and would collide with the search offers of the same
- *   session, so they are scoped one level deeper: `scope` = `options.scope`, else
- *   `scopeId(ctx.sessionId, 'u' + <base wire ids joined by '+'>)` (base `s1:2` ⇒ `s1:u2:1`, `s1:u2:2`…);
+ *   per‑slice base, `fareFamily.tier` ← the tier below). Upsell ids restart at `'1'` and would collide
+ *   with the search offers of the same session, so they are scoped one level deeper: `scope` =
+ *   `options.scope`, else `scopeId(ctx.sessionId, 'u' + <base offer ids joined by '+'>)` with every
+ *   base id taken relative to the session (base `s1:2` ⇒ `s1:u2:1`, `s1:u2:2`…; a base of another
+ *   scope, such as the per‑slice session of a fan‑out, keeps its whole id: `s1-0:2` ⇒ `s1:us1-0:2:1`,
+ *   so two slices that share wire ids never share upsell ids). Without `ctx.sessionId` the session of
+ *   the SDK base offers is used. An upsold offer whose wire id is missing or repeats is converted
+ *   under a positional stand‑in (`'#3'`), so ids stay unique within one answer;
  * - a `FareFamily`: `code` ← the distinct `fareDetailsBySegment[].brandedFare` of the first ADULT joined
  *   by `'+'` (fare basis, then the wire id, when the content has no brands), `name` ←
  *   `brandedFareLabel` else the code, `tier` ← 1‑based dense rank of `price.grandTotal` among the
  *   families of the same base (1 = cheapest), `offerId` ← the upsold `Offer.id`, `priceDelta` ←
- *   `grandTotal − base grandTotal` (against the cheapest sibling when the base is unknown or priced in
- *   another currency; zero when the figures do not compute), `features` ← `fromAmenityFeatures` over the segments' `amenities[]` plus the
- *   `includedCheckedBags` allowance, `isCurrent` ← same brand code as the base offer, `sliceIndex` ←
- *   the base's slice (per‑slice upsells only) and `brandedFareBySegment` (scoped segment id → brand).
+ *   `grandTotal − base grandTotal` as exact decimals (against the cheapest sibling when the base is
+ *   unknown or priced in another currency; zero when the figures do not compute), `features` ←
+ *   `fromAmenityFeatures` over the segments' `amenities[]` plus the `includedCheckedBags` allowance,
+ *   `isCurrent` ← same brand code as the base offer, `sliceIndex` ← the base's slice (per‑slice
+ *   upsells only) and `brandedFareBySegment` (scoped segment id → brand).
  *
  * The base of an upsold offer comes from `meta.oneWayUpselledCombinations[]`, else from its flights
- * (see `toUpsellRequest` for how `flightOfferId` relates to `baseOffers`, which must be the offers that
- * were sent, in the same order). `families` are ordered by base, then tier; `offers[i]` is the offer of
- * `families[i]`; `bySliceOffer` maps every base offer id (the `Offer.id` given, else
- * `scopeId(ctx.sessionId, wire id)`) to its families. `dictionaries` come from the envelope, else from
- * `ctx`. An empty `data` gives empty lists (the 39397 "no upsell" answer is an error body: see
- * `isNoUpsell`).
+ * (see `toUpsellRequest` for how `flightOfferId` relates to `baseOffers`, which must be the offers
+ * given to it, in the same order). `families` are ordered by base, then tier; `offers[i]` is the offer
+ * of `families[i]`; `bySliceOffer` maps every base offer id (the `Offer.id` given, the id of each slice
+ * offer behind a combined split‑mode `Offer`, else `scopeId(ctx.sessionId, wire id)`) to its families
+ * — `[]` for a base that has none, including an `Offer` that could not be sent for want of a raw
+ * `FlightOffer`. `dictionaries` come from the envelope, else from `ctx`. An empty `data` gives empty
+ * lists (the 39397 "no upsell" answer is an error body: see `isNoUpsell`).
  * @param {UpsellEnvelope|null|undefined} envelope
  * @param {UpsellOptions} [options]
  * @returns {UpsellResult}
@@ -594,10 +778,10 @@ export function fromUpsell(envelope, options = {}) {
       : ctx.dictionaries;
   const sessionId = str(ctx.sessionId);
   const bases = baseEntries(o.baseOffers, sessionId);
-  const scope =
-    str(o.scope) ?? scopeId(sessionId, `u${bases.map((b) => wireId(b.raw.id) ?? '').join('+')}`);
+  const scope = str(o.scope) ?? defaultScope(bases, homeSession(bases, sessionId));
   const offerCtx = { ...ctx, dictionaries, sessionId: scope };
   const baseOf = assignBases(data, meta.oneWayUpselledCombinations, bases);
+  const ids = conversionIds(data);
 
   /** Upsold offers grouped by base index (`-1` = unknown base), in `data` order. */
   /** @type {Map<number, { fo: Record<string, any>, index: number, total: Money|undefined }[]>} */
@@ -639,7 +823,12 @@ export function fromUpsell(envelope, options = {}) {
       }
       previous = entry.total;
       const { fo } = entry;
-      const offer = /** @type {Offer|SliceOffer} */ (fromFlightOffer(fo, offerCtx));
+      const id = ids[entry.index];
+      const offer = /** @type {Offer|SliceOffer} */ (
+        fromFlightOffer(wireId(fo.id) === id ? fo : { ...fo, id }, offerCtx)
+      );
+      offer.raw = fo;
+      if (isObject(offer.fareFamily)) offer.fareFamily = { ...offer.fareFamily, tier };
       if (base?.sliceIndex !== undefined) {
         /** @type {SliceOffer} */ (offer).sliceIndex = base.sliceIndex;
       }

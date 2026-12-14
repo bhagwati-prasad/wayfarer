@@ -13,8 +13,10 @@
  * payload on `raw`; ids are scoped with `common.scopeId`; places come from the optional `places` lookup
  * or partial `Place`s built from `dictionaries.locations` (C‑19, through `search.js#fromItinerary`). It
  * must not throw for an unavailable offer (it reports `reason`; the module raises
- * `OfferUnavailableError`) nor invent prices, baggage or conditions. The only error constructed is a
- * `ValidationError` for a request that cannot be built.
+ * `OfferUnavailableError`) nor invent prices, baggage or conditions. An offer this API cannot describe
+ * (NDC content) is answered from its own `numberOfBookableSeats` — the static fallback of §2.3 — and
+ * never from another source's inventory. The only error constructed is a `ValidationError` for a
+ * request that cannot be built.
  */
 
 import { ValidationError } from '../../errors/index.js';
@@ -37,13 +39,15 @@ import { fromItinerary } from './search.js';
  * `GetFlightAvailabilitiesQuery` body of `POST /v1/shopping/availability/flight-availabilities`. The
  * object returned by `toAvailabilityRequest` also carries a **non‑enumerable** `meta` (never
  * serialised) noting the transport the operation requires: `{ method: 'POST', headers: {
- * 'X-HTTP-Method-Override': 'GET' } }` (a facade concern, C‑5).
+ * 'X-HTTP-Method-Override': 'GET' } }` (a facade concern, C‑5) — plus `uncoveredSource` (`'NDC'`)
+ * when the offer's own content source is one this API does not serve, i.e. when the call can be
+ * skipped because `fromAvailability` answers that offer statically.
  * @typedef {{
  *   originDestinations: Record<string, any>[],
  *   travelers: { id: string, travelerType: string, associatedAdultId?: string }[],
  *   sources: string[],
  *   searchCriteria: Record<string, any>,
- *   meta?: { method: 'POST', headers: Record<string, string> },
+ *   meta?: { method: 'POST', headers: Record<string, string>, uncoveredSource?: string },
  * }} GetFlightAvailabilitiesQuery
  */
 
@@ -95,8 +99,11 @@ import { fromItinerary } from './search.js';
  * @property {number|undefined} seatsLeft  Smallest seat count of the booked classes; `undefined` when
  *   it is 9 ("9 or more", C‑9) or unknown
  * @property {number} [bookableSeats]  The same count before the "9 or more" cut (1..9)
- * @property {SegmentAvailability[]} classes  One entry per offer flight, in itinerary order
+ * @property {SegmentAvailability[]} classes  One entry per offer flight, in itinerary order (`[]` for
+ *   a static verdict)
  * @property {UnavailableReason|undefined} reason  Most severe reason when not available
+ * @property {true} [static]  The verdict is the static fallback: it comes from the offer's own
+ *   `numberOfBookableSeats` as of the search, not from a live answer
  * @property {Record<string, any>} raw  The untouched envelope
  */
 
@@ -120,6 +127,8 @@ const SOURCES = Object.freeze(['GDS', 'LTC', 'PYTON', 'EAC']);
 const DEFAULT_SOURCES = Object.freeze(['GDS']);
 const MAX_ORIGIN_DESTINATIONS = 6;
 const MAX_TRAVELERS = 18;
+/** Travelers are built one past the limit at most: an absurd count is reported, never materialised. */
+const TRAVELER_CAP = MAX_TRAVELERS + 1;
 const MAX_CARRIER_CODES = 99;
 const MAX_INCLUDED_CONNECTION_POINTS = 2;
 const MAX_EXCLUDED_CONNECTION_POINTS = 3;
@@ -209,22 +218,36 @@ function isWireOffer(v) {
   return isObject(v) && (Array.isArray(v.itineraries) || Array.isArray(v.travelerPricings));
 }
 
-/** The worst of a list of reasons (`REASON_SEVERITY` order), `undefined` for none. */
+/**
+ * The worst of a list of reasons (`REASON_SEVERITY` order), `undefined` for none.
+ * @param {(string|undefined)[]} reasons
+ * @returns {UnavailableReason|undefined}
+ */
 function worstReason(reasons) {
-  return REASON_SEVERITY.find((reason) => reasons.includes(reason));
+  return /** @type {UnavailableReason|undefined} */ (
+    REASON_SEVERITY.find((reason) => reasons.includes(reason))
+  );
 }
 
 /**
  * Local wall‑clock parts of a timestamp (`2026-11-20T07:00:00`, with or without a UTC offset — the
- * offset is ignored because the string already reads in airport time, C‑1).
+ * offset is ignored because the string already reads in airport time, C‑1; it is never parsed into
+ * an instant). `date` is a real calendar date and `time` a real clock time, else `undefined`; `minute`
+ * is the text flights are compared by, as written.
  * @returns {{ date: string|undefined, time: string|undefined, minute: string }}
  */
 function localParts(at) {
   const m = LOCAL_RE.exec(String(at ?? '').trim());
   if (!m) return { date: normalizeDate(at), time: undefined, minute: '' };
-  const [, date, hh, mm, ss] = m;
-  if (hh === undefined) return { date, time: undefined, minute: date };
-  return { date, time: `${hh}:${mm}:${ss ?? '00'}`, minute: `${date}T${hh}:${mm}` };
+  const [, day, hh, mm, ss] = m;
+  const date = normalizeDate(day);
+  if (hh === undefined) return { date, time: undefined, minute: day };
+  const onTheClock = Number(hh) < 24 && Number(mm) < 60 && Number(ss ?? '0') < 60;
+  return {
+    date,
+    time: onTheClock ? `${hh}:${mm}:${ss ?? '00'}` : undefined,
+    minute: `${day}T${hh}:${mm}`,
+  };
 }
 
 /** `carrier|number|origin|local minute`: the key flights are matched by (§2.3). */
@@ -257,13 +280,26 @@ function flightKey(carrierCode, number, origin, at) {
  * @typedef {Object} Journey
  * @property {FlightRef[][]} slices
  * @property {{ id: string, travelerType: string, associatedAdultId?: string }[]} travelers
- * @property {string|undefined} source
+ * @property {string[]} sources  Distinct content sources of the offer (one per slice offer of a
+ *   combined one), upper‑cased; `[]` when it states none
+ * @property {number|undefined} bookableSeats  Static `numberOfBookableSeats` of the offer (the
+ *   smallest over the per‑slice offers of a combined one), `undefined` when it states none
  */
 
 /** First ADULT `travelerPricings[]` entry, else the first one (`tp0` in the mapping). */
 function firstAdult(raw) {
   const list = objects(raw.travelerPricings);
   return list.find((tp) => code(tp.travelerType) === 'ADULT') ?? list[0];
+}
+
+/**
+ * Whole, non‑negative seat count out of a number or a plain decimal string (`'4'`, `'4.0'`),
+ * `undefined` otherwise — exponent, hexadecimal and signed strings are not seat counts.
+ */
+function seatCount(v) {
+  if (typeof v === 'string' && !/^\s*\d+(?:\.\d+)?\s*$/.test(v)) return undefined;
+  const seats = num(v);
+  return seats === undefined || seats < 0 ? undefined : Math.trunc(seats);
 }
 
 /** Booking class of the first ADULT on a wire segment (both `fareDetailsBySegment` spellings). */
@@ -294,13 +330,16 @@ function travelersFromPricings(travelerPricings) {
 
 /**
  * Tie every lap infant that names no adult to the next adult nobody else is tied to (one infant per
- * adult, C‑6); an infant left without an adult is sent as it is.
+ * adult, C‑6) — `ADULT` travelers first, then the other adult fares in traveler order; an infant left
+ * without an adult is sent as it is.
  */
 function associateInfants(travelers) {
   const taken = new Set(travelers.map((t) => t.associatedAdultId).filter((id) => id !== undefined));
-  const free = travelers
-    .filter((t) => ADULT_TYPES.has(t.travelerType) && !taken.has(t.id))
-    .map((t) => t.id);
+  const candidates = travelers.filter((t) => ADULT_TYPES.has(t.travelerType) && !taken.has(t.id));
+  const free = [
+    ...candidates.filter((t) => t.travelerType === 'ADULT'),
+    ...candidates.filter((t) => t.travelerType !== 'ADULT'),
+  ].map((t) => t.id);
   for (const traveler of travelers) {
     if (traveler.travelerType !== 'HELD_INFANT' || traveler.associatedAdultId) continue;
     const adult = free.shift();
@@ -317,7 +356,7 @@ function travelersFromPassengers(passengers) {
   for (const group of objects(passengers)) {
     const travelerType = toWire(PAX_TYPE, str(group.type)) ?? 'ADULT';
     const ids = Array.isArray(group.travelerIds) ? group.travelerIds : [];
-    const size = Math.max(count(group.count), ids.length);
+    const size = Math.min(Math.max(count(group.count), ids.length), TRAVELER_CAP - travelers.length);
     for (let i = 0; i < size; i++) {
       let id = wireId(ids[i]);
       if (id === undefined || used.has(id)) {
@@ -338,14 +377,16 @@ function travelersFromCounts(passengers, issues) {
   /** @type {{ id: string, travelerType: string, associatedAdultId?: string }[]} */
   const travelers = [];
   const push = (travelerType, n) => {
-    for (let i = 0; i < n; i++) travelers.push({ id: String(travelers.length + 1), travelerType });
+    for (let i = 0; i < n && travelers.length < TRAVELER_CAP; i++) {
+      travelers.push({ id: String(travelers.length + 1), travelerType });
+    }
   };
   push('ADULT', count(p.adults));
   push('CHILD', count(p.children));
   push('SEATED_INFANT', count(p.infantsSeated));
   push('YOUNG', count(p.youth));
   push('SENIOR', count(p.seniors));
-  const adults = travelers.filter((t) => ADULT_TYPES.has(t.travelerType)).length;
+  const adults = count(p.adults) + count(p.youth) + count(p.seniors);
   const infants = count(p.infants);
   if (infants > adults) {
     issues.push(
@@ -404,16 +445,21 @@ function describeOffer(offer) {
         );
       }
     }
+    const stated = raws.map((raw) => seatCount(raw.numberOfBookableSeats));
     return {
       slices,
       travelers: travelersFromPricings(raws[0].travelerPricings),
-      source: code(raws[0].source),
+      sources: uniq(raws.map((raw) => code(raw.source)).filter((c) => c !== undefined)),
+      bookableSeats: stated.some((seats) => seats !== undefined)
+        ? Math.min(.../** @type {number[]} */ (stated.filter((seats) => seats !== undefined)))
+        : seatCount(offer.bookableSeats),
     };
   }
 
   if (!sdkSlices.some((slice) => isObject(slice) && Array.isArray(slice.segments)))
     return undefined;
   return {
+    bookableSeats: seatCount(offer.bookableSeats) ?? seatCount(offer.seatsLeft),
     slices: objects(sdkSlices).map((slice, i) =>
       objects(slice.segments).map((segment, k) => ({
         segmentId: str(segment.id) ?? `${i + 1}.${k + 1}`,
@@ -426,7 +472,7 @@ function describeOffer(offer) {
       }))
     ),
     travelers: travelersFromPassengers(offer.passengers),
-    source: code(offer.source),
+    sources: uniq([code(offer.source)].filter((c) => c !== undefined)),
   };
 }
 
@@ -506,8 +552,26 @@ function originDestinationsOfParams(params, issues) {
   });
 }
 
+/**
+ * Wire `TravelClass` of `params.cabin` (any letter case, spaces or hyphens for the underscore), as
+ * `search.js` reads it. No cabin is fine (C‑10: no restriction is sent); a value that is none of the
+ * four cabins is reported instead of being sent to fail as a 400.
+ */
+function cabinOfParams(value, issues) {
+  if (value === undefined || value === null || value === '') return undefined;
+  const text = typeof value === 'string' ? value.trim().replace(/[\s-]+/g, '_') : '';
+  const wire = toWire(CABIN, text);
+  if (wire !== undefined && Object.prototype.hasOwnProperty.call(CABIN.fromWire, wire)) return wire;
+  issues.push(
+    issue('cabin', 'invalid_cabin', 'cabin must be economy, premium_economy, business or first', {
+      value,
+    })
+  );
+  return undefined;
+}
+
 /** `flightFilters` of a params‑driven query: carriers, cabin and connections (C‑10, C‑12). */
-function filtersOfParams(params, originDestinationIds) {
+function filtersOfParams(params, originDestinationIds, issues) {
   /** @type {Record<string, any>} */
   const filters = {};
   const airlines = isObject(params.airlines) ? params.airlines : {};
@@ -520,7 +584,7 @@ function filtersOfParams(params, originDestinationIds) {
     if (excludedCarrierCodes)
       filters.carrierRestrictions.excludedCarrierCodes = excludedCarrierCodes;
   }
-  const cabin = toWire(CABIN, params.cabin);
+  const cabin = cabinOfParams(params.cabin, issues);
   if (cabin) filters.cabinRestrictions = [{ cabin, originDestinationIds }];
   /** @type {Record<string, any>} */
   const connection = {};
@@ -532,6 +596,18 @@ function filtersOfParams(params, originDestinationIds) {
   if (params.allowSelfTransfer === true) connection.airportChangeAllowed = true;
   if (Object.keys(connection).length) filters.connectionRestriction = connection;
   return filters;
+}
+
+/**
+ * The first content source of an offer that this API cannot describe, `undefined` when it serves them
+ * all (`GDS | LTC | PYTON | EAC`; an offer that states none is taken as GDS). NDC — and any source
+ * Amadeus adds later — is not served: its inventory and booking classes are not the ones a GDS
+ * availability answers with.
+ * @param {Journey} journey
+ * @returns {string|undefined}
+ */
+function uncoveredSource(journey) {
+  return journey.sources.find((source) => !SOURCES.includes(source));
 }
 
 /** `sources[]` restricted to this API's enum (NDC dropped), defaulting to `['GDS']`. */
@@ -561,17 +637,21 @@ function sourceList(...candidates) {
  *   `airlines` → carrier restrictions, `cabin` → `cabinRestrictions`, `directOnly` / `maxStops` /
  *   `allowSelfTransfer` → `connectionRestriction`.
  *
- * `sources` come from `options.sources`, else `params.sources`, else the offer's own source, limited to
+ * `sources` come from `options.sources`, else `params.sources`, else the offer's own sources, limited to
  * `GDS | LTC | PYTON | EAC` (this API has no NDC) and defaulting to `['GDS']`. `includeClosedContent`
  * defaults to `true` so closed classes, cancelled and departed flights come back with their
  * `closedStatus` instead of silently disappearing. The operation requires the header
  * `X-HTTP-Method-Override: GET`: it is noted on the returned body's non‑enumerable `meta`
- * (`{ method, headers }`), which `JSON.stringify` and object spreads leave out. The input is not mutated.
+ * (`{ method, headers }`), which `JSON.stringify` and object spreads leave out. For an offer whose own
+ * content source this API does not serve (NDC) the body can only ask for GDS inventory, which does not
+ * describe that offer: `meta.uncoveredSource` then names the source, the call may be skipped, and
+ * `fromAvailability` answers such an offer from its static seat count either way. Passenger counts are
+ * never expanded beyond the limit they are checked against. The input is not mutated.
  * @param {Offer|SearchParams|Record<string, any>} offerOrParams
  * @param {{ sources?: string[], includeClosedContent?: boolean }} [options]
  * @returns {GetFlightAvailabilitiesQuery}
  * @throws {ValidationError} with `issues[]` for no slice or more than six, malformed IATA codes or
- *   dates, no traveler or more than eighteen, more lap infants than adults
+ *   dates, no traveler or more than eighteen, more lap infants than adults, an unknown cabin
  */
 export function toAvailabilityRequest(offerOrParams, options = {}) {
   const o = isObject(options) ? options : {};
@@ -588,7 +668,7 @@ export function toAvailabilityRequest(offerOrParams, options = {}) {
   if (journey) {
     originDestinations = originDestinationsOfJourney(journey, issues);
     travelers = journey.travelers;
-    sources = sourceList(o.sources, journey.source);
+    sources = sourceList(o.sources, journey.sources);
     const flights = journey.slices.flat();
     const carriers = uniq(flights.map((f) => f.carrierCode).filter((c) => c !== undefined)).slice(
       0,
@@ -605,7 +685,8 @@ export function toAvailabilityRequest(offerOrParams, options = {}) {
     sources = sourceList(o.sources, input.sources);
     const filters = filtersOfParams(
       input,
-      originDestinations.map((od) => od.id)
+      originDestinations.map((od) => od.id),
+      issues
     );
     if (Object.keys(filters).length) searchCriteria.flightFilters = filters;
   }
@@ -634,11 +715,12 @@ export function toAvailabilityRequest(offerOrParams, options = {}) {
 
   /** @type {GetFlightAvailabilitiesQuery} */
   const body = { originDestinations, travelers, sources, searchCriteria };
+  /** @type {NonNullable<GetFlightAvailabilitiesQuery['meta']>} */
+  const meta = { method: 'POST', headers: Object.freeze({ 'X-HTTP-Method-Override': 'GET' }) };
+  const uncovered = journey ? uncoveredSource(journey) : undefined;
+  if (uncovered !== undefined) meta.uncoveredSource = uncovered;
   Object.defineProperty(body, 'meta', {
-    value: Object.freeze({
-      method: 'POST',
-      headers: Object.freeze({ 'X-HTTP-Method-Override': 'GET' }),
-    }),
+    value: Object.freeze(meta),
     enumerable: false,
     writable: false,
     configurable: true,
@@ -671,32 +753,38 @@ export function fromClosedStatus(status) {
 /**
  * Seat count of one booking‑class entry, whatever the spelling (C‑35): the schema's
  * `numberOfBookableSeats`, else the spec example's `availabilty` (sic) / `availability`; numbers and
- * numeric strings alike, truncated to a whole count. `undefined` when absent or not a number. The value
- * is 1..9 and **9 means "9 or more"** (C‑9).
+ * numeric strings alike, truncated to a whole count — the first spelling that holds a count wins, so a
+ * `null` under one does not hide the other. `undefined` when absent or not a number. The value is 1..9
+ * and **9 means "9 or more"** (C‑9).
  * @param {Record<string, any>|null|undefined} availabilityClass
  * @returns {number|undefined}
  */
 export function readBookableSeats(availabilityClass) {
-  const seats = num(
-    readEither(availabilityClass, 'numberOfBookableSeats', 'availabilty', 'availability')
-  );
-  return seats === undefined || seats < 0 ? undefined : Math.trunc(seats);
+  for (const key of ['numberOfBookableSeats', 'availabilty', 'availability']) {
+    const seats = seatCount(readEither(availabilityClass, key));
+    if (seats !== undefined) return seats;
+  }
+  return undefined;
 }
 
 /**
  * Booking classes of an availability segment, whatever the spelling (C‑35): the schema's
- * `availabilityClasses[]`, else the spec example's `classAvailabilities[]`. Each entry becomes
- * `{ class, seats?, closedStatus?, available, reason?, tourAllotment?, raw }`: `class` upper‑cased,
- * `seats` through `readBookableSeats`, `closedStatus` verbatim, `available` = no closed status and not
- * zero seats, `reason` through `fromClosedStatus`. Entries without a class are skipped; a segment
- * without either list gives `[]`.
+ * `availabilityClasses[]`, else the spec example's `classAvailabilities[]` (the first that holds
+ * entries, so a `null` or an empty list under one spelling does not hide the other). Each entry becomes `{ class, seats?, closedStatus?, available, reason?, tourAllotment?, raw }`:
+ * `class` upper‑cased, `seats` through `readBookableSeats`, `closedStatus` verbatim, `available` = no
+ * closed status and not zero seats, `reason` through `fromClosedStatus`, `tourAllotment` verbatim (the
+ * spec example spells it `allotmentDetails`). Entries without a class are skipped; a segment without
+ * either list gives `[]`.
  * @param {Record<string, any>|null|undefined} segment
  * @returns {ClassAvailability[]}
  */
 export function readAvailabilityClasses(segment) {
   /** @type {ClassAvailability[]} */
   const out = [];
-  for (const entry of objects(readEither(segment, 'availabilityClasses', 'classAvailabilities'))) {
+  const list = ['availabilityClasses', 'classAvailabilities']
+    .map((key) => readEither(segment, key))
+    .find((value) => Array.isArray(value) && value.length > 0);
+  for (const entry of objects(list)) {
     const bookingClass = code(entry.class);
     if (!bookingClass) continue;
     const seats = readBookableSeats(entry);
@@ -707,7 +795,8 @@ export function readAvailabilityClasses(segment) {
     if (seats !== undefined) item.seats = seats;
     if (closedStatus) item.closedStatus = closedStatus;
     if (!available) item.reason = fromClosedStatus(closedStatus) ?? 'sold_out';
-    if (isObject(entry.tourAllotment)) item.tourAllotment = entry.tourAllotment;
+    const allotment = [entry.tourAllotment, entry.allotmentDetails].find(isObject);
+    if (allotment) item.tourAllotment = allotment;
     out.push(item);
   }
   return out;
@@ -809,15 +898,48 @@ export function matchSegments(offer, availabilities) {
 // ── response: fromAvailability (§2.3, §3.15) ────────────────────────────────────────────────────
 
 /**
- * The verdict for one offer: every flight located, its booked class read, the party's seated count
- * compared (C‑9).
+ * The static fallback (§2.3, C‑9): the verdict the offer's own `numberOfBookableSeats` supports when no
+ * live answer applies. The offer stays available unless that count is below the party's seated
+ * travelers; no count at all leaves it available with nothing claimed (pricing validates it next).
+ * @param {Journey} journey
+ * @param {number} seated
+ * @param {Record<string, any>} env
  * @returns {AvailabilityResult}
  */
-function assessOffer(offer, env) {
+function staticVerdict(journey, seated, env) {
+  const { bookableSeats } = journey;
+  const available = bookableSeats === undefined || bookableSeats >= Math.max(seated, 1);
+  /** @type {AvailabilityResult} */
+  const result = {
+    available,
+    seatsLeft:
+      bookableSeats !== undefined && bookableSeats < SEATS_UNLIMITED ? bookableSeats : undefined,
+    classes: [],
+    reason: available ? undefined : 'sold_out',
+    static: true,
+    raw: env,
+  };
+  if (bookableSeats !== undefined) result.bookableSeats = bookableSeats;
+  return result;
+}
+
+/**
+ * The verdict for one offer: every flight located, its booked class read, the party's seated count
+ * compared (C‑9) — or the static fallback when it is asked for or the offer's content source is not
+ * one this API serves.
+ * @param {unknown} offer
+ * @param {Record<string, any>} env
+ * @param {boolean} forceStatic
+ * @returns {AvailabilityResult}
+ */
+function assessOffer(offer, env, forceStatic) {
   const journey = describeOffer(offer);
   const seated = journey
     ? journey.travelers.filter((t) => t.travelerType !== 'HELD_INFANT').length
     : 0;
+  if (journey && (forceStatic || uncoveredSource(journey) !== undefined)) {
+    return staticVerdict(journey, seated, env);
+  }
   /** @type {SegmentAvailability[]} */
   const classes = matchSegments(offer, objects(env.data)).map((match) => {
     /** @type {SegmentAvailability} */
@@ -891,17 +1013,49 @@ function assessOffer(offer, env) {
 }
 
 /**
+ * Wire ids the availabilities are converted under, by position in `data`: the entry's own id, or a
+ * positional stand‑in when it is missing (its 1‑based position, `'#n'` when another entry owns that
+ * id) or repeats an earlier one (`'2#3'`, C‑35) — two unpriced offers never share an SDK id.
+ * @param {Record<string, any>[]} data
+ * @returns {string[]}
+ */
+function conversionIds(data) {
+  const own = data.map((availability) => wireId(availability.id));
+  const taken = new Set(own.filter((id) => id !== undefined));
+  const seen = new Set();
+  return own.map((id, index) => {
+    let unique = id ?? String(index + 1);
+    if (seen.has(unique) || (id === undefined && taken.has(unique))) {
+      unique = `${id ?? ''}#${index + 1}`;
+      while (taken.has(unique) || seen.has(unique)) unique += '#';
+    }
+    seen.add(unique);
+    return unique;
+  });
+}
+
+/**
  * One `FlightAvailability` → unpriced `SliceOffer` (§3.15).
  * @param {Record<string, any>} availability
- * @param {number} index
+ * @param {string} wireOfferId  Id the offer is converted under (`conversionIds`)
  * @param {ConvertContext} ctx
  * @param {Dictionaries|undefined} dictionaries
  * @returns {UnpricedSliceOffer}
  */
-function toSliceOffer(availability, index, ctx, dictionaries) {
-  const id = scopeId(ctx.sessionId, wireId(availability.id) ?? String(index + 1));
+function toSliceOffer(availability, wireOfferId, ctx, dictionaries) {
+  const id = scopeId(ctx.sessionId, wireOfferId);
   const cabin = ctx.cabin ?? ctx.params?.cabin;
+  const cabinWire = toWire(CABIN, cabin);
   const wireSegments = objects(availability.segments);
+  // No fare here: the stand‑in "fare details" only name the requested cabin, so each segment claims
+  // that cabin and reads the CO₂ figure of that cabin rather than of the first one listed.
+  const tp0 = cabinWire
+    ? {
+        fareDetailsBySegment: wireSegments
+          .filter((segment) => segment.id !== undefined && segment.id !== null)
+          .map((segment) => ({ segmentId: segment.id, cabin: cabinWire })),
+      }
+    : undefined;
   const slice = fromItinerary(
     { duration: availability.duration, segments: wireSegments },
     {
@@ -911,7 +1065,7 @@ function toSliceOffer(availability, index, ctx, dictionaries) {
       sliceIndex: 0,
       cabin,
       travelerPricings: [],
-      tp0: undefined,
+      tp0,
     }
   );
 
@@ -999,6 +1153,14 @@ function toSliceOffer(availability, index, ctx, dictionaries) {
  * for the module to raise `OfferUnavailableError{ reason }`. An offer that names no booking class is
  * judged on its best open class.
  *
+ * The **static fallback** of §2.3 answers instead — `{ available, seatsLeft, bookableSeats, classes:
+ * [], reason, static: true }` from the offer's own `numberOfBookableSeats` (`Offer.bookableSeats` /
+ * `seatsLeft` for an `Offer` without raw; the smallest over the slices of a combined offer), available
+ * unless that count is below the seated party (`'sold_out'`), `seatsLeft` again only below 9 — when
+ * `options.static` is `true` (the live call was not made or failed; `envelope` may be anything) and
+ * whenever the offer's content source is not one this API serves (`NDC`): a GDS answer does not
+ * describe NDC inventory, so it must neither confirm nor withdraw such an offer.
+ *
  * **Without `offer`** every `FlightAvailability` becomes an unpriced `SliceOffer` (`priced: false`):
  * `id` scoped under `ctx.sessionId`, `sliceIndex` ← `originDestinationId − 1`, one slice through
  * `search.js#fromItinerary` (carriers / aircraft / places from the dictionaries or `ctx.places`,
@@ -1006,26 +1168,32 @@ function toSliceOffer(availability, index, ctx, dictionaries) {
  * (normalised) and `closedStatus`; `cabin` is only the requested one (`ctx.cabin` / `ctx.params.cabin`)
  * and is absent otherwise; no `price` / `conditions`, empty `passengers` / `baggage.items`;
  * `available` / `reason` summarise the segments, `bookableSeats` / `seatsLeft` come from the best open
- * class of each flight; the `FlightAvailability` stays on `raw`.
+ * class of each flight; `emissionsKg` sums the segments' CO₂ for the requested cabin (the first figure
+ * listed without one); the `FlightAvailability` stays on `raw`. An entry whose `id` is missing or
+ * repeats is converted under a positional stand‑in, so ids stay unique within one answer.
  *
  * `envelope` is the response body, the unwrapped `HttpResponse` of it (`raw`) or the bare `data` array;
  * `dictionaries` come from the envelope, else from `ctx`.
  * @param {{ data?: Record<string, any>[], dictionaries?: Dictionaries, meta?: Record<string, any>, raw?: Record<string, any> }|Record<string, any>[]|null|undefined} envelope
- * @param {{ ctx?: ConvertContext, offer?: Offer|Record<string, any> }} [options]
+ * @param {{ ctx?: ConvertContext, offer?: Offer|Record<string, any>, static?: boolean }} [options]
  * @returns {AvailabilityResult|UnpricedSliceOffer[]}
  */
 export function fromAvailability(envelope, options = {}) {
   const o = isObject(options) ? options : {};
   const ctx = isObject(o.ctx) ? o.ctx : {};
   const env = unwrapEnvelope(envelope);
-  if (o.offer !== undefined && o.offer !== null) return assessOffer(o.offer, env);
+  if (o.offer !== undefined && o.offer !== null) {
+    return assessOffer(o.offer, env, o.static === true);
+  }
   const meta = isObject(env.meta) ? env.meta : {};
   const dictionaries = isObject(env.dictionaries)
     ? env.dictionaries
     : isObject(meta.dictionaries)
       ? meta.dictionaries
       : ctx.dictionaries;
-  return objects(env.data).map((availability, index) =>
-    toSliceOffer(availability, index, ctx, dictionaries)
+  const data = objects(env.data);
+  const ids = conversionIds(data);
+  return data.map((availability, index) =>
+    toSliceOffer(availability, ids[index], ctx, dictionaries)
   );
 }
