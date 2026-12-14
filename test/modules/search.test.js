@@ -149,6 +149,7 @@ function recorder() {
       method: request.method,
       path: url.pathname,
       query: Object.fromEntries(url.searchParams),
+      headers: Object.fromEntries(request.headers),
       body,
     });
     const response = await getResponse(server.listHandlers(), request);
@@ -2082,6 +2083,294 @@ describe('track', () => {
     const err = await rejection(search.track(OW));
     expect(err).toBeInstanceOf(UnsupportedError);
     expect(err.feature).toBe('alerts.create');
+  });
+});
+
+// ── edge cases ───────────────────────────────────────────────────────────────────────────────────
+
+describe('edge cases', () => {
+  /** A server-sent event response made of `[event, data]` frames. */
+  const sse = (frames) =>
+    new HttpResponse(
+      new ReadableStream({
+        start(controller) {
+          const encoder = new TextEncoder();
+          for (const [event, data] of frames) {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+            );
+          }
+          controller.close();
+        },
+      }),
+      { headers: { 'Content-Type': 'text/event-stream' } }
+    );
+
+  it('keepPrevious leaves the previous results on screen until the first batch', async () => {
+    const { t, search } = setup();
+    await search.create(COMBINED);
+    search.setFilters({ stops: [0] });
+    const pending = search.create(OW, { keepPrevious: true });
+    expect(search.status()).toBe('pending');
+    expect(search.current().id).toBe('srch_1');
+    expect(search.visibleOffers()).toHaveLength(7);
+    await pending;
+    expect(search.current().id).toBe('srch_2');
+    expect(search.visibleOffers()).toHaveLength(7);
+    // a new search starts from the default filters and sort
+    expect(t.store.getState().search.filters.stops).toEqual([]);
+
+    // without it the slice is emptied at once
+    const next = search.create(COMBINED);
+    expect(search.current()).toBeNull();
+    expect(search.visibleOffers()).toEqual([]);
+    await next;
+  });
+
+  it("resultMode 'auto' takes what the backend answers and never fans out", async () => {
+    const { search, count } = setup({
+      mock: { split: 'unsupported' },
+      config: { search: { mode: 'poll', resultMode: 'auto' } },
+    });
+    const session = await search.create(RT);
+    expect(count('POST', SEARCH_PATH)).toBe(1);
+    expect(session.resultMode).toBe('combined');
+
+    const native = setup({ config: { search: { mode: 'poll', resultMode: 'auto' } } });
+    expect((await native.search.create(RT)).resultMode).toBe('per_slice');
+  });
+
+  it('keeps inline upsell offers out of the lists but resolvable by id', async () => {
+    const upsold = msw.post(`${BASE}${SEARCH_PATH}`, () =>
+      HttpResponse.json(
+        facade('up_1', (e) => {
+          e.data.find((o) => o.id === '2').isUpsellOffer = true;
+          e.data.find((o) => o.id === '1').upsellFlightOfferIds = ['2'];
+        })
+      )
+    );
+    const { t, search } = setup({ extra: [upsold] });
+    const session = await search.create(COMBINED);
+    expect(session.offers.map((o) => o.id)).not.toContain('up_1:2');
+    expect(session.offers).toHaveLength(7);
+    const { byId } = t.store.getState().search.offers;
+    expect(byId['up_1:2'].isUpsell).toBe(true);
+    expect(byId['up_1:1'].upsellOfferIds).toEqual(['up_1:2']);
+  });
+
+  it('fans out against a facade without session ids', async () => {
+    const plain = msw.post(`${BASE}${SEARCH_PATH}`, async ({ request }) => {
+      const body = await request.clone().json();
+      const envelope = JSON.parse(JSON.stringify(roundtrip));
+      if (body.originDestinations.length === 1) {
+        const wanted = body.originDestinations[0].originLocationCode === 'DEL' ? '1' : '2';
+        const ids = envelope.meta.oneWayCombinations.find(
+          (c) => c.originDestinationId === wanted
+        ).flightOfferIds;
+        envelope.data = envelope.data
+          .filter((o) => ids.includes(o.id))
+          .map((o) => ({ ...o, oneWay: false }));
+      } else {
+        envelope.data = envelope.data.filter((o) => !o.oneWay);
+      }
+      envelope.meta = { count: envelope.data.length };
+      return HttpResponse.json(envelope);
+    });
+    const { search, count } = setup({ mock: { pending: 3 }, extra: [plain] });
+    const session = await search.create(RT);
+    expect(count('POST', SEARCH_PATH)).toBe(3);
+    expect(session.id).toMatch(/^local-/);
+    expect(session.status).toBe('complete');
+    expect(session.meta.sessionMode).toBe('fanout');
+    expect(session.sliceOffers.map((l) => l.map((o) => o.id))).toEqual([
+      [`${session.id}-0:9`, `${session.id}-0:10`, `${session.id}-0:11`],
+      [`${session.id}-1:12`, `${session.id}-1:13`, `${session.id}-1:14`],
+    ]);
+    expect(session.offers[0].id).toBe(`${session.id}:1`);
+  });
+
+  it('reloading the current fan-out session keeps its slices and resumes their polls', async () => {
+    const { t, search, count } = setup({ mock: { split: 'unsupported', pending: 1 } });
+    await search.create(RT, { autoPoll: false });
+    search.setFilters({ stops: [0] });
+    const session = await search.get('srch_1');
+    expect(count('GET', '/v1/flights/search/srch_1')).toBe(1);
+    expect(session.resultMode).toBe('per_slice');
+    expect(session.meta.sessionMode).toBe('fanout');
+    expect(session.sliceOffers.map((l) => l.length)).toEqual([7, 7]);
+    expect(session.status).toBe('streaming');
+    expect(t.store.getState().search.filters.stops).toEqual([0]); // the user's filters survive
+    await advance(t, 1500);
+    expect(count('GET', SESSION_RE)).toBe(3);
+    expect(search.status()).toBe('complete');
+  });
+
+  it('a stream batch without meta does not end the stream; complete does', async () => {
+    const batches = msw.get(`${BASE}/v1/flights/search/:id/stream`, () => {
+      const first = JSON.parse(JSON.stringify(roundtrip));
+      first.data = first.data.slice(0, 3);
+      delete first.meta;
+      const second = JSON.parse(JSON.stringify(roundtrip));
+      second.data = second.data.slice(3, 8);
+      delete second.meta;
+      return sse([
+        ['results', first],
+        ['results', second],
+        ['complete', { status: 'complete' }],
+      ]);
+    });
+    const empty = msw.post(`${BASE}${SEARCH_PATH}`, () =>
+      HttpResponse.json(
+        facade('str_1', (e) => {
+          e.data = [];
+          e.meta = {
+            ...e.meta,
+            oneWayCombinations: [],
+            count: 0,
+            status: 'pending',
+            providersPending: 3,
+          };
+        })
+      )
+    );
+    const { t, search } = setup({
+      extra: [batches, empty],
+      config: { search: { mode: 'stream' } },
+    });
+    const session = await search.create(COMBINED);
+    expect(session.status).toBe('streaming');
+    expect(session.offers).toEqual([]);
+    await until(() => search.status() === 'complete', 'stream complete');
+    expect(search.current().offers.map((o) => o.id)).toEqual(
+      [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `str_1:${n}`)
+    );
+    const results = t.emitted('search:results').map((e) => e.payload);
+    expect(results.map((r) => [r.added, r.status, r.providersPending])).toEqual([
+      [0, 'streaming', 3],
+      [3, 'streaming', 1],
+      [5, 'streaming', 1],
+    ]);
+    expect(types(t, 'search:complete')).toHaveLength(1);
+    // tags and facets were recomputed over the merged set
+    expect(search.current().offers.filter((o) => o.tags.includes('cheapest'))).toHaveLength(1);
+    expect(search.facets().airlines.length).toBeGreaterThan(2);
+  });
+
+  it('a failing or vanished stream ends the search accordingly', async () => {
+    const failing = msw.get(`${BASE}/v1/flights/search/:id/stream`, () =>
+      sse([
+        [
+          'error',
+          {
+            type: `${BASE}/problems/internal-error`,
+            title: 'x',
+            status: 500,
+            code: 'INTERNAL_ERROR',
+          },
+        ],
+      ])
+    );
+    const broken = setup({
+      mock: { pending: 2 },
+      extra: [failing],
+      config: { search: { mode: 'stream' } },
+    });
+    await broken.search.create(OW);
+    await until(() => broken.search.status() === 'error', 'stream error');
+    expect(broken.t.store.getState().search.error).toMatchObject({
+      status: 500,
+      code: 'INTERNAL_ERROR',
+    });
+    expect(types(broken.t, 'search:error')).toHaveLength(1);
+    expect(broken.search.current().offers).toHaveLength(7);
+
+    const gone = setup({
+      mock: { pending: 2, scenario: { poll: 'expired' } },
+      config: { search: { mode: 'stream' } },
+    });
+    await gone.search.create(OW);
+    await until(() => gone.search.status() === 'expired', 'stream expired');
+    expect(types(gone.t, 'search:expired')).toHaveLength(1);
+    expect(types(gone.t, 'search:error')).toHaveLength(0);
+  });
+
+  it('a failing re-query of a server-filtered session keeps the results', async () => {
+    const { t, search, db } = setup({ mock: { serverFiltered: true } });
+    await search.create(COMBINED);
+    const failing = msw.get(`${BASE}/v1/flights/search/:id`, () =>
+      HttpResponse.json(
+        {
+          type: `${BASE}/problems/internal-error`,
+          title: 'x',
+          status: 500,
+          code: 'INTERNAL_ERROR',
+        },
+        { status: 500, headers: { 'Content-Type': 'application/problem+json' } }
+      )
+    );
+    server.use(failing);
+    search.setFilters({ stops: [0] });
+    await advance(t, 250);
+    expect(search.status()).toBe('complete');
+    expect(search.current().offers).toHaveLength(8);
+    expect(t.emitted('search:error')[0].payload).toMatchObject({
+      recoverable: true,
+      sessionId: 'srch_1',
+    });
+    expect(t.store.getState().search.error).toBeNull();
+
+    // … while a session that is gone expires
+    server.resetHandlers();
+    server.use(...createHandlers({ db, now: () => Date.now(), pending: 0, serverFiltered: true }));
+    db.collection('search.sessions').clear();
+    search.setFilters({ stops: [1] });
+    await advance(t, 250);
+    expect(search.status()).toBe('expired');
+  });
+
+  it('page marks the search expired when the session is gone', async () => {
+    const { search, db } = setup({ mock: { pageSize: 5 } });
+    await search.create(COMBINED);
+    db.collection('search.sessions').clear();
+    expect(await rejection(search.page())).toBeInstanceOf(SearchExpiredError);
+    expect(search.status()).toBe('expired');
+    expect(search.current().offers).toHaveLength(5);
+  });
+
+  it('forwards the request options to http', async () => {
+    const { search, calls } = setup({ mock: { pending: 1 } });
+    await search.create(OW, { autoPoll: false }, { headers: { 'X-Trace': 'create' } });
+    expect(calls[0].headers['x-trace']).toBe('create');
+    await search.poll(undefined, { headers: { 'X-Trace': 'poll' } });
+    expect(calls[1].headers['x-trace']).toBe('poll');
+    await search.flexibleDates(
+      OW,
+      { days: 1 },
+      { headers: { 'X-Trace': 'grid' }, query: { market: 'IN' } }
+    );
+    expect(calls[2].headers['x-trace']).toBe('grid');
+    expect(calls[2].query).toMatchObject({ market: 'IN', origin: 'DEL', days: '1' });
+    const aborted = await rejection(
+      search.explore({ origin: 'DEL' }, { signal: AbortSignal.abort() })
+    );
+    expect(aborted).toBeInstanceOf(AbortError);
+    expect(calls).toHaveLength(3);
+    // an auxiliary request never disturbs the search
+    expect(search.status()).toBe('complete');
+  });
+
+  it('survives unusable limits and a corrupt stored history', () => {
+    const t = createTestContext({ fetch: recorder().fetch });
+    t.storage.set('state:search', { v: 1, d: { history: [null, 'x', { slices: 'nope' }, RT] } });
+    const search = createSearchModule(t.ctx);
+    cleanup.push({ destroy: () => (search.destroy(), t.destroy()) });
+    expect(search.history.list()).toEqual([{ slices: 'nope' }, RT]);
+    // the first entry has no usable slice: the form falls back to the defaults
+    expect(search.defaults().slices).toEqual([{ origin: '', destination: '', date: '2027-06-08' }]);
+
+    t.store.set('bootstrap', { limits: { infantMax: 14, childMax: 12 } });
+    expect(search.validate(RT)).toEqual({ valid: true, issues: [] });
+    expect(search.validate({ ...RT, passengers: { adults: 0 } }).valid).toBe(false);
   });
 });
 

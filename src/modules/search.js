@@ -145,6 +145,8 @@ const SESSION_TTL_MS = 20 * 60 * 1000;
 const DEFAULT_POLL_INTERVAL_MS = 1500;
 const DEFAULT_MAX_POLL_MS = 45000;
 const STREAM_MAX_RECONNECTS = 3;
+/** Prefix of the session id minted for a response whose facade names none. */
+const LOCAL_PREFIX = 'local-';
 const MAX_FLEX_DAYS = 3;
 /** Largest delay `setTimeout` honours (2^31 − 1 ms). */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -986,7 +988,7 @@ export function createSearchModule(ctx) {
   function adoptSessionId(/** @type {Run} */ run, /** @type {unknown} */ envelope) {
     const id = str(envelopeMeta(envelope).sessionId);
     if (id) run.sessionId = id;
-    else if (!run.sessionId) run.sessionId = `local-${shortId(10)}`;
+    else if (!run.sessionId) run.sessionId = `${LOCAL_PREFIX}${shortId(10)}`;
   }
 
   /**
@@ -1072,9 +1074,13 @@ export function createSearchModule(ctx) {
   function runPending(run) {
     if (run.mode === 'single') return 0;
     if (run.subs) {
-      return run.subs.reduce((n, sub) => n + (sub ? pendingOf(envelopeMeta(sub)) : 0), 0);
+      return run.subs.reduce((n, sub) => {
+        const meta = envelopeMeta(sub);
+        return n + (str(meta.sessionId) ? pendingOf(meta) : 0);
+      }, 0);
     }
-    if (!str(envelopeMeta(run.primary).sessionId)) return 0;
+    // Without a facade session there is nothing to ask again.
+    if (!run.sessionId || run.sessionId.startsWith(LOCAL_PREFIX)) return 0;
     return pendingOf(envelopeMeta(run.primary));
   }
 
@@ -1083,7 +1089,7 @@ export function createSearchModule(ctx) {
    * fresh result set), visible ids, summary and meta.
    * @param {Run} run
    * @param {SearchSession} session
-   * @param {{ action: string, status?: SearchState['status'], replaceLists?: boolean }} how
+   * @param {{ action: string, status?: SearchState['status'], replaceLists?: boolean, pending?: number }} how
    * @returns {{ ids: string[], added: number }}  the ids of the batch and how many were new
    */
   function applyBatch(run, session, how) {
@@ -1166,7 +1172,7 @@ export function createSearchModule(ctx) {
         : Math.max(session.meta.total, previousMeta ? previousMeta.total : 0),
       currency,
       expiresAt: str(session.meta.expiresAt) || prev.expiresAt || '',
-      providersPending: runPending(run),
+      providersPending: how.pending === undefined ? runPending(run) : how.pending,
       sessionMode: /** @type {any} */ (run.sessionMode),
     };
     const cursor = str(facade.cursor);
@@ -1274,7 +1280,7 @@ export function createSearchModule(ctx) {
   /**
    * Apply a batch, arm the expiry and emit `search:results` (+ `search:complete` once).
    * @param {Run} run @param {SearchSession} session
-   * @param {{ action: string, complete: boolean, keepStatus?: boolean, replaceLists?: boolean }} how
+   * @param {{ action: string, complete: boolean, keepStatus?: boolean, replaceLists?: boolean, pending?: number }} how
    * @returns {{ ids: string[], added: number }}
    */
   function commit(run, session, how) {
@@ -1288,6 +1294,7 @@ export function createSearchModule(ctx) {
       action: how.action,
       status,
       replaceLists: how.replaceLists,
+      pending: how.pending,
     });
     const s = state();
     armExpiry(run, s.expiresAt);
@@ -1359,14 +1366,15 @@ export function createSearchModule(ctx) {
       const subs = run.subs;
       await Promise.all(
         subs.map(async (sub, i) => {
-          const id = run.subIds[i];
-          if (!sub || !id || pendingOf(envelopeMeta(sub)) === 0) return;
+          const meta = envelopeMeta(sub);
+          const id = str(meta.sessionId);
+          if (!id || pendingOf(meta) === 0) return;
           subs[i] = await request(id);
         })
       );
     } else {
       const id = run.sessionId;
-      if (!id || id.startsWith('local-')) return { complete: true };
+      if (!id || id.startsWith(LOCAL_PREFIX)) return { complete: true };
       run.primary = await request(id);
       adoptSessionId(run, run.primary);
     }
@@ -1478,8 +1486,19 @@ export function createSearchModule(ctx) {
             adoptSessionId(run, data);
             const session = await build(run);
             if (run.stopped || !isLive(run)) break;
-            const done = type === 'complete' || type === 'done' || runPending(run) === 0;
-            commit(run, session, { action: 'search/stream', complete: done });
+            // A batch may come without meta: only an explicit signal ends the stream early.
+            const meta = envelopeMeta(data);
+            const pending = pendingOf(meta);
+            const done =
+              type === 'complete' ||
+              type === 'done' ||
+              lower(meta.status) === 'complete' ||
+              (num(meta.providersPending) === 0 && pending === 0);
+            commit(run, session, {
+              action: 'search/stream',
+              complete: done,
+              pending: done ? 0 : Math.max(1, pending),
+            });
             if (done) break;
           } else if (type === 'complete' || type === 'done') {
             finish(run);
@@ -1503,7 +1522,8 @@ export function createSearchModule(ctx) {
   /** Keep a run that is not complete moving: stream when asked for and possible, else poll. */
   function background(/** @type {Run} */ run) {
     const id = run.sessionId;
-    if (run.mode === 'stream' && !run.subs && id && !id.startsWith('local-')) openStream(run, id);
+    if (run.mode === 'stream' && !run.subs && id && !id.startsWith(LOCAL_PREFIX))
+      openStream(run, id);
     else startPolling(run);
   }
 
@@ -1729,8 +1749,11 @@ export function createSearchModule(ctx) {
     });
     run.sessionId = id;
     if (same && previous) {
+      // Same result set: keep what the run knows (fan-out sessions, hydrated places).
       run.sessionMode = previous.sessionMode;
       run.places = previous.places;
+      run.subs = previous.subs;
+      run.subIds = previous.subIds;
     } else {
       store.set(
         SLICE,
