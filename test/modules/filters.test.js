@@ -346,6 +346,30 @@ describe('applyFilters / matches', () => {
     expect(summarize(offers).cheapest.id).toBe('p1');
   });
 
+  it('reads numeric bounds that arrive as strings and ignores empty or non-numeric ones', () => {
+    // a bound from a URL or a form field must filter, not be dropped without a word
+    expect(filtered({ price: { max: '25500.5' } })).toEqual(['o03', 'o05', 'o06', 'o07', 'o09']);
+    expect(filtered({ price: { min: '30000', max: ' 36000 ' } })).toEqual([
+      'o01',
+      'o08',
+      'o10',
+      'o12',
+    ]);
+    expect(filtered({ durationMax: '455' })).toEqual(without('o05', 'o06', 'o07'));
+    expect(filtered({ layoverMin: '120', layoverMax: '180' })).toEqual(
+      without('o04', 'o05', 'o06', 'o07')
+    );
+    const empty = { price: { min: '', max: 'cheap' }, durationMax: ' ', layoverMax: null };
+    expect(filtered(empty)).toEqual(ALL);
+    expect(filtered({ price: { min: true, max: [30000] }, layoverMin: {} })).toEqual(ALL);
+    expect(isDefault(empty, FACETS)).toBe(true);
+    expect(isDefault({ price: { max: '30000' } }, FACETS)).toBe(false);
+    expect(isDefault({ price: { max: '42000' }, durationMax: '845' }, FACETS)).toBe(true);
+    expect(activeChips({ price: { max: '30000' } }, FACETS, undefined, { locale: 'en' })).toEqual([
+      { key: 'price', label: 'Up to ₹30,000', remove: { price: {} } },
+    ]);
+  });
+
   it('departure: buckets are keyed by slice index and read the airport-local first departure', () => {
     expect(filtered({ departure: { 0: ['morning'] } })).toEqual(['o01', 'o08']);
     expect(filtered({ departure: { 0: ['early_morning'] } })).toEqual([
@@ -448,6 +472,31 @@ describe('applyFilters / matches', () => {
       without('o04', 'o06', 'o07', 'o12')
     );
     expect(filtered({ excludeAirports: ['DXB'] })).toEqual([]);
+  });
+
+  it('excludeAirports: a technical stop touches its airport without being a connection', () => {
+    const slice = buildSlice('ts-s', OUT.A);
+    const stop = {
+      airport: place('MCT'),
+      arrivalAt: '2026-11-02T07:40:00+04:00',
+      departureAt: '2026-11-02T08:25:00+04:00',
+      durationMinutes: 45,
+    };
+    const unknown = { airport: { code: '', name: '' }, durationMinutes: 0 };
+    const stopping = buildOffer(
+      'ts',
+      [{ ...slice, segments: [{ ...slice.segments[0], technicalStops: [stop, unknown, null] }] }],
+      '100.00'
+    );
+    expect(matches(stopping, { excludeAirports: ['MCT'] })).toBe(false);
+    expect(matches(stopping, { excludeAirports: ['mct', 'DOH'] })).toBe(false);
+    expect(matches(stopping, { excludeAirports: ['DOH'] })).toBe(true);
+    // still one flight: no stop for the stops filter, no connection for the layover filters
+    expect(matches(stopping, { stops: [0], layoverAirports: ['DOH'], layoverMax: 10 })).toBe(true);
+    const facets = computeFacets([stopping]);
+    expect(facets.stops).toEqual([{ value: 0, count: 1, minPrice: inr('100.00') }]);
+    expect(facets.layoverAirports).toEqual([]);
+    expect(facets.layover).toEqual({ min: 0, max: 0 });
   });
 
   it('baggageIncluded / refundable: true requires the feature, false restricts nothing', () => {
@@ -601,6 +650,19 @@ describe('applyFilters / matches', () => {
     expect(facets.layoverAirports).toEqual([
       { value: 'DOH', count: 1, minPrice: inr('5000.00'), label: 'Doha' },
     ]);
+  });
+
+  it('completes a layover list that is shorter than the connections of the slice', () => {
+    // two connections (BOM 140 min, MCT 105 min) but only the first one is listed
+    const slice = buildSlice('lv-s', OUT.G);
+    const partial = buildOffer('lv', [{ ...slice, layovers: [slice.layovers[0]] }], '100.00');
+    expect(matches(partial, { layoverAirports: ['BOM'] })).toBe(false);
+    expect(matches(partial, { layoverAirports: ['BOM', 'MCT'] })).toBe(true);
+    expect(matches(partial, { layoverMin: 105 })).toBe(true);
+    expect(matches(partial, { layoverMin: 106 })).toBe(false);
+    const facets = computeFacets([partial]);
+    expect(facets.layover).toEqual({ min: 105, max: 140 });
+    expect(facets.layoverAirports.map((b) => b.label)).toEqual(['Mumbai', 'Muscat']);
   });
 });
 
@@ -882,6 +944,12 @@ describe('sortOffers', () => {
       code: 'invalid_sort_dir',
     });
     expect(issueOf(() => sortOffers(OFFERS, 42))).toMatchObject({ path: 'sort' });
+    // a value without a string form is still reported as a ValidationError, not as a TypeError
+    expect(issueOf(() => sortOffers(OFFERS, { key: Object.create(null) }))).toMatchObject({
+      path: 'sort.key',
+      code: 'invalid_sort_key',
+      params: { value: 'object' },
+    });
     expect(issueOf(() => rank(OFFERS, { price: -1 }))).toMatchObject({
       path: 'weights.price',
       code: 'invalid_weight',
@@ -898,25 +966,70 @@ describe('sortOffers', () => {
 describe('tagOffers / summarize', () => {
   const tagsById = (offers) => Object.fromEntries(offers.map((o) => [o.id, o.tags]));
 
-  it('awards each tag to exactly one offer, ties broken by the smaller id', () => {
+  it('awards each tag to exactly one offer, ties broken by the better best score', () => {
     const tagged = tagOffers(OFFERS);
     for (const tag of ['cheapest', 'fastest', 'best', 'earliest']) {
       expect(tagged.filter((o) => o.tags.includes(tag))).toHaveLength(1);
     }
+    // best scores (see sortOffers): o03 .039 · o06 .325 · o07 .408 · o12 .416 · o04 .470
     expect(tagsById(tagged)).toEqual({
-      o01: ['fastest'], // 425 min like six others: smallest id
+      o01: [],
       o02: [],
-      o03: ['best'],
-      o04: ['earliest'], // 03:50 like o12: smaller id
+      o03: ['fastest', 'best'], // 425 min like six others: the best of them (and the cheapest)
+      o04: [],
       o05: [],
-      o06: ['cheapest'], // 19000 like o07: smaller id
+      o06: ['cheapest'], // 19000 like o07, which needs two stops and a self-transfer
       o07: [],
       o08: [],
       o09: [],
       o10: [],
       o11: [],
-      o12: [],
+      o12: ['earliest'], // 03:50 like o04, whose return takes 390 min instead of 200
     });
+  });
+
+  it('breaks a tie on equal scores by the smaller id, in natural order', () => {
+    // three identical itineraries at one price: only the id tells them apart
+    const twins = ['s:10', 's:9', 's:2'].map((id) =>
+      buildOffer(id, [buildSlice(id, OUT.A)], '500')
+    );
+    for (const offers of [twins, twins.slice().reverse(), [twins[1], twins[2], twins[0]]]) {
+      expect(tagsById(tagOffers(offers))).toEqual({
+        's:2': ['cheapest', 'fastest', 'best', 'earliest'],
+        's:9': [],
+        's:10': [],
+      });
+      const summary = summarize(offers);
+      expect(summary.cheapest).toBe(twins[2]);
+      expect(summary.best).toBe(twins[2]);
+    }
+    // zero padding does not make two ids equal: the tie still has one winner in every order
+    const padded = ['a-07', 'a-7'].map((id) => buildOffer(id, [buildSlice(id, OUT.A)], '500'));
+    expect(summarize(padded).cheapest.id).toBe('a-07');
+    expect(summarize(padded.slice().reverse()).cheapest.id).toBe('a-07');
+    // a non-numeric part decides before a later number does
+    const mixed = ['b:1', 'a:2'].map((id) => buildOffer(id, [buildSlice(id, OUT.A)], '500'));
+    expect(summarize(mixed).fastest.id).toBe('a:2');
+  });
+
+  it('gives fastest and earliest to the offer worth taking, not to a dearer twin', () => {
+    // the same flights sold in economy and, at four times the price, in business
+    const business = roundTrip('f1', 'A', 'A', '123000.00', { cabins: ['business', 'business'] });
+    const economy = roundTrip('f2', 'A', 'A', '30000.00');
+    const slower = roundTrip('f3', 'D', 'A', '20000.00'); // cheapest and earliest (03:50)
+    for (const offers of [
+      [business, economy, slower],
+      [slower, economy, business],
+    ]) {
+      const summary = summarize(offers);
+      expect(summary.fastest).toBe(economy);
+      expect(summary.cheapest).toBe(slower);
+      expect(summary.earliest).toBe(slower);
+    }
+    expect(tagOffers([business, economy]).map((o) => o.tags)).toEqual([
+      [],
+      ['cheapest', 'fastest', 'best', 'earliest'],
+    ]);
   });
 
   it('is deterministic whatever the input order', () => {
@@ -956,20 +1069,40 @@ describe('tagOffers / summarize', () => {
     expect(tagOffers(undefined)).toEqual([]);
     expect(summarize([])).toEqual({ count: 0 });
     expect(summarize(undefined)).toEqual({ count: 0 });
+    // entries that are not offers are counted but never win a highlight
+    expect(summarize([null])).toEqual({ count: 1 });
+    expect(summarize([null, 'junk', 7])).toEqual({ count: 3 });
+  });
+
+  it('carries raw and every other field over by reference', () => {
+    const raw = deepFreeze({ type: 'flight-offer', id: '1', itineraries: [{ segments: [] }] });
+    const offer = deepFreeze({ ...OFFERS[0], id: 'r1', raw, source: 'GDS', tags: ['recommended'] });
+    const [tagged] = tagOffers([offer]);
+    expect(tagged.raw).toBe(raw);
+    expect(tagged.price).toBe(offer.price);
+    expect(tagged.source).toBe('GDS');
+    expect(tagged.tags).toEqual(['cheapest', 'fastest', 'best', 'earliest', 'recommended']);
+    expect(offer.tags).toEqual(['recommended']);
+    // the other functions hand back the very same objects
+    expect(applyFilters([offer], { stops: [0] })[0]).toBe(offer);
+    expect(sortOffers([offer], { key: 'price' })[0]).toBe(offer);
+    expect(dedupeOffers([offer])[0]).toBe(offer);
+    expect(summarize([offer]).best).toBe(offer);
+    expect([...groupBySlice([offer], 0).values()][0][0]).toBe(offer);
   });
 
   it('summarize returns the same winners as the original objects', () => {
     const summary = summarize(OFFERS);
     expect(summary.count).toBe(12);
     expect(summary.cheapest).toBe(OFFERS[5]);
-    expect(summary.fastest).toBe(OFFERS[0]);
+    expect(summary.fastest).toBe(OFFERS[2]);
     expect(summary.best).toBe(OFFERS[2]);
-    expect(summary.earliest).toBe(OFFERS[3]);
+    expect(summary.earliest).toBe(OFFERS[11]);
     const shuffled = summarize(reorder(OFFERS));
     expect(shuffled.cheapest).toBe(OFFERS[5]);
-    expect(shuffled.fastest).toBe(OFFERS[0]);
+    expect(shuffled.fastest).toBe(OFFERS[2]);
     expect(shuffled.best).toBe(OFFERS[2]);
-    expect(shuffled.earliest).toBe(OFFERS[3]);
+    expect(shuffled.earliest).toBe(OFFERS[11]);
   });
 
   it('custom weights move the best tag', () => {
@@ -1186,6 +1319,20 @@ describe('computeFacets', () => {
     expect(computeFacets(offers).stops).toEqual([{ value: 0, count: 2, minPrice: inr('1199.50') }]);
     expect(priceBounds(offers)).toEqual({ min: 1199.5, max: 1200 });
   });
+
+  it('bounds the per-slice facets when an offer carries a junk slice index', () => {
+    const junk = { ...sliceOffer('j1', 0, OUT.A, '100.00'), sliceIndex: 4e9 };
+    const facets = computeFacets([junk, OFFERS[0]], { sliceCount: 1e12 });
+    expect(Object.keys(facets.departure)).toHaveLength(64);
+    expect(Object.keys(facets.arrival)).toHaveLength(64);
+    // o01 (06:45 → 09:00) is counted under its slices, the junk index under none
+    expect(facets.departure[0].map((b) => b.count)).toEqual([0, 1, 0, 0]);
+    expect(facets.departure[63].map((b) => b.count)).toEqual([0, 0, 0, 0]);
+    expect(facets.stops).toEqual([{ value: 0, count: 2, minPrice: inr('100.00') }]);
+    // filters still address the offer by the index it carries
+    expect(matches(junk, { departure: { 4000000000: ['evening'] } })).toBe(false);
+    expect(matches(junk, { departure: { 4000000000: ['morning'] } })).toBe(true);
+  });
 });
 
 // ── priceBounds / priceHistogram ────────────────────────────────────────────────────────────────
@@ -1217,10 +1364,52 @@ describe('priceBounds / priceHistogram', () => {
     expect(priceHistogram(undefined)).toEqual(new Array(20).fill(0));
   });
 
-  it('rejects a bin count that is not a positive integer', () => {
-    for (const bins of [0, -1, 2.5, '20']) {
+  it('rejects a bin count that is not an integer between 1 and 1000', () => {
+    for (const bins of [0, -1, 2.5, '20', 1001, 1e9, Number.POSITIVE_INFINITY]) {
       expect(() => priceHistogram(OFFERS, bins)).toThrow(ValidationError);
     }
+    // a billion bins is refused before anything is allocated
+    let issue;
+    try {
+      priceHistogram(OFFERS, 1e9);
+    } catch (e) {
+      issue = e.issues[0];
+    }
+    expect(issue).toMatchObject({
+      path: 'bins',
+      code: 'invalid_bins',
+      params: { value: '1000000000' },
+    });
+    const widest = priceHistogram(OFFERS, 1000);
+    expect(widest).toHaveLength(1000);
+    expect(total(widest)).toBe(12);
+    expect(widest[0]).toBe(2);
+    expect(widest[999]).toBe(1);
+  });
+
+  it('bins on exact minor units: a price on a bin boundary falls in the upper bin', () => {
+    const priced = (id, amount, currency = 'INR') =>
+      buildOffer(id, [buildSlice(`${id}-s`, OUT.A)], undefined, { total: { amount, currency } });
+    // in floating point (0.30 − 0.10) / (0.50 − 0.10) · 2 is 0.999…, which would land in bin 0
+    const cents = [priced('x1', '0.10'), priced('x2', '0.30'), priced('x3', '0.50')];
+    expect(priceHistogram(cents, 2)).toEqual([1, 2]);
+    expect(priceHistogram(cents, 4)).toEqual([1, 0, 1, 1]);
+    // … and (1.20 − 0.10) / (2.10 − 0.10) · 20 is 10.999…: bin 11, not bin 10
+    const wide = [priced('y1', '0.10'), priced('y2', '1.20'), priced('y3', '2.10')];
+    const expected = new Array(20).fill(0);
+    expected[0] = 1;
+    expected[11] = 1;
+    expected[19] = 1;
+    expect(priceHistogram(wide)).toEqual(expected);
+    expect(computeFacets(wide).price).toEqual({ min: 0.1, max: 2.1, histogram: expected });
+    // a currency without minor units, and amounts the wire sends without padding
+    const yen = [
+      priced('z1', '1000', 'JPY'),
+      priced('z2', '1500', 'JPY'),
+      priced('z3', 2000, 'JPY'),
+    ];
+    expect(priceHistogram(yen, 2)).toEqual([1, 2]);
+    expect(priceBounds(yen)).toEqual({ min: 1000, max: 2000 });
   });
 });
 
@@ -1586,6 +1775,30 @@ describe('mergeFacets', () => {
     expect(mergeFacets(FACETS, undefined)).not.toBe(FACETS);
   });
 
+  it('a side with a price range but no distribution widens the range and adds no counts', () => {
+    // facets a backend sends with bounds only (no histogram)
+    const rangeOnly = { price: { min: 15000, max: 50000, histogram: [] } };
+    for (const merged of [mergeFacets(FACETS, rangeOnly), mergeFacets(rangeOnly, FACETS)]) {
+      expect(merged.price.min).toBe(15000);
+      expect(merged.price.max).toBe(50000);
+      expect(merged.price.histogram).toHaveLength(20);
+      expect(total(merged.price.histogram)).toBe(12);
+      expect(merged.stops).toEqual(FACETS.stops);
+    }
+    expect(mergeFacets(rangeOnly, undefined).price).toEqual({
+      min: 15000,
+      max: 50000,
+      histogram: new Array(20).fill(0),
+    });
+    // such facets still bound the prices for isDefault / activeChips
+    expect(isDefault({ price: { min: 15000, max: 50000 } }, rangeOnly)).toBe(true);
+    expect(isDefault({ price: { max: 49999 } }, rangeOnly)).toBe(false);
+    expect(activeChips({ price: { min: 15000, max: 60000 } }, rangeOnly)).toEqual([]);
+    // counts that are not positive numbers read as zero
+    const negative = { price: { min: 0, max: 0, histogram: [-3, 'x', null] } };
+    expect(mergeFacets(FACETS, negative).price).toEqual(FACETS.price);
+  });
+
   it('merges per-slice facets of split results under their own slice index', () => {
     const outbound = [
       sliceOffer('so1', 0, OUT.A, '15000.00'),
@@ -1657,6 +1870,63 @@ describe('dedupeOffers', () => {
     expect(dedupeOffers(undefined)).toEqual([]);
   });
 
+  it('keeps the same flights in another cabin: a dearer cabin is another product', () => {
+    const economy = twin('c1', '30000.00');
+    const business = twin('c2', '90000.00', { cabins: ['business', 'business'] });
+    const mixed = twin('c3', '60000.00', { cabins: ['economy', 'business'] });
+    const dearerEconomy = twin('c4', '31000.00');
+    const cheaperBusiness = twin('c5', '85000.00', { cabins: ['business', 'business'] });
+    const out = dedupeOffers([economy, business, mixed, dearerEconomy, cheaperBusiness]);
+    // duplicates only within a cabin; the cheaper business fare takes the first one's place
+    expect(ids(out)).toEqual(['c1', 'c5', 'c3']);
+    // … so the cabin filter still has a business fare to show after de-duplication
+    expect(ids(applyFilters(out, { cabinOnly: 'business' }))).toEqual(['c5']);
+    expect(ids(applyFilters(out, { cabinOnly: 'economy' }))).toEqual(['c1']);
+    // the spelling of a cabin does not make another product
+    const shouting = twin('c6', '29000.00', { cabins: ['ECONOMY', ' Economy '] });
+    expect(ids(dedupeOffers([economy, shouting]))).toEqual(['c6']);
+    // offers that do not state a cabin are duplicates of each other, not of a known cabin
+    const bare = (id, amount) => {
+      const offer = twin(id, amount);
+      const strip = (slice) => ({
+        ...slice,
+        segments: slice.segments.map((s) => ({ ...s, cabin: undefined })),
+      });
+      return { ...offer, slices: offer.slices.map(strip) };
+    };
+    expect(ids(dedupeOffers([bare('c7', '500.00'), bare('c8', '400.00'), economy]))).toEqual([
+      'c8',
+      'c1',
+    ]);
+  });
+
+  it('reads a flight designator in any spelling as the same flight', () => {
+    const spelled = (id, amount, flightNumber) => {
+      const slice = buildSlice(`${id}-s`, OUT.A); // AI 915 at 06:45
+      return buildOffer(
+        id,
+        [{ ...slice, segments: [{ ...slice.segments[0], flightNumber }] }],
+        amount
+      );
+    };
+    const offers = [
+      spelled('n1', '9500.00', '915'),
+      spelled('n2', '9400.00', '0915'),
+      spelled('n3', '9300.00', 'AI 915'),
+      spelled('n4', '9200.00', 915),
+      spelled('n5', '9100.00', '916'),
+    ];
+    expect(ids(dedupeOffers(offers))).toEqual(['n4', 'n5']);
+    expect([...groupBySlice(offers, 0).keys()]).toEqual([
+      'AI915@2026-11-02T06:45',
+      'AI916@2026-11-02T06:45',
+    ]);
+    expect([...groupBySlice(offers, 0).values()].map(ids)).toEqual([
+      ['n1', 'n2', 'n3', 'n4'],
+      ['n5'],
+    ]);
+  });
+
   it('de-duplicates per-slice offers as well', () => {
     const list = [
       sliceOffer('s1', 0, OUT.A, '15000.00'),
@@ -1701,6 +1971,60 @@ describe('groupBySlice', () => {
     ]);
     expect(groupBySlice(OFFERS, 2).size).toBe(0);
     expect(groupBySlice(undefined, 0).size).toBe(0);
+  });
+
+  it('never merges on partial evidence: a flight without number or departure time is unknown', () => {
+    const edited = (id, amount, change) => {
+      const slice = buildSlice(`${id}-s`, OUT.A); // AI 915 at 06:45
+      return buildOffer(
+        id,
+        [{ ...slice, segments: [{ ...slice.segments[0], ...change }] }],
+        amount
+      );
+    };
+    // the same flight number on an unknown day may be another day's flight
+    const undated = [
+      edited('p1', '100.00', { departureAt: '' }),
+      edited('p2', '90.00', { departureAt: 'soon' }),
+    ];
+    expect(ids(dedupeOffers(undated))).toEqual(['p1', 'p2']);
+    // two unnumbered flights of one airline at the same minute need not be the same flight
+    const unnumbered = [
+      edited('p3', '100.00', { flightNumber: '' }),
+      edited('p4', '90.00', { flightNumber: null }),
+    ];
+    expect(ids(dedupeOffers(unnumbered))).toEqual(['p3', 'p4']);
+    expect([...groupBySlice([...undated, ...unnumbered], 0).keys()]).toEqual([
+      '#p1-s',
+      '#p2-s',
+      '#p3-s',
+      '#p4-s',
+    ]);
+    // a round trip is only known when both of its slices are
+    const half = (id, amount) => {
+      const offer = roundTrip(id, 'A', 'A', amount);
+      const back = offer.slices[1];
+      return {
+        ...offer,
+        slices: [
+          offer.slices[0],
+          { ...back, segments: [{ ...back.segments[0], flightNumber: '' }] },
+        ],
+      };
+    };
+    const halves = [half('p5', '100.00'), half('p6', '90.00')];
+    expect(ids(dedupeOffers(halves))).toEqual(['p5', 'p6']);
+    expect([...groupBySlice(halves, 0).values()].map(ids)).toEqual([['p5', 'p6']]);
+    expect([...groupBySlice(halves, 1).keys()]).toEqual(['#p5-ret', '#p6-ret']);
+    // … while the way a known time is written makes no difference
+    const spellings = [
+      '2026-11-02T06:45:00+05:30',
+      '2026-11-02T06:45',
+      '2026-11-02 06:45:00',
+      '2026-11-02T06:45:30.250Z',
+    ].map((departureAt, i) => edited(`q${i}`, `${100 - i}.00`, { departureAt }));
+    expect(ids(dedupeOffers(spellings))).toEqual(['q3']);
+    expect([...groupBySlice(spellings, 0).keys()]).toEqual(['AI915@2026-11-02T06:45']);
   });
 
   it('addresses per-slice offers by their trip slice index', () => {
@@ -1836,6 +2160,425 @@ describe('per-slice SliceOffer lists', () => {
 function filteredAll(offers, filters) {
   return ids(applyFilters(offers, filters));
 }
+
+// ── offset-less local times ─────────────────────────────────────────────────────────────────────
+
+describe('offset-less local times (provider content without a time zone)', () => {
+  // What the Amadeus adapter hands over when it cannot attach an offset: wall clocks only
+  // (`localTimeOnly`), scoped ids, and `0` where a duration is unknown.
+  const segment = (id, carrier, number, from, to, dep, arr, durationMinutes) => ({
+    id,
+    marketingCarrier: { code: carrier, name: carrier },
+    operatingCarrier: { code: carrier, name: carrier },
+    flightNumber: number,
+    origin: { code: from },
+    destination: { code: to },
+    departureAt: dep,
+    arrivalAt: arr,
+    durationMinutes,
+    cabin: 'economy',
+    localTimeOnly: true,
+  });
+  const offer = (id, amount, slice) => ({
+    id,
+    slices: [{ id: `${id}:0`, stops: slice.segments.length - 1, layovers: [], ...slice }],
+    price: { total: inr(amount) },
+    tags: [],
+  });
+  // DEL 13:15 (+05:30) → LHR 18:05 (+00:00): 620 min in the air, 290 min between the wall clocks
+  const direct = (id, sliceMinutes, segmentMinutes) =>
+    offer(id, '50000.00', {
+      durationMinutes: sliceMinutes,
+      segments: [
+        segment(
+          `${id}:1`,
+          'AI',
+          '111',
+          'DEL',
+          'LHR',
+          '2026-11-02T13:15:00',
+          '2026-11-02T18:05:00',
+          segmentMinutes
+        ),
+      ],
+    });
+  // DEL 03:50 → DOH 05:35 (255 min), 130 min in Doha, DOH 07:45 → LHR 12:30 (465 min): 850 min in
+  // all, 520 min between the first and the last wall clock
+  const connecting = (id, layovers) =>
+    offer(id, '40000.00', {
+      durationMinutes: 0,
+      layovers,
+      segments: [
+        segment(
+          `${id}:1`,
+          'QR',
+          '571',
+          'DEL',
+          'DOH',
+          '2026-11-02T03:50:00',
+          '2026-11-02T05:35:00',
+          255
+        ),
+        segment(
+          `${id}:2`,
+          'QR',
+          '7',
+          'DOH',
+          'LHR',
+          '2026-11-02T07:45:00',
+          '2026-11-02T12:30:00',
+          465
+        ),
+      ],
+    });
+
+  it('uses the stated duration of the slice, else the sum of its flights and connections', () => {
+    for (const known of [
+      direct('k1', 620, 620),
+      direct('k2', 0, 620),
+      direct('k3', undefined, 620),
+    ]) {
+      expect(matches(known, { durationMax: 620 })).toBe(true);
+      expect(matches(known, { durationMax: 619 })).toBe(false);
+      expect(computeFacets([known]).duration).toEqual({ min: 620, max: 620 });
+      expect(summarize([known]).fastest).toBe(known);
+    }
+    const adapterLayover = {
+      airport: { code: 'DOH' },
+      durationMinutes: 0, // unknown: the adapter could not measure it
+      overnight: false,
+      selfTransfer: false,
+      airportChange: false,
+      localTimeOnly: true,
+    };
+    for (const via of [connecting('v1', []), connecting('v2', [adapterLayover])]) {
+      // the connection is measured on one airport clock: 05:35 → 07:45 in Doha
+      expect(matches(via, { layoverMin: 130, layoverMax: 130 })).toBe(true);
+      expect(matches(via, { layoverMax: 129 })).toBe(false);
+      expect(matches(via, { durationMax: 850 })).toBe(true);
+      expect(matches(via, { durationMax: 849 })).toBe(false);
+      const facets = computeFacets([via]);
+      expect(facets.duration).toEqual({ min: 850, max: 850 });
+      expect(facets.layover).toEqual({ min: 130, max: 130 });
+      expect(facets.layoverAirports).toEqual([
+        { value: 'DOH', count: 1, minPrice: inr('40000.00'), label: 'DOH' },
+      ]);
+    }
+  });
+
+  it('never measures a flight between the wall clocks of two airports', () => {
+    // no duration anywhere: 290 min would be a guess that is off by the time zones in between
+    for (const unknown of [direct('u1', 0, 0), direct('u2', undefined, undefined)]) {
+      expect(matches(unknown, { durationMax: 1 })).toBe(true);
+      const facets = computeFacets([unknown]);
+      expect(facets.duration).toEqual({ min: 0, max: 0 });
+      expect(summarize([unknown]).fastest).toBeUndefined();
+      expect(summarize([unknown]).cheapest).toBe(unknown);
+      const known = direct('k9', 620, 620);
+      expect(ids(sortOffers([unknown, known], { key: 'duration' }))).toEqual(['k9', unknown.id]);
+      expect(ids(sortOffers([unknown, known], { key: 'duration', dir: 'desc' }))).toEqual([
+        'k9',
+        unknown.id,
+      ]);
+      expect(summarize([unknown, known]).fastest).toBe(known);
+    }
+    // one flight of a connection without a duration: the whole slice is unknown, not partly summed
+    const half = connecting('h1', []);
+    const broken = {
+      ...half,
+      slices: [
+        {
+          ...half.slices[0],
+          segments: [
+            half.slices[0].segments[0],
+            { ...half.slices[0].segments[1], durationMinutes: 0 },
+          ],
+        },
+      ],
+    };
+    expect(computeFacets([broken]).duration).toEqual({ min: 0, max: 0 });
+    expect(computeFacets([broken]).layover).toEqual({ min: 130, max: 130 });
+  });
+
+  it('buckets, sorts and tags by the wall clock, with or without an offset', () => {
+    const noon = direct('d1', 620, 620); // 13:15 → 18:05
+    const dawn = connecting('d2', []); // 03:50 → 12:30
+    expect(matches(noon, { departure: { 0: ['afternoon'] }, arrival: { 0: ['evening'] } })).toBe(
+      true
+    );
+    expect(matches(noon, { departure: { 0: ['evening'] } })).toBe(false);
+    expect(matches(dawn, { departure: { 0: ['night'] }, arrival: { 0: ['afternoon'] } })).toBe(
+      true
+    );
+    const facets = computeFacets([noon, dawn]);
+    expect(facets.departure[0].map((b) => b.count)).toEqual([1, 0, 1, 0]);
+    expect(facets.arrival[0].map((b) => b.count)).toEqual([0, 0, 1, 1]);
+    // o01 leaves at 06:45+05:30: between the two on the airport clock
+    const mixed = [noon, OFFERS[0], dawn];
+    expect(ids(sortOffers(mixed, { key: 'departure' }))).toEqual(['d2', 'o01', 'd1']);
+    expect(ids(sortOffers(mixed, { key: 'arrival' }))).toEqual(['o01', 'd2', 'd1']);
+    expect(summarize(mixed).earliest).toBe(dawn);
+    expect([...groupBySlice([noon, dawn], 0).keys()]).toEqual([
+      'AI111@2026-11-02T13:15',
+      'QR571@2026-11-02T03:50>QR7@2026-11-02T07:45',
+    ]);
+  });
+
+  it('combinable: compares the turnaround on the airport clock when an offset is missing', () => {
+    const leg = (id, sliceIndex, from, to, dep, arr) => ({
+      ...offer(id, '1000.00', {
+        durationMinutes: 200,
+        segments: [segment(`${id}:1`, 'EK', id, from, to, dep, arr, 200)],
+      }),
+      sliceIndex,
+    });
+    const out = leg('510', 0, 'DEL', 'DXB', '2026-11-02T06:45:00', '2026-11-02T09:00:00');
+    const tooEarly = leg('511', 1, 'DXB', 'DEL', '2026-11-02T08:59:00', '2026-11-02T13:50:00');
+    const justAfter = leg('512', 1, 'DXB', 'DEL', '2026-11-02T09:00:00', '2026-11-02T13:50:00');
+    expect(combinable(out, tooEarly)).toBe(false);
+    expect(combinable(tooEarly, out)).toBe(false);
+    expect(combinable(out, justAfter)).toBe(true);
+    // one side with an offset, the other without: still the wall clock of the same airport
+    const stamped = leg(
+      '513',
+      0,
+      'DEL',
+      'DXB',
+      '2026-11-02T06:45:00+05:30',
+      '2026-11-02T09:00:00+04:00'
+    );
+    expect(combinable(stamped, tooEarly)).toBe(false);
+    expect(combinable(stamped, justAfter)).toBe(true);
+  });
+});
+
+// ── one-way (a single slice) ────────────────────────────────────────────────────────────────────
+
+describe('one-way trips (a single slice)', () => {
+  // the outbound of every round trip: A o01 o08 · B o02 o10 · C o03 o09 o11 · D o04 o12 · E o05 ·
+  // F o06 · G o07, at the round-trip prices
+  const ONE_WAY = deepFreeze(OFFERS.map((o) => ({ ...o, slices: [o.slices[0]] })));
+
+  it('has one slice of facets and ignores filters on slices the trip does not have', () => {
+    const facets = computeFacets(ONE_WAY);
+    expect(Object.keys(facets.departure)).toEqual(['0']);
+    expect(Object.keys(facets.arrival)).toEqual(['0']);
+    expect(facets.departure[0]).toEqual(FACETS.departure[0]);
+    expect(facets.duration).toEqual({ min: 225, max: 845 });
+    expect(facets.stops.map((b) => [b.value, b.count])).toEqual([
+      [0, 7],
+      [1, 4],
+      [2, 1],
+    ]);
+    expect(defaultFilters(facets)).toMatchObject({ departure: { 0: [] }, arrival: { 0: [] } });
+    expect(ids(applyFilters(ONE_WAY, { departure: { 1: ['evening'] } }))).toEqual(ALL);
+    expect(ids(applyFilters(ONE_WAY, { departure: { 0: ['morning'] } }))).toEqual(['o01', 'o08']);
+    expect(ids(applyFilters(ONE_WAY, { airlines: ['AI'] }))).toEqual(['o01', 'o05', 'o08']);
+  });
+
+  it('sorts, tags, groups and de-duplicates the single slice', () => {
+    // 225 min (A, B, C) · 455 (D) · 525 (E) · 610 (G) · 845 (F)
+    expect(ids(sortOffers(ONE_WAY, { key: 'duration' }))).toEqual([
+      'o01',
+      'o02',
+      'o03',
+      'o08',
+      'o09',
+      'o10',
+      'o11',
+      'o04',
+      'o12',
+      'o05',
+      'o07',
+      'o06',
+    ]);
+    const summary = summarize(ONE_WAY);
+    // seven offers take 225 min: the cheapest of them scores best; 03:50 twice: o04 is cheaper
+    expect(summary.fastest.id).toBe('o03');
+    expect(summary.earliest.id).toBe('o04');
+    expect(summary.count).toBe(12);
+    expect(groupBySlice(ONE_WAY, 0).size).toBe(7);
+    expect(groupBySlice(ONE_WAY, 1).size).toBe(0);
+    // same flight in the same cabin: the cheaper stays (o01 over o08, o03 over o09 and o11); the
+    // business fares on B and D (o02, o12) are not copies of the economy ones (o10, o04)
+    expect(ids(dedupeOffers(ONE_WAY))).toEqual([
+      'o01',
+      'o02',
+      'o03',
+      'o04',
+      'o05',
+      'o06',
+      'o07',
+      'o10',
+      'o12',
+    ]);
+  });
+});
+
+// ── multi-city (three slices) ───────────────────────────────────────────────────────────────────
+
+describe('multi-city trips (more than two slices)', () => {
+  // DEL → DXB on 2 Nov (OUT), DXB → DOH on 5 Nov, DOH → DEL on 9 Nov
+  const MID = {
+    // 70 min, 11:00 → 11:10
+    A: [flight('QR', '1003', 'DXB', 'DOH', '2026-11-05T11:00', '2026-11-05T11:10', '320')],
+    // 70 min, 19:30 → 19:40
+    B: [flight('EK', '841', 'DXB', 'DOH', '2026-11-05T19:30', '2026-11-05T19:40', '388')],
+  };
+  const END = {
+    // 225 min, 12:45 → 19:00
+    A: [flight('QR', '570', 'DOH', 'DEL', '2026-11-09T12:45', '2026-11-09T19:00', '359')],
+    // 225 min, 02:10 → 08:25
+    B: [flight('AI', '972', 'DOH', 'DEL', '2026-11-09T02:10', '2026-11-09T08:25', '32N')],
+  };
+  const multi = (id, out, mid, end, amount) =>
+    buildOffer(
+      id,
+      [
+        buildSlice(`${id}-0`, OUT[out]),
+        buildSlice(`${id}-1`, MID[mid]),
+        buildSlice(`${id}-2`, END[end]),
+      ],
+      amount
+    );
+  // id  slices           total min        first departures       price
+  // m1  A · A · A        225+70+225=520   06:45 · 11:00 · 12:45  40000
+  // m2  D · B · B        455+70+225=750   03:50 · 19:30 · 02:10  35000   (one stop on slice 0)
+  // m3  C · A · B        225+70+225=520   13:10 · 11:00 · 02:10  38000
+  const TRIPS = deepFreeze([
+    multi('m1', 'A', 'A', 'A', '40000.00'),
+    multi('m2', 'D', 'B', 'B', '35000.00'),
+    multi('m3', 'C', 'A', 'B', '38000.00'),
+  ]);
+  const TRIP_FACETS = deepFreeze(computeFacets(TRIPS));
+
+  it('computes time buckets for every slice index', () => {
+    expect(Object.keys(TRIP_FACETS.departure)).toEqual(['0', '1', '2']);
+    expect(Object.keys(TRIP_FACETS.arrival)).toEqual(['0', '1', '2']);
+    expect(TRIP_FACETS.departure[0].map((b) => b.count)).toEqual([1, 1, 1, 0]);
+    expect(TRIP_FACETS.departure[1].map((b) => b.count)).toEqual([0, 2, 0, 1]);
+    expect(TRIP_FACETS.departure[2]).toEqual([
+      { value: 'early_morning', count: 2, minPrice: inr('35000.00') },
+      { value: 'morning', count: 0 },
+      { value: 'afternoon', count: 1, minPrice: inr('40000.00') },
+      { value: 'evening', count: 0 },
+    ]);
+    expect(TRIP_FACETS.arrival[2].map((b) => b.count)).toEqual([0, 2, 0, 1]);
+    // the longest slice of each trip: 225, 455, 225
+    expect(TRIP_FACETS.duration).toEqual({ min: 225, max: 455 });
+    expect(TRIP_FACETS.stops.map((b) => [b.value, b.count])).toEqual([
+      [0, 2],
+      [1, 1],
+    ]);
+    expect(defaultFilters(TRIP_FACETS).departure).toEqual({ 0: [], 1: [], 2: [] });
+    expect(mergeFacets(computeFacets(TRIPS.slice(0, 1)), computeFacets(TRIPS.slice(1)))).toEqual({
+      ...TRIP_FACETS,
+      price: { ...TRIP_FACETS.price, histogram: expect.any(Array) },
+    });
+  });
+
+  it('filters each slice by its own index', () => {
+    const kept = (filters) => ids(applyFilters(TRIPS, filters));
+    expect(kept({ departure: { 2: ['early_morning'] } })).toEqual(['m2', 'm3']);
+    expect(kept({ departure: { 0: ['afternoon'], 2: ['night'] } })).toEqual(['m3']);
+    expect(kept({ departure: { 1: ['morning'], 2: ['afternoon'] } })).toEqual(['m1']);
+    expect(kept({ arrival: { 1: ['evening'] } })).toEqual(['m2']);
+    expect(kept({ arrival: { 2: ['morning'] } })).toEqual(['m2', 'm3']);
+    expect(kept({ stops: [0] })).toEqual(['m1', 'm3']);
+    expect(kept({ durationMax: 225 })).toEqual(['m1', 'm3']);
+    expect(kept({ airlines: ['AI', 'QR'] })).toEqual(['m1']);
+    expect(kept(defaultFilters(TRIP_FACETS))).toEqual(['m1', 'm2', 'm3']);
+    for (const [index, buckets] of Object.entries(TRIP_FACETS.departure)) {
+      for (const b of buckets) {
+        expect(kept({ departure: { [index]: [b.value] } })).toHaveLength(b.count);
+      }
+    }
+  });
+
+  it('sorts, tags and groups across all three slices', () => {
+    expect(ids(sortOffers(TRIPS, { key: 'duration' }))).toEqual(['m1', 'm3', 'm2']);
+    expect(ids(sortOffers(TRIPS, { key: 'duration', dir: 'desc' }))).toEqual(['m2', 'm1', 'm3']);
+    expect(ids(sortOffers(TRIPS, { key: 'departure' }))).toEqual(['m2', 'm1', 'm3']);
+    expect(ids(sortOffers(TRIPS, { key: 'arrival' }))).toEqual(['m1', 'm2', 'm3']);
+    // best scores: m3 .286 (price .6, the 02:10 departure) · m2 .425 (slowest, a stop, two
+    // unsocial departures) · m1 .45 (dearest); m1 and m3 both take 520 min
+    expect(ids(rank(TRIPS))).toEqual(['m3', 'm2', 'm1']);
+    const summary = summarize(TRIPS);
+    expect(summary.cheapest).toBe(TRIPS[1]);
+    expect(summary.fastest).toBe(TRIPS[2]);
+    expect(summary.best).toBe(TRIPS[2]);
+    expect(summary.earliest).toBe(TRIPS[1]);
+    expect(tagOffers(TRIPS).map((o) => o.tags)).toEqual([
+      [],
+      ['cheapest', 'earliest'],
+      ['fastest', 'best'],
+    ]);
+
+    expect([...groupBySlice(TRIPS, 1).entries()].map(([key, list]) => [key, ids(list)])).toEqual([
+      ['QR1003@2026-11-05T11:00', ['m1', 'm3']],
+      ['EK841@2026-11-05T19:30', ['m2']],
+    ]);
+    expect([...groupBySlice(TRIPS, 2).entries()].map(([key, list]) => [key, ids(list)])).toEqual([
+      ['QR570@2026-11-09T12:45', ['m1']],
+      ['AI972@2026-11-09T02:10', ['m2', 'm3']],
+    ]);
+    expect(groupBySlice(TRIPS, 3).size).toBe(0);
+    expect(ids(dedupeOffers([...TRIPS, multi('m4', 'A', 'A', 'A', '39000.00')]))).toEqual([
+      'm4',
+      'm2',
+      'm3',
+    ]);
+  });
+
+  it('names the slices of a multi-city trip by their number in the chips', () => {
+    const chips = activeChips(
+      { departure: { 2: ['early_morning'], 0: ['morning'] }, arrival: { 1: ['evening'] } },
+      TRIP_FACETS,
+      undefined,
+      { locale: 'en' }
+    );
+    expect(chips).toEqual([
+      {
+        key: 'departure',
+        label: 'Departure: Flight 1 – morning; Flight 3 – early morning',
+        remove: { departure: { 0: [], 1: [], 2: [] } },
+      },
+      {
+        key: 'arrival',
+        label: 'Arrival: Flight 2 – evening',
+        remove: { arrival: { 0: [], 1: [], 2: [] } },
+      },
+    ]);
+  });
+
+  it('handles the per-slice offers of the third slice under index 2', () => {
+    const third = [sliceOffer('ms1', 2, END.A, '9000.00'), sliceOffer('ms2', 2, END.B, '8000.00')];
+    const first = sliceOffer('ms0', 0, OUT.A, '15000.00');
+    expect(ids(applyFilters(third, { departure: { 2: ['early_morning'] } }))).toEqual(['ms2']);
+    expect(ids(applyFilters(third, { departure: { 0: ['evening'], 1: ['evening'] } }))).toEqual([
+      'ms1',
+      'ms2',
+    ]);
+    const facets = computeFacets(third);
+    expect(Object.keys(facets.departure)).toEqual(['0', '1', '2']);
+    expect(facets.departure[0].map((b) => b.count)).toEqual([0, 0, 0, 0]);
+    expect(facets.departure[2].map((b) => b.count)).toEqual([1, 0, 1, 0]);
+    expect(groupBySlice(third, 2).size).toBe(2);
+    expect(groupBySlice(third, 0).size).toBe(0);
+    // slices 0 and 2 combine in either argument order; a third slice that leaves before the
+    // first one lands does not
+    expect(combinable(first, third[0])).toBe(true);
+    expect(combinable(third[0], first)).toBe(true);
+    const before = sliceOffer(
+      'ms3',
+      2,
+      [flight('QR', '570', 'DOH', 'DEL', '2026-11-01T12:45', '2026-11-01T19:00', '359')],
+      '9000.00'
+    );
+    expect(combinable(first, before)).toBe(false);
+    expect(combinable(before, first)).toBe(false);
+  });
+});
 
 // ── malformed and partial data ──────────────────────────────────────────────────────────────────
 

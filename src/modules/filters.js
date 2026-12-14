@@ -4,11 +4,14 @@
  * duration, stops, self-transfer / airport-change penalty and departure sanity), awards the
  * `cheapest | fastest | best | earliest` tags, computes `Facets` (counts and min prices per bucket, a
  * 20-bin price histogram, per-slice departure / arrival buckets, feature counts), merges facets of
- * incremental batches, de-duplicates offers by segment signature and answers whether two per-slice
- * offers can be combined. It works alike on combined offers and on per-slice `SliceOffer` lists
- * (slice `j` of an offer is trip slice `sliceIndex + j`). Times are always read as the airport wall
- * clock of the first / last segment (never converted to the host zone) and money is compared through
- * `utils/money.js`. `createFiltersModule(ctx)` exposes the same functions as `client.filters`.
+ * incremental batches, de-duplicates offers by segment signature and cabin and answers whether two
+ * per-slice offers can be combined. It works alike on combined offers and on per-slice `SliceOffer`
+ * lists (slice `j` of an offer is trip slice `sliceIndex + j`). Times are always read as the airport
+ * wall clock of the first / last segment (never converted to the host zone); a flight is only ever
+ * timed between two times that carry a UTC offset (the wall clocks of two airports do not measure
+ * it), while a connection or a turnaround, read at one airport, may fall back on its wall clock.
+ * Money is compared and binned in exact minor units through `utils/money.js`.
+ * `createFiltersModule(ctx)` exposes the same functions as `client.filters`.
  * It must not perform I/O, read or write the store, emit events, start timers, log, keep
  * module-level mutable state or mutate its inputs; the only errors it throws are `ValidationError`
  * (a bad sort, weight, bin count or slice index) and `ConfigError` (a context without `access`).
@@ -16,7 +19,7 @@
 
 import { ConfigError, ValidationError } from '../errors/index.js';
 import { durationBetween, formatDuration, parseLocal, timeBucket } from '../utils/datetime.js';
-import { compare as compareMoney, formatMoney, money } from '../utils/money.js';
+import { compare as compareMoney, formatMoney, money, toMinor } from '../utils/money.js';
 
 /** @typedef {import('../types.js').Offer} Offer */
 /** @typedef {import('../types.js').SliceOffer} SliceOffer */
@@ -117,6 +120,15 @@ export const DEFAULT_WEIGHTS = Object.freeze({
 /** Bins of `Facets.price.histogram`. */
 const HISTOGRAM_BINS = 20;
 
+/** Most bins `priceHistogram` accepts (a histogram is drawn, not analysed). */
+const MAX_BINS = 1000;
+
+/**
+ * Most trip slices the per-slice time facets cover. A search holds at most a handful of slices; the
+ * bound keeps a junk `sliceIndex` / `sliceCount` from allocating buckets without end.
+ */
+const MAX_FACET_SLICES = 64;
+
 /** Tags `tagOffers` owns (in the order they are written). */
 const COMPUTED_TAGS = Object.freeze(['cheapest', 'fastest', 'best', 'earliest']);
 
@@ -168,6 +180,22 @@ function finite(v) {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
+/** @param {unknown} v @returns {number|undefined} a finite number above zero, else `undefined` */
+function positive(v) {
+  const n = finite(v);
+  return n !== undefined && n > 0 ? n : undefined;
+}
+
+/**
+ * A finite number, also when it arrives as a numeric string (a bound read from a URL or a form
+ * field); `undefined` for anything else, the empty string included.
+ * @param {unknown} v @returns {number|undefined}
+ */
+function numberOf(v) {
+  if (typeof v === 'string') return v.trim() === '' ? undefined : finite(Number(v));
+  return finite(v);
+}
+
 /** @param {unknown} v @returns {string|undefined} trimmed non-empty text */
 function text(v) {
   if (typeof v !== 'string') return undefined;
@@ -191,14 +219,45 @@ function placeName(v) {
 
 /** @param {string} path @param {string} code @param {string} message @param {unknown} [value] */
 function invalid(path, code, message, value) {
+  let shown;
+  try {
+    shown = String(value);
+  } catch {
+    // a value without a string form (a null-prototype object) must not turn into a TypeError
+    shown = typeof value;
+  }
   return new ValidationError(message, {
-    issues: [{ path, code, message, params: { value: String(value) } }],
+    issues: [{ path, code, message, params: { value: shown } }],
   });
 }
 
 /** Three-way comparison of numbers or strings (code units, locale independent). */
 function compareValues(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Order of two offer ids, used to break ties: natural order first (a run of digits compares as a
+ * number, so `'sess:2'` comes before `'sess:10'` — the order a provider numbered its offers in),
+ * then code units, so two different ids never compare equal.
+ * @param {string} a @param {string} b @returns {number}
+ */
+function compareIds(a, b) {
+  if (a === b) return 0;
+  // runs of digits and runs of other characters: 'sess:10' → 'sess:', '10'
+  const x = a.match(/\d+|\D+/g) || [];
+  const y = b.match(/\d+|\D+/g) || [];
+  const isNumber = (chunk) => chunk.charCodeAt(0) >= 48 && chunk.charCodeAt(0) <= 57;
+  const shared = Math.min(x.length, y.length);
+  for (let i = 0; i < shared; i++) {
+    if (x[i] === y[i]) continue;
+    if (!isNumber(x[i]) || !isNumber(y[i])) return x[i] < y[i] ? -1 : 1;
+    const p = x[i].replace(/^0+(?=\d)/, '');
+    const q = y[i].replace(/^0+(?=\d)/, '');
+    if (p.length !== q.length) return p.length < q.length ? -1 : 1;
+    if (p !== q) return p < q ? -1 : 1;
+  }
+  return compareValues(x.length, y.length) || compareValues(a, b);
 }
 
 /** @param {unknown} value @returns {ReturnType<typeof parseLocal>|undefined} */
@@ -212,12 +271,26 @@ function parseTime(value) {
 }
 
 /**
- * Minutes from `a` to `b`, offset corrected when both carry an offset; `undefined` when unknown.
+ * Minutes from `a` to `b`, offset corrected when both carry an offset, else the difference of the
+ * two wall clocks — exact only when both are read at the same place (a connection, the turnaround
+ * between two slices); `undefined` when unknown.
  * @param {ReturnType<typeof parseLocal>|undefined} a @param {ReturnType<typeof parseLocal>|undefined} b
  * @returns {number|undefined}
  */
 function minutesBetween(a, b) {
   return a && b ? durationBetween(a, b) : undefined;
+}
+
+/**
+ * Minutes flown from `a` to `b`: only when both carry a UTC offset. Offset-less local times of two
+ * airports are never subtracted (the result would be off by the difference of their time zones);
+ * `undefined` then, and when the result is not positive.
+ * @param {ReturnType<typeof parseLocal>|undefined} a @param {ReturnType<typeof parseLocal>|undefined} b
+ * @returns {number|undefined}
+ */
+function elapsed(a, b) {
+  if (!a || !b || a.offsetMinutes === null || b.offsetMinutes === null) return undefined;
+  return positive(durationBetween(a, b));
 }
 
 /** @param {ReturnType<typeof parseLocal>|undefined} parsed @returns {TimeBucket|undefined} */
@@ -311,14 +384,18 @@ function hasIncludedBaggage(offer) {
  * @property {ReturnType<typeof parseLocal>|undefined} departure
  * @property {ReturnType<typeof parseLocal>|undefined} arrival
  * @property {LayoverProfile[]} layovers
- * @property {string} signature  `carrier+number@YYYY-MM-DDTHH:mm` per segment, joined by `>`
+ * @property {string} signature  `carrier+number@YYYY-MM-DDTHH:mm` per segment, joined by `>`; `''`
+ *   unless every segment names a flight number and a departure time (the flights are then unknown)
+ * @property {string} cabins  cabin of every segment (`''` when unknown), joined by `,`
  */
 
 /**
  * @typedef {Object} Profile
+ * @property {boolean} isOffer  `false` for a list entry that is not an object
  * @property {string} id
  * @property {SliceProfile[]} slices
  * @property {Money|undefined} total  canonical total, `undefined` when unpriced
+ * @property {bigint|undefined} minor  the total in exact minor units
  * @property {number|undefined} price  the total as a number
  * @property {number|undefined} stops  most stops of any slice
  * @property {number} totalStops  stops of all slices
@@ -337,7 +414,8 @@ function hasIncludedBaggage(offer) {
  * @property {boolean} selfTransfer
  * @property {boolean} airportChange
  * @property {number|undefined} emissions
- * @property {string} signature  slice signatures joined by `|`, `''` when the offer has no flights
+ * @property {string} identity  what makes two offers duplicates: the slice signatures joined by `|`
+ *   plus the cabins flown; `''` as soon as the flights of one slice are unknown
  */
 
 /** Case-insensitive lookup key of a free-text facet value (alliance names). */
@@ -360,6 +438,10 @@ function sliceProfile(slice, index, profile) {
 
   /** @type {string[]} */
   const parts = [];
+  /** @type {string[]} */
+  const cabins = [];
+  // a slice is only identified by its flights when every one names a number and a departure time
+  let identified = segments.length > 0;
   for (const segment of segments) {
     const carrier = codeOf(segment.marketingCarrier);
     if (carrier !== undefined) {
@@ -388,16 +470,25 @@ function sliceProfile(slice, index, profile) {
     }
     const cabin = text(segment.cabin);
     if (cabin !== undefined) profile.cabins.add(cabin.toLowerCase());
-    for (const place of [segment.origin, segment.destination]) {
+    cabins.push(cabin === undefined ? '' : cabin.toLowerCase());
+    // a technical stop touches its airport too, although nobody changes flights there
+    const touched = [segment.origin, segment.destination];
+    for (const stop of list(segment.technicalStops)) {
+      touched.push(isObj(stop) ? (stop.airport ?? stop) : stop);
+    }
+    for (const place of touched) {
       const airport = codeOf(place);
       if (airport !== undefined) profile.airports.add(airport);
     }
-    const number =
-      segment.flightNumber === undefined || segment.flightNumber === null
-        ? ''
-        : segment.flightNumber;
-    const at = typeof segment.departureAt === 'string' ? segment.departureAt.slice(0, 16) : '';
-    parts.push(`${carrier ?? ''}${String(number).trim()}@${at}`);
+    // the designator in its normal form (`AI 0915`, `915` and 915 on an AI segment are one flight)
+    // and the departure as the airport wall clock to the minute, however the time is written
+    const departs = parseTime(segment.departureAt);
+    if (flight && departs) {
+      const at = departs.wall.toISOString().slice(0, 16);
+      parts.push(`${flight.carrier || carrier || ''}${flight.number}@${at}`);
+    } else {
+      identified = false;
+    }
   }
   if (segments.length === 0) {
     for (const place of [slice.origin, slice.destination]) {
@@ -414,13 +505,15 @@ function sliceProfile(slice, index, profile) {
         ? segments.length - 1
         : undefined;
 
-  let duration = finite(slice.durationMinutes);
-  if (duration === undefined || duration <= 0) {
-    const derived = minutesBetween(departure, arrival);
-    duration = derived !== undefined && derived > 0 ? derived : undefined;
-  }
+  const layovers = layoversOf(slice, segments);
+  // the stated duration, else the offset-corrected elapsed time, else the sum of the parts; never
+  // the difference of two offset-less wall clocks (two airports, two time zones)
+  const duration =
+    positive(slice.durationMinutes) ??
+    elapsed(departure, arrival) ??
+    summedDuration(segments, layovers);
 
-  const signature = parts.some((part) => part !== '@') ? parts.join('>') : '';
+  const signature = identified ? parts.join('>') : '';
   return {
     index,
     id: text(slice.id),
@@ -435,21 +528,46 @@ function sliceProfile(slice, index, profile) {
     departureMinutes: departure
       ? departure.wall.getUTCHours() * 60 + departure.wall.getUTCMinutes()
       : undefined,
-    layovers: layoversOf(slice, segments),
+    layovers,
     signature,
+    cabins: cabins.join(','),
   };
 }
 
 /**
+ * Duration of a slice as the sum of its flights (stated minutes, else offset-corrected elapsed time)
+ * and its connections; `undefined` as soon as one part is unknown.
+ * @param {Record<string, any>[]} segments @param {LayoverProfile[]} layovers
+ * @returns {number|undefined}
+ */
+function summedDuration(segments, layovers) {
+  if (segments.length === 0 || layovers.length !== segments.length - 1) return undefined;
+  let total = 0;
+  for (const segment of segments) {
+    const flown =
+      positive(segment.durationMinutes) ??
+      elapsed(parseTime(segment.departureAt), parseTime(segment.arrivalAt));
+    if (flown === undefined) return undefined;
+    total += flown;
+  }
+  for (const layover of layovers) {
+    if (layover.minutes === undefined) return undefined;
+    total += layover.minutes;
+  }
+  return total;
+}
+
+/**
  * Connections of a slice: the listed `layovers`, completed from the neighbouring segments (airport,
- * offset-corrected connection time, airport change) where a field is missing; derived from the
- * segments alone when the slice lists none.
+ * connection time — offset corrected when both times carry an offset, else the difference of the
+ * two wall clocks, which are read at the same place —, airport change) where a field is missing;
+ * derived from the segments alone for every connection the slice does not list.
  * @param {Record<string, any>} slice @param {Record<string, any>[]} segments
  * @returns {LayoverProfile[]}
  */
 function layoversOf(slice, segments) {
   const given = list(slice.layovers).filter(isObj);
-  const count = given.length > 0 ? given.length : Math.max(0, segments.length - 1);
+  const count = Math.max(given.length, segments.length - 1, 0);
   /** @type {LayoverProfile[]} */
   const out = [];
   for (let i = 0; i < count; i++) {
@@ -492,9 +610,11 @@ function profileOf(offer) {
   const total = totalOf(o);
   /** @type {Profile} */
   const profile = {
+    isOffer: isObj(offer),
     id: o.id === undefined || o.id === null ? '' : String(o.id),
     slices: [],
     total,
+    minor: total ? toMinor(total) : undefined,
     price: total ? Number(total.amount) : undefined,
     stops: undefined,
     totalStops: 0,
@@ -515,7 +635,7 @@ function profileOf(offer) {
     selfTransfer: o.selfTransfer === true,
     airportChange: false,
     emissions: finite(o.emissionsKg),
-    signature: '',
+    identity: '',
   };
   profile.slices = list(o.slices)
     .filter(isObj)
@@ -553,8 +673,10 @@ function profileOf(offer) {
       if (alliance !== undefined) profile.alliances.set(textKey(alliance), alliance);
     }
   }
-  const signatures = profile.slices.map((slice) => slice.signature);
-  profile.signature = signatures.some((s) => s !== '') ? signatures.join('|') : '';
+  if (profile.slices.length > 0 && profile.slices.every((slice) => slice.signature !== '')) {
+    const flights = profile.slices.map((slice) => slice.signature).join('|');
+    profile.identity = `${flights}#${profile.slices.map((slice) => slice.cabins).join('|')}`;
+  }
   return profile;
 }
 
@@ -572,7 +694,7 @@ function setOf(values, normalize) {
 
 /** @param {unknown} v @returns {number|undefined} a stop count */
 function stopCount(v) {
-  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : finite(v);
+  const n = numberOf(v);
   return n !== undefined && Number.isInteger(n) && n >= 0 ? n : undefined;
 }
 
@@ -617,7 +739,8 @@ function flightFilter(values) {
 
 /**
  * The normalised form of a `Filters` object: sets and numbers ready to test, `undefined` / empty
- * for a key that restricts nothing.
+ * for a key that restricts nothing. Bounds are numbers; a numeric string (`'30000'`, as a URL or a
+ * form field delivers it) is read as its number rather than silently dropped.
  * @param {unknown} filters
  */
 function readFilters(filters) {
@@ -629,13 +752,13 @@ function readFilters(filters) {
     alliances: /** @type {Set<string>} */ (
       setOf(f.alliances, (v) => (text(v) === undefined ? undefined : textKey(v)))
     ),
-    priceMin: finite(price.min),
-    priceMax: finite(price.max),
+    priceMin: numberOf(price.min),
+    priceMax: numberOf(price.max),
     departure: bucketFilter(f.departure),
     arrival: bucketFilter(f.arrival),
-    durationMax: finite(f.durationMax),
-    layoverMin: finite(f.layoverMin),
-    layoverMax: finite(f.layoverMax),
+    durationMax: numberOf(f.durationMax),
+    layoverMin: numberOf(f.layoverMin),
+    layoverMax: numberOf(f.layoverMax),
     layoverAirports: /** @type {Set<string>} */ (setOf(f.layoverAirports, codeOf)),
     excludeAirports: /** @type {Set<string>} */ (setOf(f.excludeAirports, codeOf)),
     baggageIncluded: f.baggageIncluded === true,
@@ -738,11 +861,13 @@ function compileFilters(filters) {
  * time of the first departure / last arrival falls in a listed bucket (`night` = `early_morning`) ·
  * `durationMax`: no slice is longer · `layoverMin` / `layoverMax`: every connection lies within ·
  * `layoverAirports`: every connection airport is listed (non-stop offers pass) · `excludeAirports`:
- * no segment touches a listed airport · `baggageIncluded` / `refundable`: `true` requires the
- * feature (`'partial'` counts as refundable) · `selfTransfer: false` hides self-transfer offers ·
- * `flightNumbers`: the offer contains one of the flights (`'AI101'`, `'AI 101'` or a bare `'101'`) ·
- * `cabinOnly`: no segment flies another cabin. An empty list or a missing key restricts nothing, and
- * data an offer does not carry (an unpriced offer's price, an unknown aircraft) never excludes it.
+ * no segment touches a listed airport (origin, destination or a technical stop) ·
+ * `baggageIncluded` / `refundable`: `true` requires the feature (`'partial'` counts as refundable) ·
+ * `selfTransfer: false` hides self-transfer offers · `flightNumbers`: the offer contains one of the
+ * flights (`'AI101'`, `'AI 101'` or a bare `'101'`) · `cabinOnly`: no segment flies another cabin.
+ * An empty list or a missing key restricts nothing, and data an offer does not carry (an unpriced
+ * offer's price, an unknown aircraft, a duration that only two offset-less local times could give)
+ * never excludes it. Numeric bounds may arrive as numeric strings (`price.max: '30000'`).
  * Effects: none.
  * @param {Offer|SliceOffer} offer
  * @param {Filters|null} [filters]
@@ -963,9 +1088,13 @@ export function rank(offers, weights) {
 }
 
 /**
- * Index of the winner of each computed tag (`-1` when no offer qualifies). Ties are broken by the
- * smaller id (code-unit order), then by input order, so the result does not depend on how the list
- * is ordered.
+ * Index of the winner of each computed tag (`-1` when no offer qualifies). Ties are common — every
+ * return option of the earliest outbound departs at the same time, the same flights are sold in two
+ * cabins — and are broken first by the better `best` score (of the equally fast offers the tag goes
+ * to the one a traveller would rather take, not to a business fare at four times the price), then
+ * by the smaller id (`compareIds`: natural order, so `'s:2'` wins over `'s:10'`), and only between
+ * two entries with the very same id by input order: the result does not depend on how the list is
+ * ordered. Entries that are not offers never win.
  * @param {Profile[]} profiles @param {unknown} weights
  * @returns {Record<'cheapest'|'fastest'|'best'|'earliest', number>}
  */
@@ -983,7 +1112,10 @@ function winners(profiles, weights) {
         best = i;
         continue;
       }
-      const order = compare(i, best) || compareValues(profiles[i].id, profiles[best].id);
+      const order =
+        compare(i, best) ||
+        compareValues(scores[i], scores[best]) ||
+        compareIds(profiles[i].id, profiles[best].id);
       if (order < 0) best = i;
     }
     return best;
@@ -1000,7 +1132,7 @@ function winners(profiles, weights) {
       (a, b) => compareValues(profiles[a].duration, profiles[b].duration)
     ),
     best: pick(
-      () => true,
+      (i) => profiles[i].isOffer,
       (a, b) => compareValues(scores[a], scores[b])
     ),
     earliest: pick(
@@ -1012,9 +1144,12 @@ function winners(profiles, weights) {
 
 /**
  * Award the `cheapest`, `fastest`, `best` and `earliest` tags: exactly one offer gets each (none when
- * no offer qualifies, e.g. `cheapest` among unpriced offers), ties broken by the smaller id. Returns
- * new offer objects (shallow copies with a new `tags` array: the computed tags first, then the
- * offer's other tags); previously computed tags are replaced, the input is not touched.
+ * no offer qualifies, e.g. `cheapest` among unpriced offers). Ties are broken deterministically,
+ * whatever the order of the list: by the better `best` score (among equally fast offers the tag
+ * goes to the cheaper, shorter-connection one), then by the smaller id in natural order (`'s:2'`
+ * before `'s:10'`). Returns new offer objects (shallow copies with a new `tags` array: the computed
+ * tags first, then the offer's other tags, so `raw` and every other field are carried over by
+ * reference); previously computed tags are replaced, the input is not touched.
  * Effects: none.
  * @template {Offer|SliceOffer} T
  * @param {T[]} offers
@@ -1057,21 +1192,25 @@ export function summarize(offers, weights) {
 // ── price range and histogram ───────────────────────────────────────────────────────────────────
 
 /**
- * Totals (as numbers) of the offers priced in `currency` — by default the currency of the first
- * priced offer.
+ * Totals of the offers priced in `currency` — by default the currency of the first priced offer —
+ * as numbers (`values`, for the range) and in exact minor units (`minors`, for the bins).
  * @param {Profile[]} profiles @param {string} [currency]
- * @returns {{ currency: string|undefined, values: number[] }}
+ * @returns {{ currency: string|undefined, values: number[], minors: bigint[] }}
  */
 function pricesOf(profiles, currency) {
   let code = currency;
   /** @type {number[]} */
   const values = [];
+  /** @type {bigint[]} */
+  const minors = [];
   for (const p of profiles) {
     if (!p.total) continue;
     if (code === undefined) code = p.total.currency;
-    if (p.total.currency === code) values.push(/** @type {number} */ (p.price));
+    if (p.total.currency !== code) continue;
+    values.push(/** @type {number} */ (p.price));
+    minors.push(/** @type {bigint} */ (p.minor));
   }
-  return { currency: code, values };
+  return { currency: code, values, minors };
 }
 
 /** @param {number[]} values @returns {{ min: number, max: number }} */
@@ -1093,19 +1232,40 @@ function binOf(value, min, max, bins) {
   return Math.min(bins - 1, Math.max(0, at));
 }
 
-/** @param {number[]} values @param {number} bins @returns {number[]} */
-function histogramOf(values, bins) {
-  const { min, max } = boundsOf(values);
+/**
+ * Counts of `minors` (totals in minor units) over `bins` equal bins between their lowest and their
+ * highest value. Integer arithmetic throughout: a total on a bin boundary always falls in the upper
+ * bin, which floats cannot promise (`(0.3 − 0.1) / (0.5 − 0.1) · 2` is `0.999…`).
+ * @param {bigint[]} minors @param {number} bins @returns {number[]}
+ */
+function histogramOf(minors, bins) {
   const out = new Array(bins).fill(0);
-  for (const v of values) out[binOf(v, min, max, bins)] += 1;
+  if (minors.length === 0) return out;
+  let min = minors[0];
+  let max = minors[0];
+  for (const v of minors) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  const span = max - min;
+  const count = BigInt(bins);
+  for (const v of minors) {
+    const at = span > 0n ? Number(((v - min) * count) / span) : 0;
+    out[Math.min(bins - 1, at)] += 1;
+  }
   return out;
 }
 
 /** @param {unknown} bins @returns {number} */
 function readBins(bins) {
   if (bins === undefined || bins === null) return HISTOGRAM_BINS;
-  if (!Number.isInteger(bins) || bins < 1) {
-    throw invalid('bins', 'invalid_bins', 'bins must be a positive integer', bins);
+  if (!Number.isInteger(bins) || bins < 1 || bins > MAX_BINS) {
+    throw invalid(
+      'bins',
+      'invalid_bins',
+      `bins must be an integer between 1 and ${MAX_BINS}`,
+      bins
+    );
   }
   return /** @type {number} */ (bins);
 }
@@ -1123,14 +1283,15 @@ export function priceBounds(offers) {
 /**
  * Distribution of the totals over `bins` equal bins between `priceBounds(offers)`: bin `i` counts
  * the offers in `[min + i·w, min + (i + 1)·w)`, the last bin includes `max`; when every price is the
- * same they all fall in bin 0. The bins sum to the number of priced offers. Effects: none.
+ * same they all fall in bin 0. The bins sum to the number of priced offers (those `priceBounds`
+ * reads) and are computed on exact minor units, never on floats. Effects: none.
  * @param {(Offer|SliceOffer)[]} offers
- * @param {number} [bins]  default 20
+ * @param {number} [bins]  default 20, at most 1000
  * @returns {number[]}
- * @throws {ValidationError} when `bins` is not a positive integer
+ * @throws {ValidationError} when `bins` is not an integer between 1 and 1000
  */
 export function priceHistogram(offers, bins) {
-  return histogramOf(pricesOf(list(offers).map(profileOf)).values, readBins(bins));
+  return histogramOf(pricesOf(list(offers).map(profileOf)).minors, readBins(bins));
 }
 
 // ── facets ──────────────────────────────────────────────────────────────────────────────────────
@@ -1216,7 +1377,8 @@ function timeBuckets() {
  * histogram (`priceHistogram`) · `duration`: range of the longest slice · `layover`: range of all
  * connection times · `departure` / `arrival`: for each trip slice index `0..sliceCount-1` the four
  * `TIME_BUCKETS` (zero counts included), by the airport-local time of the first departure / last
- * arrival · `features`: offers with included checked baggage, refundable offers, self-transfer
+ * arrival; `sliceCount` is a minimum (a higher slice index among the offers extends it, up to 64
+ * slices) · `features`: offers with included checked baggage, refundable offers, self-transfer
  * offers. Offers priced in another currency than `currency` (default: the first priced offer's)
  * are counted but do not contribute prices. Effects: none.
  * @param {(Offer|SliceOffer)[]} offers
@@ -1227,7 +1389,7 @@ export function computeFacets(offers, options = {}) {
   const o = isObj(options) ? options : {};
   const profiles = list(offers).filter(isObj).map(profileOf);
   const wanted = text(o.currency);
-  const { currency, values } = pricesOf(
+  const { currency, values, minors } = pricesOf(
     profiles,
     wanted === undefined ? undefined : wanted.toUpperCase()
   );
@@ -1257,6 +1419,7 @@ export function computeFacets(offers, options = {}) {
   for (const p of profiles) {
     for (const slice of p.slices) sliceCount = Math.max(sliceCount, slice.index + 1);
   }
+  sliceCount = Math.min(sliceCount, MAX_FACET_SLICES);
   for (let i = 0; i < sliceCount; i++) {
     departure.set(i, timeBuckets());
     arrival.set(i, timeBuckets());
@@ -1281,6 +1444,7 @@ export function computeFacets(offers, options = {}) {
       countIn(layoverAirports, layover.code, layover.name ?? layover.code, total);
     }
     for (const slice of p.slices) {
+      if (slice.index >= sliceCount) continue;
       if (slice.departureBucket !== undefined) {
         countIn(
           /** @type {BucketMap} */ (departure.get(slice.index)),
@@ -1316,7 +1480,7 @@ export function computeFacets(offers, options = {}) {
     stops: bucketList(stops, byNumber),
     airlines: bucketList(airlines, byLabel),
     alliances: bucketList(alliances, byLabel),
-    price: { ...boundsOf(values), histogram: histogramOf(values, HISTOGRAM_BINS) },
+    price: { ...boundsOf(values), histogram: histogramOf(minors, HISTOGRAM_BINS) },
     duration: boundsOf(durations),
     layover: boundsOf(connections),
     layoverAirports: bucketList(layoverAirports, byLabel),
@@ -1394,15 +1558,21 @@ function mergePerSlice(a, b) {
   return out;
 }
 
-/** @param {unknown} price @returns {{ min: number, max: number, histogram: number[] }|undefined} */
+/**
+ * A price facet that describes at least one priced offer: one with counts in its histogram, or with
+ * a range other than the `0..0` of "no data" (facets that carry a range but no distribution still
+ * bound the prices). Counts that are not positive numbers read as 0.
+ * @param {unknown} price @returns {{ min: number, max: number, histogram: number[] }|undefined}
+ */
 function readPrice(price) {
   if (!isObj(price)) return undefined;
   const min = finite(price.min);
   const max = finite(price.max);
-  const histogram = list(price.histogram).map((n) => finite(n) ?? 0);
   if (min === undefined || max === undefined) return undefined;
-  if (!histogram.some((n) => n > 0)) return undefined;
-  return { min, max, histogram };
+  const histogram = list(price.histogram).map((n) => positive(n) ?? 0);
+  const counted = histogram.some((n) => n > 0);
+  if (!counted && min === 0 && max === 0) return undefined;
+  return { min, max, histogram: counted ? histogram : [] };
 }
 
 /** Union of two price facets; the histograms are re-binned over the merged range. */
@@ -1420,6 +1590,8 @@ function mergePrice(a, b) {
   const min = Math.min(...sides.map((s) => s.min));
   const max = Math.max(...sides.map((s) => s.max));
   for (const side of sides) {
+    // a side without a distribution widens the range and adds no counts
+    if (side.histogram.length === 0) continue;
     const width = (side.max - side.min) / side.histogram.length;
     side.histogram.forEach((count, i) => {
       if (count > 0) histogram[binOf(side.min + (i + 0.5) * width, min, max, bins)] += count;
@@ -1851,12 +2023,17 @@ export function activeChips(filters, facets, t, options = {}) {
 // ── de-duplication, grouping, combinability ─────────────────────────────────────────────────────
 
 /**
- * Drop offers that fly exactly the same flights, keeping the cheaper one. Two offers are duplicates
- * when their segment signatures are equal (marketing carrier + flight number + local departure
- * minute of every segment of every slice). The kept offer takes the position of the first
- * occurrence; on equal prices, or when the prices cannot be compared (different currencies), the
- * first one stays; a priced offer beats an unpriced one. Offers without segments are never merged.
- * Returns a new array of the same objects. Effects: none.
+ * Drop offers that fly exactly the same flights in the same cabins, keeping the cheaper one. Two
+ * offers are duplicates when their segment signatures are equal (marketing carrier + flight number
+ * in normal form + local departure minute of every segment of every slice) and every segment is
+ * flown in the same cabin: the same flights in business are another product, not a dearer copy, and
+ * dropping it would leave `cabinOnly` with nothing to show. Fare brand, baggage and source do not
+ * count (the cheapest fare of an itinerary stands for it; `offers.brandedFares` lists the others).
+ * The kept offer takes the position of the first occurrence; on equal prices, or when the prices
+ * cannot be compared (different currencies), the first one stays; a priced offer beats an unpriced
+ * one. Offers whose flights are not fully known (no segments, a segment without a flight number or
+ * a departure time) are never merged: two of them may well be different journeys. Returns a new
+ * array of the same objects. Effects: none.
  * @template {Offer|SliceOffer} T
  * @param {T[]} offers
  * @returns {T[]}
@@ -1868,10 +2045,11 @@ export function dedupeOffers(offers) {
   const seen = new Map();
   for (const offer of list(offers)) {
     const profile = profileOf(offer);
-    const known = profile.signature === '' ? undefined : seen.get(profile.signature);
+    const known = profile.identity === '' ? undefined : seen.get(profile.identity);
     if (!known) {
-      if (profile.signature !== '')
-        seen.set(profile.signature, { at: out.length, total: profile.total });
+      if (profile.identity !== '') {
+        seen.set(profile.identity, { at: out.length, total: profile.total });
+      }
       out.push(offer);
       continue;
     }
@@ -1894,8 +2072,9 @@ export function dedupeOffers(offers) {
  * input order; keys appear in the order they are first seen. For a combined round trip,
  * `groupBySlice(offers, 0)` yields one entry per distinct outbound with every offer (return option)
  * built on it. `SliceOffer`s are addressed by their trip slice index; offers without that slice are
- * left out, and a slice that lists no flights is keyed by `#<slice id>` (never merged with another).
- * Effects: none.
+ * left out, and a slice whose flights are not fully known (no segments, a segment without a flight
+ * number or a departure time) is keyed by `#<slice id>`, else `#<offer id>`, instead of being
+ * grouped with others on partial evidence. Effects: none.
  * @template {Offer|SliceOffer} T
  * @param {T[]} offers
  * @param {number} [sliceIndex]  trip slice index, default 0
