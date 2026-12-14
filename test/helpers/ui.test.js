@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+// Tests for test/helpers/ui.js: the stub-module test client, mountUI, the user-like events, flush,
+// the role / name queries and the accessibility floor that every UI test file builds on. They use
+// the real src/ui/core.js and never the network.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   a11yIssues,

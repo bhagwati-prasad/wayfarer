@@ -918,7 +918,7 @@ function evalTemplate(nodes, values, out) {
  * attributes). So neither markup nor attributes can be injected through a value. Supported syntax:
  * elements, void and self-closing tags, quoted / bare / boolean attributes, `...${props}` spread,
  * `<${Component} …>` with `</>` or `<//>` to close, comments, and the entities `&amp; &lt; &gt;
- * &quot; &apos; &nbsp;` plus numeric ones (write `&lt;` for a literal `<`). Whitespace means what
+ * &quot; &apos; &nbsp;` plus numeric ones (a `<` that is not followed by a tag name is text). Whitespace means what
  * it means in HTML, so re-indenting a template (Prettier does) never changes the result: runs
  * collapse to one space, which is dropped at the edges of block-level elements and of the template
  * and kept between inline content. A template with one root returns that node, otherwise a
@@ -2277,6 +2277,9 @@ const DIRECTIONAL_ICONS = new Set(['chevron-left', 'chevron-right', 'arrow-left'
  * @property {(density: 'comfortable'|'compact') => void} setDensity  `data-wf-density` on every root.
  * @property {() => 'ltr'|'rtl'} direction  The direction in effect (for arrow-key handling).
  * @property {() => 'comfortable'|'compact'} density
+ * @property {() => boolean} reducedMotion  Whether the user asked for reduced motion: check it
+ *   before any motion driven from script (smooth scrolling, auto-advancing content); CSS
+ *   transitions and animations inside a root are already switched off by the stylesheet.
  * @property {(container: Element|string, node: VChild|Handle) => () => void} mount  Render a
  *   virtual node (or place a DOM node / a handle's element) into a host container, which becomes a
  *   themed root. Calling it again for the same container re-renders. Returns `unmount`. Effects: dom.
@@ -3114,6 +3117,18 @@ export function createUI(client, options = {}) {
     setDensity,
     direction: () => explicitDir || localeDir(),
     density: () => density,
+    reducedMotion: () => {
+      try {
+        const view = doc && doc.defaultView;
+        return !!(
+          view &&
+          typeof view.matchMedia === 'function' &&
+          view.matchMedia('(prefers-reduced-motion: reduce)').matches
+        );
+      } catch {
+        return false;
+      }
+    },
     mount,
     unmountAll,
     destroy,

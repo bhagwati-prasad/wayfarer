@@ -1,4 +1,9 @@
 // @vitest-environment jsdom
+// Tests for src/ui/core.js (docs/api/10-ui.md "Common contract" and §1, docs/CONTRIBUTING.md §5): the
+// virtual DOM (h / html escaping, keyed diff, listeners), bind, createUI (i18n, theming, styles,
+// templates, components, teardown), the headless builder contract of createBuilder, the DOM and
+// accessibility helpers, the formatters, styles/core.css and importing without a DOM. Every ui and
+// client is destroyed after each test, so nothing here may leave a timer, listener or node behind.
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -1138,6 +1143,15 @@ describe('createUI', () => {
       }
       expect(ui.density()).toBe('compact');
       expect(ui.direction()).toBe('ltr');
+      expect(ui.reducedMotion()).toBe(false);
+      const matchMedia = vi.fn((query) => ({
+        matches: query === '(prefers-reduced-motion: reduce)',
+      }));
+      vi.stubGlobal('matchMedia', matchMedia);
+      /** @type {any} */ (document.defaultView).matchMedia = matchMedia;
+      expect(ui.reducedMotion()).toBe(true);
+      delete (/** @type {any} */ (document.defaultView).matchMedia);
+      vi.unstubAllGlobals();
 
       ui.setTheme({
         colorPrimary: null,
@@ -2457,6 +2471,84 @@ describe('createBuilder', () => {
       context.announce('after', 'polite');
       expect(politely).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('the example builder of docs/CONTRIBUTING.md §5', () => {
+  /** The first js block of section 5, run as written (only its `export` keywords are dropped). */
+  function loadExample() {
+    const doc = readFileSync(join(ROOT, 'docs/CONTRIBUTING.md'), 'utf8');
+    const section = doc.slice(doc.indexOf('## 5. UI'), doc.indexOf('## 6. '));
+    const block = /```js\n([\s\S]*?)```/.exec(section);
+    const source = /** @type {RegExpExecArray} */ (block)[1].replace(/^export /gm, '');
+    // test-only: the documentation snippet is evaluated to prove that it works as printed
+    const factory = new Function(
+      'createBuilder',
+      `${source}\nreturn { buildPromoInput, messages, components };`
+    );
+    return factory(createBuilder);
+  }
+
+  it('builds, applies a promo through the public client API and reports the result', async () => {
+    const { buildPromoInput, components, messages } = loadExample();
+    expect(components.buildPromoInput).toBe(buildPromoInput);
+    expect(Object.keys(messages).every((key) => key.startsWith('ui.promo.'))).toBe(true);
+    const itinerary = {
+      applyPromo: vi.fn().mockResolvedValue({ id: 'it1', promo: { code: 'SAVE10' } }),
+    };
+    const { ui, client, container } = setup(
+      { modules: { itinerary }, state: { itinerary: { promo: null } } },
+      { components }
+    );
+    const onApplied = vi.fn();
+    const handle = ui.buildPromoInput(container, { onApplied });
+    const onChange = vi.fn();
+    handle.on('change', onChange);
+    expectNoA11yBasics(handle.el);
+
+    type(within(container).getByLabelText('Promo code'), 'SAVE10');
+    expect(handle.getValue()).toBe('SAVE10');
+    click(within(container).getByRole('button', { name: 'Apply' }));
+    expect(handle.getState().busy).toBe(true);
+    await flush();
+    expect(itinerary.applyPromo).toHaveBeenCalledWith('SAVE10', {
+      signal: expect.any(AbortSignal),
+    });
+    expect(onApplied).toHaveBeenCalledWith({ id: 'it1', promo: { code: 'SAVE10' } });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(handle.getState().busy).toBe(false);
+    expect(/** @type {HTMLButtonElement} */ (within(container).getByRole('button')).disabled).toBe(
+      false
+    );
+
+    client.store.set('itinerary', { promo: { code: 'SAVE10' } });
+    await flush();
+    expect(handle.getState().applied).toEqual({ code: 'SAVE10' });
+
+    itinerary.applyPromo.mockRejectedValueOnce(new NetworkError('down'));
+    await handle.apply();
+    await flush();
+    expect(within(container).getByRole('alert').textContent).toContain('Connection problem');
+    expectNoA11yBasics(handle.el);
+
+    handle.destroy();
+    expect(itinerary.applyPromo.mock.calls[0][1].signal.aborted).toBe(true);
+  });
+
+  it('runs headless and shows the unavailable state without the module', async () => {
+    const { buildPromoInput } = loadExample();
+    const without = setup();
+    const missing = buildPromoInput(without.ui, without.container);
+    expect(without.container.textContent).toBe('This feature is not available right now.');
+    expect(missing.getState().applied).toBeNull();
+
+    const applyPromo = vi.fn().mockResolvedValue({ id: 'it2' });
+    const headless = setup({ modules: { itinerary: { applyPromo } } });
+    const handle = buildPromoInput(headless.ui, null);
+    handle.setValue('FLY5');
+    await expect(handle.actions.apply()).resolves.toBeUndefined();
+    expect(applyPromo).toHaveBeenCalledWith('FLY5', expect.anything());
+    expect(handle.el).toBeNull();
   });
 });
 
