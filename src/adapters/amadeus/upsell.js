@@ -735,7 +735,9 @@ function conversionIds(data) {
  *
  * - a full `Offer` through `search.js#fromFlightOffer(fo, { ...ctx, dictionaries, sessionId: scope })`
  *   (untouched `FlightOffer` on `raw`, `isUpsell` ← `isUpsellOffer`, `sliceIndex` copied from a
- *   per‑slice base, `fareFamily.tier` ← the tier below). Upsell ids restart at `'1'` and would collide
+ *   per‑slice base; its own `fareFamily`, when the content is branded, takes `tier`, `priceDelta`,
+ *   `isCurrent` and `sliceIndex` from the family below, so `offers[i].fareFamily` never contradicts
+ *   `families[i]`). Upsell ids restart at `'1'` and would collide
  *   with the search offers of the same session, so they are scoped one level deeper: `scope` =
  *   `options.scope`, else `scopeId(ctx.sessionId, 'u' + <base offer ids joined by '+'>)` with every
  *   base id taken relative to the session (base `s1:2` ⇒ `s1:u2:1`, `s1:u2:2`…; a base of another
@@ -828,7 +830,6 @@ export function fromUpsell(envelope, options = {}) {
         fromFlightOffer(wireId(fo.id) === id ? fo : { ...fo, id }, offerCtx)
       );
       offer.raw = fo;
-      if (isObject(offer.fareFamily)) offer.fareFamily = { ...offer.fareFamily, tier };
       if (base?.sliceIndex !== undefined) {
         /** @type {SliceOffer} */ (offer).sliceIndex = base.sliceIndex;
       }
@@ -861,6 +862,17 @@ export function fromUpsell(envelope, options = {}) {
         brandedFareBySegment,
       };
       if (base?.sliceIndex !== undefined) family.sliceIndex = base.sliceIndex;
+      // `fromFlightOffer` describes an offer on its own (tier 0, zero delta, `isCurrent: true`); as
+      // an upsell it has a rank, a delta and a base: its own view must say what its family says.
+      if (isObject(offer.fareFamily)) {
+        offer.fareFamily = {
+          ...offer.fareFamily,
+          tier,
+          priceDelta: { ...family.priceDelta },
+          isCurrent: family.isCurrent,
+        };
+        if (family.sliceIndex !== undefined) offer.fareFamily.sliceIndex = family.sliceIndex;
+      }
       families.push(family);
       offers.push(offer);
       if (base) byBase.get(base.id)?.push(family);

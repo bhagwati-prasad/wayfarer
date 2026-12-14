@@ -218,6 +218,32 @@ function spy(method, path) {
   return calls;
 }
 
+/**
+ * Hold the requests of one route until `open()` is called (the mock backend then answers them), so
+ * a test can act while a request is in flight without racing a timer.
+ */
+function gate(method, path) {
+  let open = () => {};
+  const opened = new Promise((resolve) => {
+    open = resolve;
+  });
+  let held = 0;
+  server.use(
+    msw[method](`${BASE}${path}`, async () => {
+      held += 1;
+      await opened;
+    })
+  );
+  return {
+    open,
+    /** Resolves once a request is being held. */
+    async reached() {
+      for (let i = 0; i < 2000 && held === 0; i += 1) await pause(1);
+      if (held === 0) throw new Error(`gate: no ${method} ${path} request arrived`);
+    },
+  };
+}
+
 /** RFC 9457 problem response. */
 function problem(status, code, extra = {}) {
   return HttpResponse.json(
@@ -428,7 +454,8 @@ describe('attach', () => {
     const t2 = makeContext({ guest: true });
     const listeners = t.events.listenerCount();
     port.attach(depsOf(t2));
-    expect(t.events.listenerCount()).toBe(listeners - 1);
+    // client:destroyed, auth:login and auth:logout of the previous attachment are gone.
+    expect(t.events.listenerCount()).toBe(listeners - 3);
     await port.methods(BOOKING);
     expect(t2.store.get('payment.methods')).toHaveLength(7);
     expect(t.store.get('payment.methods')).toBeNull();
@@ -2068,7 +2095,7 @@ describe('clear and destroy', () => {
     }
     expect(host.querySelector('.wf-payment-action--upi')).toBeNull();
     expect(adapter.unmount).toHaveBeenCalledWith(element);
-    expect(t.events.listenerCount()).toBe(listeners - 1);
+    expect(t.events.listenerCount()).toBe(listeners - 3);
     expect(port.isAttached()).toBe(false);
     expect(await rejection(port.methods(BOOKING))).toBeInstanceOf(ConfigError);
     expect(port.intent()).toBeNull();
@@ -2121,6 +2148,69 @@ describe('savedMethods, receipt and refunds', () => {
     expect((await rejection(port.savedMethods.remove('sm_nope'))).name).toBe('NotFoundError');
     expect(await rejection(port.savedMethods.remove(''))).toBeInstanceOf(ValidationError);
     expect(await rejection(port.savedMethods.setDefault())).toBeInstanceOf(ValidationError);
+  });
+
+  it('never serves the saved instruments of one identity to the next', async () => {
+    const { t, port } = setup({ context: { guest: false, authenticated: true } });
+    const lists = spy('get', '/v1/me/payment-methods');
+    const mine = await port.savedMethods.list();
+    const methods = await port.methods(BOOKING);
+    expect(mine).toHaveLength(3);
+    expect(methods.find((m) => m.type === 'card').saved.map((s) => s.id)).toEqual([
+      'sm_visa_4242',
+      'sm_mc_4444',
+    ]);
+    const fetched = spy('get', '/v1/bookings/:id/payment-methods');
+
+    t.events.emit('auth:logout', { reason: 'logout' });
+    expect(t.store.get('payment.savedMethods')).toBeNull();
+    // The method list stays on screen, without anybody's instruments.
+    expect(t.store.get('payment.methods').map((m) => m.type)).toEqual(methods.map((m) => m.type));
+    expect(JSON.stringify(t.store.get('payment.methods'))).not.toContain('sm_visa_4242');
+    expect(JSON.stringify(t.store.snapshot())).not.toContain('tok_saved_visa');
+
+    // Whoever signs in next gets a list of their own from the backend, never the cached one.
+    server.use(
+      msw.get(`${BASE}/v1/me/payment-methods`, () =>
+        HttpResponse.json({
+          data: [{ id: 'sm_other', type: 'upi', label: 'ravi@okbank', isDefault: true }],
+        })
+      )
+    );
+    t.events.emit('auth:login', { user: { id: 'u_other' }, method: 'password' });
+    expect((await port.savedMethods.list()).map((m) => m.id)).toEqual(['sm_other']);
+    expect(lists).toHaveLength(1);
+    await port.methods(BOOKING);
+    expect(fetched).toHaveLength(1);
+    // An identity change with nothing cached writes nothing.
+    port.clear();
+    const untouched = t.store.get('payment');
+    t.events.emit('auth:login', { user: { id: 'u_third' } });
+    expect(t.store.get('payment')).toBe(untouched);
+  });
+
+  it('refetches the saved instruments after a payment that saved one', async () => {
+    const { t, port } = setup({ context: { guest: false, authenticated: true } });
+    const lists = spy('get', '/v1/me/payment-methods');
+    expect(await port.savedMethods.list()).toHaveLength(3);
+    const result = await port.pay(BOOKING, {
+      method: 'card',
+      token: 'tok_frictionless',
+      saveMethod: true,
+    });
+    expect(result.intent.status).toBe('succeeded');
+    expect(t.store.get('payment.savedMethods')).toBeNull();
+    const after = await port.savedMethods.list();
+    expect(after.map((m) => m.id)).toEqual([
+      'sm_visa_4242',
+      'sm_mc_4444',
+      'sm_upi_asha',
+      'sm_new_pi_0001',
+    ]);
+    expect(lists).toHaveLength(2);
+    // A payment that saved nothing leaves the cache alone.
+    await port.pay('bkg_2002', { method: 'card', token: 'tok_frictionless' });
+    expect(t.store.get('payment.savedMethods')).toBe(after);
   });
 
   it('flips the default locally when the backend answers without a list', async () => {
@@ -3272,10 +3362,12 @@ describe('gateway outcomes', () => {
 
 describe('sessions', () => {
   it('ignores the answer of a request made before clear()', async () => {
-    const { t, port } = setup({ backend: { delayMs: 30 } });
+    const { t, port } = setup();
+    const inFlight = gate('post', '/v1/bookings/:id/payments');
     const creating = port.createIntent(BOOKING, { method: 'upi' });
-    await pause(5);
+    await inFlight.reached();
     port.clear();
+    inFlight.open();
     // The caller still gets its answer; the cleared checkout gets nothing back.
     expect((await creating).id).toBe('pi_0001');
     expect(port.intent()).toBeNull();
@@ -3287,12 +3379,14 @@ describe('sessions', () => {
   });
 
   it('stops a pay pipeline at its next step: nothing is created or confirmed for a cleared checkout', async () => {
-    const { t, port } = setup({ backend: { delayMs: 30 } });
+    const { t, port } = setup();
     const creates = spy('post', '/v1/bookings/:id/payments');
     const confirms = spy('post', '/v1/payments/:id/confirm');
+    const quoting = gate('post', '/v1/bookings/:id/payment-quote');
     const paying = rejection(port.pay(BOOKING, { method: 'card', token: 'tok_frictionless' }));
-    await pause(5); // the quote is in flight
+    await quoting.reached();
     port.clear();
+    quoting.open();
     const err = await paying;
     expect(err).toBeInstanceOf(AbortError);
     expect(err.reason).toBe('cleared');
@@ -3331,6 +3425,35 @@ describe('sessions', () => {
     ]);
     expect(t.store.get('payment')).toEqual(INITIAL);
     // Only what happened before the clear was announced.
+    expect(types(t)).toEqual(['payment:intentCreated']);
+  });
+
+  it('does not take the teardown of a gateway checkout for a dismissal: destroy() cancels nothing', async () => {
+    let release = () => {};
+    const adapter = fakeGateway({
+      tokenize: undefined,
+      confirm: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          })
+      ),
+      // As the Razorpay and PayPal adapters do: closing the checkout resolves its confirm as cancelled.
+      unmount: vi.fn(() => release({ status: 'cancelled' })),
+    });
+    const { t, port } = setup({ gateway: adapter });
+    const cancels = spy('post', '/v1/payments/:id/cancel');
+    const paying = rejection(port.pay(BOOKING, { method: 'card' }, { container: domHost() }));
+    while (adapter.confirm.mock.calls.length === 0) await pause(1);
+    port.destroy();
+    const err = await paying;
+    expect(err).toBeInstanceOf(AbortError);
+    expect(err.reason).toBe('destroyed');
+    expect(adapter.unmount).toHaveBeenCalledTimes(1);
+    await idle(t);
+    expect(cancels).toHaveLength(0);
+    // The intent stays open and resumable for the page that comes next.
+    expect(t.storage.get('payment.intent.id')).toBe('pi_0001');
     expect(types(t)).toEqual(['payment:intentCreated']);
   });
 
@@ -3405,8 +3528,8 @@ describe('sessions', () => {
       msw.post(`${BASE}/v1/payments/${first.id}/cancel`, () => problem(503, 'SERVICE_UNAVAILABLE'))
     );
     const watching = rejection(port.handleAction(challenged, { container: host }));
-    await pause(20);
     expect(host.querySelector('iframe')).not.toBeNull();
+    for (let i = 0; i < 2000 && polls === 0; i += 1) await pause(1);
     expect(polls).toBeGreaterThan(0);
 
     const result = await port.retry(BOOKING, { method: 'ota_wallet' });
@@ -3501,7 +3624,7 @@ describe('sessions', () => {
 // ── resume: unconfirmed checkouts, double calls, what the gateway says on return ─────────────────
 
 describe('resumeAfterRedirect — reloads and returns', () => {
-  it('hands back an intent that was never confirmed at once, and keeps the round trip resumable', async () => {
+  it('hands back an intent that was never confirmed at once, consuming the saved state once', async () => {
     const { t, port } = setup();
     t.store.registerSlice('booking', { initial: { current: null } });
     t.store.set('booking', { current: { id: BOOKING, reference: 'WF7Q2K' } });
@@ -3531,17 +3654,74 @@ describe('resumeAfterRedirect — reloads and returns', () => {
     // There is no result to wait for: one fetch, no poller.
     await pause(30);
     expect(polls).toHaveLength(1);
-    // Another reload finds the same checkout again (and still no client secret in storage).
+    // The snapshot was consumed; the intent id stays for a redirect return still to come.
+    expect(t.storage.get('payment.returnState')).toBeUndefined();
     expect(t.storage.get('payment.intent.id')).toBe(intent.id);
-    const saved = t.storage.get('payment.returnState');
-    expect(saved).toMatchObject({
-      intentId: intent.id,
-      slices: { booking: { current: { reference: 'WF7Q2K' } } },
-    });
-    expect(JSON.stringify(saved)).not.toContain('cs_pi_0001');
-    // The checkout goes on from where it was.
+    const again = await port2.resumeAfterRedirect();
+    expect(again.intent.id).toBe(intent.id);
+    expect(again.state).toBeUndefined();
+    expect(polls).toHaveLength(2);
+    // The checkout goes on from where it was, and a paid intent leaves nothing to resume.
     const paid = await port2.confirm(undefined, { token: 'tok_frictionless' });
     expect(paid.status).toBe('succeeded');
+    expect(t.storage.get('payment.intent.id')).toBeUndefined();
+    expect(await port2.resumeAfterRedirect()).toBeNull();
+  });
+
+  it('restores only its own slices from storage, and never a snapshot past its age', async () => {
+    const { t, port } = setup();
+    const intent = await port.createIntent(BOOKING, { method: 'netbanking' });
+    await port.confirm(intent.id, { bankCode: 'HDFC' });
+    port.destroy();
+    const tampered = t.storage.get('payment.returnState');
+    t.storage.set('payment.returnState', {
+      ...tampered,
+      slices: {
+        ...tampered.slices,
+        booking: { current: { id: BOOKING, reference: 'WF7Q2K' } },
+        prefs: { currency: 'XXX' },
+        bootstrap: { flags: { freeFlights: true } },
+      },
+    });
+
+    const t2 = makeContext({ guest: true, config: { currency: 'INR' } });
+    t2.store.registerSlice('booking', { initial: { current: null } });
+    const port2 = createPayments({ pollIntervalMs: 5 });
+    cleanup.push(port2);
+    port2.attach(depsOf(t2, { storage: t.storage }));
+    const resumed = await port2.resumeAfterRedirect();
+    expect(resumed.intent.status).toBe('succeeded');
+    expect(Object.keys(resumed.state).sort()).toEqual(['booking', 'payment']);
+    expect(t2.store.get('booking.current.reference')).toBe('WF7Q2K');
+    expect(t2.store.get('prefs.currency')).toBe('INR');
+    expect(t2.store.get('bootstrap.flags')).not.toHaveProperty('freeFlights');
+
+    // A storage that keeps things forever: a snapshot older than a day is dropped, not restored.
+    const kept = new Map([
+      ['payment.intent.id', 'pi_old'],
+      [
+        'payment.returnState',
+        {
+          v: 1,
+          at: Date.now() - 25 * 60 * 60 * 1000,
+          intentId: 'pi_old',
+          slices: { booking: { current: { id: 'bkg_old', reference: 'OLD123' } } },
+        },
+      ],
+    ]);
+    const storage = {
+      get: (key) => kept.get(key),
+      set: (key, value) => kept.set(key, value),
+      remove: (key) => kept.delete(key),
+    };
+    const t3 = makeContext({ guest: true });
+    t3.store.registerSlice('booking', { initial: { current: null } });
+    const port3 = createPayments();
+    cleanup.push(port3);
+    port3.attach(depsOf(t3, { storage }));
+    expect(await port3.resumeAfterRedirect()).toBeNull();
+    expect(t3.store.get('booking.current')).toBeNull();
+    expect([...kept.keys()]).toEqual([]);
   });
 
   it('resumes once when two callers ask on the same page load', async () => {

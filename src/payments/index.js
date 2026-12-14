@@ -868,7 +868,8 @@ export function createPayments(options = {}) {
    *   confirming: Map<string, Promise<PaymentIntent>>,
    *   resuming: Promise<(PaymentResult & { state?: object }) | null> | null,
    *   guards: Map<string, Function>, offs: Array<() => void>,
-   *   announced: Map<string, string>, unsettled: Set<string>, ended: 'cleared'|'destroyed'|null,
+   *   announced: Map<string, string>, unsettled: Set<string>, saving: Set<string>,
+   *   ended: 'cleared'|'destroyed'|null,
    *   methodsFor: string|null, quoteFor: { bookingId: string, method: string|null }|null,
    * }}
    */
@@ -1029,9 +1030,15 @@ export function createPayments(options = {}) {
    */
   function track(at, intent, action, error = null, background = false) {
     if (!live(at)) return;
-    const s = stateOf(at);
     at.unsettled.delete(intent.id);
     if (TERMINAL.has(intent.status)) forget(at, intent.id);
+    if (intent.status === 'succeeded' && at.saving.delete(intent.id)) {
+      // The instrument was saved with this payment: the cached lists no longer show everything.
+      at.methodsFor = null;
+      if (stateOf(at).savedMethods !== null)
+        commit(at, { savedMethods: null }, 'savedMethods/stale');
+    }
+    const s = stateOf(at);
     if (
       background &&
       isPlainObject(s.intent) &&
@@ -1169,6 +1176,30 @@ export function createPayments(options = {}) {
     }
     commit(at, { error }, 'error');
     return error;
+  }
+
+  /**
+   * The signed‑in identity changed (login, logout, account switch): saved instruments belong to
+   * whoever was signed in, so they leave the slice and the caches — the next `savedMethods.list()`
+   * / `methods()` asks the backend again, for the new identity.
+   * @param {NonNullable<typeof a>} at
+   */
+  function forgetIdentity(at) {
+    if (!live(at)) return;
+    at.methodsFor = null;
+    const s = stateOf(at);
+    /** @type {Record<string, unknown>} */
+    const partial = {};
+    if (s.savedMethods !== null) partial.savedMethods = null;
+    if (Array.isArray(s.methods) && s.methods.some((m) => isPlainObject(m) && 'saved' in m)) {
+      partial.methods = s.methods.map((m) => {
+        if (!isPlainObject(m) || !('saved' in m)) return m;
+        const anonymous = { ...m };
+        delete anonymous.saved;
+        return anonymous;
+      });
+    }
+    if (Object.keys(partial).length > 0) commit(at, partial, 'identity');
   }
 
   /**
@@ -1776,6 +1807,7 @@ export function createPayments(options = {}) {
       const intent = asIntent(unwrap(res));
       if (!live(at)) return intent;
       at.announced.delete(intent.id);
+      if (body.saveMethod === true) at.saving.add(intent.id);
       track(at, intent, 'intent/created');
       if (!TERMINAL.has(intent.status)) persist(at, intent);
       emit(at, 'payment:intentCreated', { intent });
@@ -1828,15 +1860,18 @@ export function createPayments(options = {}) {
   /**
    * The customer backed out at the gateway (closed the checkout, cancelled the challenge): abort
    * the intent on the backend too, so nothing stays reserved for it, and hand back the error to
-   * reject with. When the backend cannot be told, the intent is closed in the slice only.
+   * reject with. When the backend cannot be told, the intent is closed in the slice only. A
+   * gateway UI that closed because the session ended (`destroy()` unmounts it) is not a dismissal:
+   * nothing is cancelled and the pipeline's `AbortError` is raised instead.
    * @param {NonNullable<typeof a>} at
    * @param {PaymentIntent} intent
    * @param {SdkError} error
    * @param {RequestOpts} [opts]
    * @returns {Promise<SdkError>}
+   * @throws {AbortError} when the session ended meanwhile
    */
   async function dismissed(at, intent, error, opts) {
-    if (!live(at)) return error;
+    ensureLive(at);
     try {
       await cancelOn(at, String(intent.id), opts, error);
     } catch (e) {
@@ -2366,7 +2401,8 @@ export function createPayments(options = {}) {
           new PaymentError('The gateway asked for a redirect without a usable URL', {
             reason: 'gateway',
             details: { intentId: current.id },
-          })
+          }),
+          true
         );
       }
       persist(at, current);
@@ -2669,11 +2705,21 @@ export function createPayments(options = {}) {
     if (
       isPlainObject(record) &&
       isPlainObject(record.slices) &&
-      (!str(record.intentId) || record.intentId === id)
+      (!str(record.intentId) || record.intentId === id) &&
+      // A storage without expiry must not bring back a checkout from days ago.
+      !(typeof record.at === 'number' && at.now() - record.at > RETURN_STATE_TTL_MS)
     ) {
+      // Storage is not trusted: only the slices `persist` saves are ever put back.
+      /** @type {Record<string, unknown>} */
+      const slices = {};
+      for (const name of SNAPSHOT_SLICES) {
+        if (Object.prototype.hasOwnProperty.call(record.slices, name)) {
+          slices[name] = record.slices[name];
+        }
+      }
       try {
-        at.store.restore({ slices: record.slices });
-        restored = record.slices;
+        at.store.restore({ slices });
+        restored = slices;
       } catch (e) {
         log(at, 'warn', 'payments: the saved checkout state could not be restored', { error: e });
       }
@@ -2762,8 +2808,7 @@ export function createPayments(options = {}) {
     let final = settle(at, intent, 'intent/resumed');
     if (final.status === 'requires_method' || final.status === 'requires_confirmation') {
       // Never confirmed (the page was reloaded before the customer paid): no result is coming.
-      // The checkout state is handed back and the round trip stays resumable.
-      persist(at, final);
+      // The checkout is handed back as it is; the intent id stays persisted for a later return.
       /** @type {PaymentResult & { state?: object }} */
       const pending = { intent: final, booking: /** @type {any} */ (null) };
       if (restored) pending.state = restored;
@@ -3022,8 +3067,10 @@ export function createPayments(options = {}) {
    * Bind the port to a client's parts (`createClient` calls this) and register the `payment` slice.
    * Idempotent for the same parts — only a given `onPaid` is taken over, so the booking step can
    * be wired once the modules exist; other parts re‑bind the port (the previous attachment is torn
-   * down first). Returns the port itself. Effects: state (slice registration) · listener on
-   * `client:destroyed` (the port destroys itself with its client).
+   * down first). Returns the port itself. Effects: state (slice registration) · listeners on
+   * `client:destroyed` (the port destroys itself with its client) and on `auth:login` /
+   * `auth:logout` (saved instruments leave the slice and the caches with the identity they
+   * belong to).
    * @param {PaymentsAttachment} deps
    * @returns {PaymentsClientPort}
    * @throws {ConfigError} when `http`, `store` or `events` is missing
@@ -3099,6 +3146,7 @@ export function createPayments(options = {}) {
       offs,
       announced: new Map(),
       unsettled: new Set(),
+      saving: new Set(),
       ended: null,
       methodsFor: null,
       quoteFor: null,
@@ -3106,11 +3154,17 @@ export function createPayments(options = {}) {
     a = at;
     store.registerSlice(SLICE, { initial: INITIAL });
     if (isFn(events.on)) {
-      const off = events.on('client:destroyed', () => {
-        // This attachment, whatever session `clear()` has started on it since.
-        if (a && a.offs === offs) destroy();
-      });
-      if (isFn(off)) offs.push(off);
+      // The listeners follow this attachment, whatever session `clear()` has started on it since.
+      const mine = () => a !== null && a.offs === offs;
+      const listen = (/** @type {string} */ type, /** @type {() => void} */ fn) => {
+        const off = events.on(type, () => {
+          if (mine()) fn();
+        });
+        if (isFn(off)) offs.push(off);
+      };
+      listen('client:destroyed', destroy);
+      listen('auth:login', () => forgetIdentity(/** @type {NonNullable<typeof a>} */ (a)));
+      listen('auth:logout', () => forgetIdentity(/** @type {NonNullable<typeof a>} */ (a)));
     }
     return port;
   }
@@ -3139,6 +3193,7 @@ export function createPayments(options = {}) {
       resuming: null,
       announced: new Map(),
       unsettled: new Set(),
+      saving: new Set(),
       ended: null,
       methodsFor: null,
       quoteFor: null,
@@ -3218,8 +3273,8 @@ export function createPayments(options = {}) {
    * read the return parameters and continues `waitForResult`. Resolves `null` — without any
    * network call or guest session — when there is nothing to resume, and `{ intent, booking: null,
    * state? }` at once for an intent that was never confirmed (the page was reloaded mid‑checkout:
-   * there is no result to wait for, and the round trip stays resumable). Calls made while one is
-   * running share it, so the saved state is consumed once. Effects: net `GET /payments/{id}` ×n ·
+   * there is no result to wait for; its id stays persisted). Calls made while one is running
+   * share it, so the saved state is consumed exactly once. Effects: net `GET /payments/{id}` ×n ·
    * state restore + `payment` · storage consume `payment.returnState` · timer · emit per outcome.
    * @param {{ url?: string, timeoutMs?: number, onPaid?: OnPaid }} [resumeOptions]  `url`: the
    *   return URL (default: the current page)

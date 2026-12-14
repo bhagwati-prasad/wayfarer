@@ -1,5 +1,6 @@
 dist
 types
 coverage
-amadeus
+/amadeus
+src/mock/fixtures
 package-lock.json

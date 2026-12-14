@@ -1722,7 +1722,9 @@ function wireSlots(itinerarySlots, flightOffers) {
  * - `travelers` ← `toTravelers` over `options.travelers` (default `itinerary.travelers`), their ids
  *   being the `travelerPricings[].travelerId`s (slots with other ids are re‑keyed by type and order); the
  *   lead traveler carries the booking contact and the emergency contact. Amadeus‑shaped travelers are
- *   sent as given. An `associatedAdultId` that names an SDK traveler is translated to its wire id.
+ *   sent as given. SDK travelers never carry `associatedAdultId` on the wire (the `Traveler` definition
+ *   has none): a lap infant's adult is the one `travelerPricings[].associatedAdultId` of the priced
+ *   offer names.
  * - `contacts` ← `toContact(contact, 'standard')` addressed to the lead traveler, plus
  *   `toContact(contact, 'invoice')` when `contact.gst` is set (C‑26).
  * - `remarks.general` ← `options.metadata` as `META <KEY> <value>` lines and the GST number as an
@@ -1797,19 +1799,6 @@ export function toFlightOrderRequest(itinerary, options = {}) {
     );
     travelers = toTravelers(/** @type {Traveler[]} */ (renamed), contact, slots, {
       countryFor: typeof o.countryFor === 'function' ? o.countryFor : undefined,
-    });
-    const wireIdsOut = new Set(travelers.map((t) => t.id));
-    travelers.forEach((traveler) => {
-      const adult = traveler.associatedAdultId;
-      if (adult === undefined || wireIdsOut.has(adult)) return;
-      const at = travelerInput.findIndex(
-        (t) =>
-          str(t.id) === adult ||
-          str(t.slotId) === adult ||
-          rename.get(str(t.slotId) ?? '') === adult
-      );
-      if (at >= 0) traveler.associatedAdultId = travelers[at].id;
-      else delete traveler.associatedAdultId;
     });
   } else {
     travelers = travelerInput.map((t) => clone(t));

@@ -356,7 +356,10 @@ function travelersFromPassengers(passengers) {
   for (const group of objects(passengers)) {
     const travelerType = toWire(PAX_TYPE, str(group.type)) ?? 'ADULT';
     const ids = Array.isArray(group.travelerIds) ? group.travelerIds : [];
-    const size = Math.min(Math.max(count(group.count), ids.length), TRAVELER_CAP - travelers.length);
+    const size = Math.min(
+      Math.max(count(group.count), ids.length),
+      TRAVELER_CAP - travelers.length
+    );
     for (let i = 0; i < size; i++) {
       let id = wireId(ids[i]);
       if (id === undefined || used.has(id)) {
@@ -371,7 +374,12 @@ function travelersFromPassengers(passengers) {
   return associateInfants(travelers);
 }
 
-/** `travelers[]` out of `PaxCounts` (adults first, lap infants last, ids `'1'..'N'`). */
+/**
+ * `travelers[]` out of `PaxCounts` (adults first, lap infants last, ids `'1'..'N'`). A lap infant is
+ * held by an `ADULT` traveler only — the rule of `search.js#toSearchRequest` (C‑6: one per adult), so a
+ * party the search refuses is never accepted here: more infants than `adults` is an issue, however
+ * many youth or seniors travel along.
+ */
 function travelersFromCounts(passengers, issues) {
   const p = isObject(passengers) ? passengers : {};
   /** @type {{ id: string, travelerType: string, associatedAdultId?: string }[]} */
@@ -386,7 +394,7 @@ function travelersFromCounts(passengers, issues) {
   push('SEATED_INFANT', count(p.infantsSeated));
   push('YOUNG', count(p.youth));
   push('SENIOR', count(p.seniors));
-  const adults = count(p.adults) + count(p.youth) + count(p.seniors);
+  const adults = count(p.adults);
   const infants = count(p.infants);
   if (infants > adults) {
     issues.push(
@@ -633,7 +641,8 @@ function sourceList(...candidates) {
  *   includedCarrierCodes` = the marketing carriers flown, `class` = the booking class when every flight
  *   books the same one `}`;
  * - from **`SearchParams`** (schedule / availability search): `slices[]` → `originDestinations[]`
- *   (`date`, `timeWindow.from` → `time`, `via` → connection points), `passengers` → `travelers[]`,
+ *   (`date`, `timeWindow.from` → `time`, `via` → connection points), `passengers` → `travelers[]`
+ *   (at most one lap infant per `adults` traveler, the rule of `search.js#toSearchRequest`),
  *   `airlines` → carrier restrictions, `cabin` → `cabinRestrictions`, `directOnly` / `maxStops` /
  *   `allowSelfTransfer` → `connectionRestriction`.
  *

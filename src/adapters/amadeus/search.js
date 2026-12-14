@@ -420,6 +420,15 @@ function safeMinutesBetween(a, b) {
   }
 }
 
+/**
+ * Minutes from instant `a` to instant `b`, only when BOTH timestamps carry a UTC offset (C‑1);
+ * `undefined` otherwise. The wall clocks of two airports are never subtracted: without the zones the
+ * difference is a guess (DEL 13:15 → LHR 18:05 reads 290 min for a 620 min flight).
+ */
+function instantMinutesBetween(a, b) {
+  return hasOffset(a) && hasOffset(b) ? safeMinutesBetween(a, b) : undefined;
+}
+
 /** Local calendar days from `a` to `b`; `0` on bad input. */
 function safeDayDiff(a, b) {
   try {
@@ -1733,12 +1742,13 @@ function cabinByPaxType(travelerPricings, segmentId) {
  * places from `ctx.places` when it knows the code, else partial ones from `dictionaries.locations`
  * (C‑19), `departureAt` / `arrivalAt` with the airport offset attached when `ctx.tz` / `ctx.places`
  * know the zone — `localTimeOnly: true` as soon as either of the two stays an offset‑less wall‑clock
- * string —, duration from the ISO string (else the difference, never negative), cabin / RBD / fare
- * basis / brand from `fdbs` (cabin falls back to the requested one), terminals, amenities,
- * `technicalStops[]` from `stops[]` (never counted as connections; stops that `numberOfStops`
- * announces without detail are kept with an unknown airport), `blacklistedInEU`, `emissionsKg`,
- * included checked bags,
- * the post‑booking `status` / `flown` / `segmentType` and `cabinByPaxType` when travelers differ.
+ * string —, duration from the ISO string, else the difference of the two timestamps when BOTH carry
+ * a UTC offset, else `0` = unknown (two airports' wall clocks are never subtracted; never negative),
+ * cabin / RBD / fare basis / brand from `fdbs` (cabin falls back to the requested one), terminals,
+ * amenities, `technicalStops[]` from `stops[]` (never counted as connections; a stop's wait may come
+ * from its two wall‑clock times, both being the stop airport's; stops that `numberOfStops` announces
+ * without detail are kept with an unknown airport), `blacklistedInEU`, `emissionsKg`, included checked
+ * bags, the post‑booking `status` / `flown` / `segmentType` and `cabinByPaxType` when travelers differ.
  * @param {Record<string, any>} seg
  * @param {Record<string, any>|null|undefined} fdbs
  * @param {ConvertContext} [ctx]
@@ -1772,8 +1782,9 @@ export function fromSegment(seg, fdbs, ctx = {}) {
     destination: placeOf(arrival.iataCode, dict, c.places),
     departureAt,
     arrivalAt,
+    // Never the wall‑clock difference of two airports: 0 says "unknown" (C‑1).
     durationMinutes: nonNegative(
-      parseIsoDuration(s.duration) ?? safeMinutesBetween(departureAt, arrivalAt) ?? 0
+      parseIsoDuration(s.duration) ?? instantMinutesBetween(departureAt, arrivalAt) ?? 0
     ),
     cabin: /** @type {CabinClass} */ (fromWire(CABIN, cabinWire) ?? c.cabin ?? 'economy'),
   };
@@ -1875,11 +1886,43 @@ function buildLayovers(segments) {
 }
 
 /**
+ * Σ segment durations + connection times of a slice — the fallback when the itinerary states no
+ * duration (§3.3) — or `undefined` as soon as one part is not known for sure (C‑1): a segment without
+ * a duration (`0` = unknown), a wait measured on the wall clock across an airport change (two
+ * airports, possibly two zones) or at an unknown airport, or timestamps that give no wait at all
+ * (unparseable, or the next flight leaving "before" the previous one lands). Guessed parts are never
+ * added up. A wall‑clock wait at one and the same airport is exact and counts.
+ * @param {Segment[]} segments
+ * @returns {number|undefined}
+ */
+function summedMinutes(segments) {
+  if (segments.length === 0) return undefined;
+  let total = 0;
+  for (let k = 0; k < segments.length; k++) {
+    const flown = segments[k].durationMinutes;
+    if (!(flown > 0)) return undefined;
+    total += flown;
+    if (k === 0) continue;
+    const prev = segments[k - 1];
+    const next = segments[k];
+    const wait = safeMinutesBetween(prev.arrivalAt, next.departureAt);
+    if (wait === undefined || wait < 0) return undefined;
+    const instants = hasOffset(prev.arrivalAt) && hasOffset(next.departureAt);
+    const sameAirport = prev.destination.code !== '' && prev.destination.code === next.origin.code;
+    if (!instants && !sameAirport) return undefined;
+    total += wait;
+  }
+  return total;
+}
+
+/**
  * One `itineraries[]` entry → `Slice` (§3.3, C‑12): id `${offerId}:${sliceIndex}`, segments through
  * `fromSegment` with the first ADULT's fare details, origin / destination / times from the first and
- * last segment, duration from the ISO string (else segments + layovers), `stops` = connections
- * (technical stops stay on the segments), `layovers[]`, `fareBrand` ← `brandedFareLabel ?? brandedFare`
- * of the first segment and `dayChange` by local dates.
+ * last segment, `stops` = connections (technical stops stay on the segments), `layovers[]`,
+ * `fareBrand` ← `brandedFareLabel ?? brandedFare` of the first segment and `dayChange` by local dates.
+ * `durationMinutes` comes from the ISO string; without one from segments + layovers when every part
+ * is known (`summedMinutes`), else from the first departure and the last arrival when BOTH carry a UTC
+ * offset, else it is `0` = unknown — a guess is never reported as a duration (C‑1).
  * @param {Record<string, any>} it
  * @param {ConvertContext} [ctx]
  * @returns {Slice}
@@ -1896,9 +1939,6 @@ export function fromItinerary(it, ctx = {}) {
   const first = segments[0];
   const last = segments[segments.length - 1];
   const layovers = buildLayovers(segments);
-  const summed =
-    segments.reduce((acc, s) => acc + s.durationMinutes, 0) +
-    layovers.reduce((acc, l) => acc + l.durationMinutes, 0);
   const departureAt = first?.departureAt ?? '';
   const arrivalAt = last?.arrivalAt ?? '';
   /** @type {Slice} */
@@ -1908,7 +1948,12 @@ export function fromItinerary(it, ctx = {}) {
     destination: last ? { ...last.destination } : placeOf(undefined, undefined, undefined),
     departureAt,
     arrivalAt,
-    durationMinutes: nonNegative(parseIsoDuration(i.duration) ?? summed),
+    durationMinutes: nonNegative(
+      parseIsoDuration(i.duration) ??
+        summedMinutes(segments) ??
+        instantMinutesBetween(departureAt, arrivalAt) ??
+        0
+    ),
     stops: Math.max(0, segments.length - 1),
     segments,
     layovers,
@@ -2605,7 +2650,11 @@ function offerSignature(offer) {
   if (Array.isArray(raw.itineraries)) {
     slices = objects(raw.itineraries).map((it) =>
       objects(it.segments).map((s) =>
-        segmentSignature(s.carrierCode, s.number, isObject(s.departure) ? s.departure.at : undefined)
+        segmentSignature(
+          s.carrierCode,
+          s.number,
+          isObject(s.departure) ? s.departure.at : undefined
+        )
       )
     );
   } else if (Array.isArray(offer.slices)) {

@@ -3,11 +3,11 @@
  * `offers.reprice` / `offers.combine` / `offers.baggageOptions`, §2.4 `itinerary.create` / `reprice` /
  * `requirements` / `setTravelers`, §3.5–3.7, §3.10, §3.11, §4 C‑3 / C‑21 … C‑26): the pricing request
  * (`toPricingRequest`, renumbering offer and segment ids for multi‑offer bodies), traveler capture on the
- * wire (`toTravelers`, `toContact`, `toIdentityDocument` / `fromIdentityDocument` — shared with orders),
- * the priced response (`fromPricingResponse`: offers via `search.js#fromFlightOffer`, the `{ changed,
- * from, to }` diff the SDK has to compute itself because Amadeus only returns the new price, booking
- * requirements, the ancillary catalogue seeded from `included.bags` / `included['other-services']`, card
- * fees, detailed fare rules, 3DS), `fromBookingRequirements` (per‑`travelerId` flags OR‑ed per `PaxType`
+ * wire (`toTravelers`, `toAssociatedAdultIds`, `toContact`, `toIdentityDocument` /
+ * `fromIdentityDocument` — shared with orders), the priced response (`fromPricingResponse`: offers via
+ * `search.js#fromFlightOffer`, the `{ changed, from, to }` diff the SDK has to compute itself because
+ * Amadeus only returns the new price, booking requirements, the ancillary catalogue seeded from
+ * `included.bags` / `included['other-services']`, card fees, detailed fare rules, 3DS), `fromBookingRequirements` (per‑`travelerId` flags OR‑ed per `PaxType`
  * and kept per traveler), `toAdditionalServices` (folds selected seats / bags / services into
  * `fareDetailsBySegment[].additionalServices` so the next pricing includes them) and `combineOffers`
  * (the synthesised combined `Offer` of split mode: Amadeus prices several one‑way offers side by side and
@@ -1040,11 +1040,11 @@ function assignWireIds(travelers, slots) {
 }
 
 /**
- * Wire `associatedAdultId` of traveler `index` (§3.10): only a lap infant (`INF`) shares an adult's seat,
- * so other passenger types never carry one. The SDK value may name the adult by its `Traveler.id`, its
- * `slotId` or its wire id; it is rewritten to the wire id that adult received here. A reference to the
- * infant itself, or to a child / infant, is dropped; one that names nobody in the list passes through
- * (the adult may be outside a partial list).
+ * Wire id of the adult traveler `index` is held by (§3.10): only a lap infant (`INF`) shares an adult's
+ * seat, so other passenger types never have one. The SDK value may name the adult by its `Traveler.id`,
+ * its `slotId` or its wire id; it is rewritten to the wire id that adult received here. A reference to
+ * the infant itself, or to a child / infant, is dropped; one that names nobody in the list passes
+ * through (the adult may be outside a partial list).
  */
 function associatedAdultId(travelers, ids, index) {
   const t = travelers[index];
@@ -1075,8 +1075,10 @@ function associatedAdultId(travelers, ids, index) {
  * (`countryCode` ISO alpha‑2: alpha‑2 input kept, a dial code resolved with `options.countryFor`, else
  * the address country). Phones are digits only: a one‑digit calling code keeps its `'+'`, leading zeros
  * of a calling code are dropped, and a number written with the international prefix of that same code
- * (`+91 98765 43210`) is sent without it. `associatedAdultId` is sent for lap infants (`INF`) only and
- * rewritten to the wire id of the adult it names (by `Traveler.id`, `slotId` or wire id).
+ * (`+91 98765 43210`) is sent without it. `associatedAdultId` is never sent: the `Traveler` definition
+ * of Flight Offers Price, Flight Create Orders and Flight Order Management has no such property — the
+ * lap infant's adult is the one `travelerPricings[].associatedAdultId` of the priced offer names (the
+ * SDK pairing in wire ids, to compare with it, comes from `toAssociatedAdultIds`).
  * `title`, `mealPref`, `seatPref`, `assistance` have no Amadeus field and are dropped.
  * @param {Traveler[]|null|undefined} travelers
  * @param {Contact} [contact]
@@ -1108,9 +1110,30 @@ export function toTravelers(travelers, contact, slots, options = {}) {
     if (loyalty.length) out.loyaltyPrograms = loyalty.slice(0, 10);
     const discounts = toDiscounts(t.discountEligibility);
     if (discounts.length) out.discountEligibility = discounts.slice(0, 10);
-    put(out, 'associatedAdultId', associatedAdultId(list, ids, index));
     return out;
   });
+}
+
+/**
+ * Lap‑infant → adult pairing of SDK travelers, in the wire ids `toTravelers` gives the same list
+ * (§3.10, C‑6): `{ [infant wire id]: adult wire id }`. Only a lap infant (`INF`) is held by an adult;
+ * `Traveler.associatedAdultId` may name that adult by its `Traveler.id`, its `slotId` or its wire id and
+ * is rewritten to the wire id the adult receives. A reference to the infant itself, or to a child /
+ * infant, gives no entry; one that names nobody in the list passes through as given (the adult may be
+ * outside a partial list). Amadeus keeps this link on `travelerPricings[].associatedAdultId` of the
+ * priced offer — never on `travelers[]`, which is why `toTravelers` does not send it — so this is what a
+ * caller compares against the priced offer before booking. Infants that name no adult are left out.
+ * @param {Traveler[]|null|undefined} travelers
+ * @param {PassengerSlot[]} [slots]  The slots `toTravelers` is given, so both agree on the wire ids
+ * @returns {Record<string, string>}
+ */
+export function toAssociatedAdultIds(travelers, slots) {
+  const list = objects(travelers);
+  const ids = assignWireIds(list, objects(slots));
+  /** @type {Record<string, string>} */
+  const pairs = {};
+  list.forEach((t, index) => put(pairs, ids[index], associatedAdultId(list, ids, index)));
+  return pairs;
 }
 
 /** `ContactPurpose` of the order specs. */
@@ -2081,7 +2104,8 @@ function catalogueService(selection, services) {
  * pricing / order carries exactly the selection — `baggage` → `chargeableCheckedBags { id, quantity }`,
  * `cabin_baggage` → `chargeableCabinBags { id, quantity }`, `seat` → `chargeableSeat { id, number }`
  * (`number` read from `detail` in the schema's spelling; a detail that holds no seat number is not
- * sent), `priority_boarding` / `airport_checkin` / `fast_track` (or any `SERVICE_NAME`) →
+ * sent, and neither is an empty `serviceId`: a seat selection with neither emits nothing at all),
+ * `priority_boarding` / `airport_checkin` / `fast_track` (or any `SERVICE_NAME`) →
  * `otherServices[]`; kinds without an Amadeus field (meals, insurance, protections) are ignored. A
  * selection applies to the traveler named by `passengerId` (slot / traveler id, SDK‑scoped or not) or
  * to all, and to the segment of `segmentId`, the segments of the slice `sliceId` (`…:<itinerary index>`)
@@ -2167,7 +2191,8 @@ export function toAdditionalServices(selectedAncillaries, rawOffer, options = {}
     if (soldOn.length) segmentIds = segmentIds.filter((id) => soldOn.includes(id));
 
     const units = Math.max(1, Math.trunc(num(selection.quantity) ?? 1));
-    const serviceId = tail(selection.serviceId);
+    // An empty id is no id: it is never sent as `id: ''`.
+    const serviceId = str(tail(selection.serviceId));
     for (const tp of targets) {
       for (const detail of fareDetails(tp)) {
         if (!segmentIds.includes(String(detail.segmentId))) continue;
