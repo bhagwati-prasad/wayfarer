@@ -1,0 +1,387 @@
+/*
+ * Core partial of the Wayfarer UI stylesheet (docs/api/10-ui.md §15): the design tokens, the root
+ * scope and the few rules every builder relies on (base typography, focus ring, reduced motion,
+ * visually-hidden, icons, the builder error region, the portal layer). A later build step
+ * concatenates it with the other partials of src/ui/styles/ into src/ui/styles.css.
+ * It must stay self-contained and host-safe: every token is a --wf-* custom property declared on
+ * the root scope (.wf-root: each builder root, the portal container and an optional host wrapper
+ * carry that class), every selector starts with a .wf- class or a data-wf-* attribute and is
+ * wrapped in :where() so a single host class overrides it, no bare element selector may leak
+ * into the host page, no external font, icon or image is loaded, physical left / right properties
+ * are not used (logical properties only), and no component of another UI script is styled here.
+ */
+
+/* ── tokens: light defaults ─────────────────────────────────────────────────────────────────── */
+
+:where(.wf-root) {
+  /* colour */
+  --wf-color-primary: #0b57d0;
+  --wf-color-primary-hover: #0a4bb3;
+  --wf-color-primary-soft: #e8f0fe;
+  --wf-color-on-primary: #ffffff;
+  --wf-color-bg: #f5f6f8;
+  --wf-color-surface: #ffffff;
+  --wf-color-surface-raised: #ffffff;
+  --wf-color-surface-sunken: #eef0f3;
+  --wf-color-text: #1a1d23;
+  --wf-color-muted: #5b6472;
+  --wf-color-border: #c9ced6;
+  --wf-color-border-strong: #7b8494;
+  --wf-color-success: #137333;
+  --wf-color-success-soft: #e6f4ea;
+  --wf-color-warning: #8a5300;
+  --wf-color-warning-soft: #fef3d6;
+  --wf-color-danger: #b3261e;
+  --wf-color-danger-soft: #fce8e6;
+  --wf-color-info: #0b57d0;
+  --wf-color-info-soft: #e8f0fe;
+  --wf-color-focus: #0b57d0;
+  --wf-color-overlay: rgb(16 20 28 / 0.55);
+  --wf-color-skeleton: #e3e6ea;
+
+  /* shape */
+  --wf-radius: 8px;
+  --wf-radius-sm: 4px;
+  --wf-radius-lg: 14px;
+  --wf-radius-pill: 999px;
+  --wf-border-width: 1px;
+
+  /* space (4 px grid) */
+  --wf-space-0: 0;
+  --wf-space-1: 4px;
+  --wf-space-2: 8px;
+  --wf-space-3: 12px;
+  --wf-space-4: 16px;
+  --wf-space-5: 24px;
+  --wf-space-6: 32px;
+  --wf-space-7: 48px;
+  --wf-space-8: 64px;
+  --wf-control-height: 44px;
+  --wf-control-padding: var(--wf-space-3);
+  --wf-target-min: 44px;
+
+  /* type */
+  --wf-font:
+    system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', 'Noto Sans', Arial, sans-serif;
+  --wf-font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --wf-font-size-xs: 0.75rem;
+  --wf-font-size-sm: 0.875rem;
+  --wf-font-size-md: 1rem;
+  --wf-font-size-lg: 1.125rem;
+  --wf-font-size-xl: 1.375rem;
+  --wf-font-size-2xl: 1.75rem;
+  --wf-font-weight-regular: 400;
+  --wf-font-weight-medium: 500;
+  --wf-font-weight-bold: 700;
+  --wf-line-height: 1.5;
+  --wf-line-height-tight: 1.25;
+
+  /* elevation, layers */
+  --wf-shadow-sm: 0 1px 2px rgb(16 20 28 / 0.12);
+  --wf-shadow: 0 2px 8px rgb(16 20 28 / 0.14);
+  --wf-shadow-lg: 0 12px 32px rgb(16 20 28 / 0.22);
+  --wf-z-sticky: 100;
+  --wf-z-dropdown: 1000;
+  --wf-z-modal: 1100;
+  --wf-z-toast: 1200;
+  --wf-z-tooltip: 1300;
+
+  /* motion */
+  --wf-duration: 160ms;
+  --wf-duration-slow: 280ms;
+  --wf-easing: cubic-bezier(0.2, 0, 0, 1);
+
+  /* focus */
+  --wf-focus-width: 2px;
+  --wf-focus-offset: 2px;
+
+  /* breakpoints: reference values for scripts and container queries (media queries cannot read
+     custom properties, so partials repeat these numbers) */
+  --wf-breakpoint-sm: 480px;
+  --wf-breakpoint-md: 768px;
+  --wf-breakpoint-lg: 1024px;
+  --wf-breakpoint-xl: 1280px;
+
+  color-scheme: light;
+}
+
+/* ── tokens: dark theme ─────────────────────────────────────────────────────────────────────── */
+
+:where(.wf-root[data-wf-theme='dark'], [data-wf-theme='dark'] .wf-root:not([data-wf-theme])) {
+  --wf-color-primary: #8ab4f8;
+  --wf-color-primary-hover: #a8c7fa;
+  --wf-color-primary-soft: #1d2f4f;
+  --wf-color-on-primary: #0b1b33;
+  --wf-color-bg: #111318;
+  --wf-color-surface: #1b1e25;
+  --wf-color-surface-raised: #242833;
+  --wf-color-surface-sunken: #14161b;
+  --wf-color-text: #e7e9ee;
+  --wf-color-muted: #a4acb9;
+  --wf-color-border: #3b4150;
+  --wf-color-border-strong: #8791a3;
+  --wf-color-success: #81c995;
+  --wf-color-success-soft: #173224;
+  --wf-color-warning: #fdd663;
+  --wf-color-warning-soft: #3a2f10;
+  --wf-color-danger: #f28b82;
+  --wf-color-danger-soft: #3d1c1a;
+  --wf-color-info: #8ab4f8;
+  --wf-color-info-soft: #1d2f4f;
+  --wf-color-focus: #a8c7fa;
+  --wf-color-overlay: rgb(0 0 0 / 0.66);
+  --wf-color-skeleton: #2b303b;
+  --wf-shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+  --wf-shadow: 0 2px 8px rgb(0 0 0 / 0.55);
+  --wf-shadow-lg: 0 12px 32px rgb(0 0 0 / 0.65);
+  color-scheme: dark;
+}
+
+/* data-wf-theme="auto" follows the system setting */
+@media (prefers-color-scheme: dark) {
+  :where(.wf-root[data-wf-theme='auto'], [data-wf-theme='auto'] .wf-root:not([data-wf-theme])) {
+    --wf-color-primary: #8ab4f8;
+    --wf-color-primary-hover: #a8c7fa;
+    --wf-color-primary-soft: #1d2f4f;
+    --wf-color-on-primary: #0b1b33;
+    --wf-color-bg: #111318;
+    --wf-color-surface: #1b1e25;
+    --wf-color-surface-raised: #242833;
+    --wf-color-surface-sunken: #14161b;
+    --wf-color-text: #e7e9ee;
+    --wf-color-muted: #a4acb9;
+    --wf-color-border: #3b4150;
+    --wf-color-border-strong: #8791a3;
+    --wf-color-success: #81c995;
+    --wf-color-success-soft: #173224;
+    --wf-color-warning: #fdd663;
+    --wf-color-warning-soft: #3a2f10;
+    --wf-color-danger: #f28b82;
+    --wf-color-danger-soft: #3d1c1a;
+    --wf-color-info: #8ab4f8;
+    --wf-color-info-soft: #1d2f4f;
+    --wf-color-focus: #a8c7fa;
+    --wf-color-overlay: rgb(0 0 0 / 0.66);
+    --wf-color-skeleton: #2b303b;
+    --wf-shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+    --wf-shadow: 0 2px 8px rgb(0 0 0 / 0.55);
+    --wf-shadow-lg: 0 12px 32px rgb(0 0 0 / 0.65);
+    color-scheme: dark;
+  }
+}
+
+/* ── density ────────────────────────────────────────────────────────────────────────────────── */
+
+:where(
+  .wf-root[data-wf-density='compact'],
+  [data-wf-density='compact'] .wf-root:not([data-wf-density])
+) {
+  --wf-space-1: 2px;
+  --wf-space-2: 6px;
+  --wf-space-3: 8px;
+  --wf-space-4: 12px;
+  --wf-space-5: 16px;
+  --wf-space-6: 24px;
+  --wf-space-7: 32px;
+  --wf-space-8: 48px;
+  --wf-control-height: 36px;
+  --wf-font-size-md: 0.9375rem;
+  --wf-line-height: 1.4;
+}
+
+/* ── base: only inside the root ─────────────────────────────────────────────────────────────── */
+
+:where(.wf-root) {
+  box-sizing: border-box;
+  color: var(--wf-color-text);
+  font-family: var(--wf-font);
+  font-size: var(--wf-font-size-md);
+  font-weight: var(--wf-font-weight-regular);
+  line-height: var(--wf-line-height);
+  text-align: start;
+  text-size-adjust: 100%;
+  -webkit-text-size-adjust: 100%;
+}
+
+:where(.wf-root) :where(*, *::before, *::after) {
+  box-sizing: border-box;
+}
+
+:where(.wf-root) :where(h1, h2, h3, h4, h5, h6) {
+  margin-block: 0;
+  font-size: inherit;
+  font-weight: var(--wf-font-weight-bold);
+  line-height: var(--wf-line-height-tight);
+}
+
+:where(.wf-root) :where(p, ul, ol, dl, dd, figure, fieldset, legend) {
+  margin: 0;
+}
+
+:where(.wf-root) :where(ul, ol, fieldset, legend) {
+  padding: 0;
+}
+
+:where(.wf-root) :where(fieldset) {
+  min-inline-size: 0;
+  border: 0;
+}
+
+:where(.wf-root) :where(button, input, select, textarea) {
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+}
+
+:where(.wf-root) :where(button, [role='button'], summary, label[for], select) {
+  cursor: pointer;
+}
+
+:where(.wf-root) :where(:disabled, [aria-disabled='true']) {
+  cursor: not-allowed;
+}
+
+:where(.wf-root) :where(a) {
+  color: var(--wf-color-primary);
+  text-underline-offset: 0.15em;
+}
+
+:where(.wf-root) :where(img, svg, video) {
+  max-inline-size: 100%;
+}
+
+:where(.wf-root) :where([hidden]) {
+  display: none !important;
+}
+
+:where(.wf-root) :where(code, kbd, samp) {
+  font-family: var(--wf-font-mono);
+}
+
+/* numbers that are compared down a column (prices, times) line up */
+:where(.wf-root) :where(time, data, output) {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── focus ──────────────────────────────────────────────────────────────────────────────────── */
+
+:where(.wf-root) :where(:focus-visible) {
+  outline: var(--wf-focus-width) solid var(--wf-color-focus);
+  outline-offset: var(--wf-focus-offset);
+}
+
+:where(.wf-root) :where(:focus:not(:focus-visible)) {
+  outline: none;
+}
+
+/* an element focused only to receive a programmatic focus (dialog container, builder root) */
+:where(.wf-root) :where([tabindex='-1']:focus-visible) {
+  outline-style: dotted;
+}
+
+@media (forced-colors: active) {
+  :where(.wf-root) :where(:focus-visible) {
+    outline-color: Highlight;
+  }
+}
+
+/* ── direction ──────────────────────────────────────────────────────────────────────────────── */
+
+/* Layout is written with logical properties, so right-to-left needs no overrides; only glyphs
+   that point in the reading direction are mirrored. */
+:where(.wf-root[dir='rtl'], [dir='rtl'] .wf-root:not([dir])) :where(.wf-icon--directional) {
+  transform: scaleX(-1);
+}
+
+/* ── motion ─────────────────────────────────────────────────────────────────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  :where(.wf-root),
+  :where(.wf-root) :where(*, *::before, *::after) {
+    animation-delay: 0s !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-delay: 0s !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ── utilities ──────────────────────────────────────────────────────────────────────────────── */
+
+/* Read by assistive technology, invisible on screen (also used by the live regions in <body>). */
+:where(.wf-visually-hidden) {
+  position: absolute !important;
+  inline-size: 1px !important;
+  block-size: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+}
+
+/* ── core components ────────────────────────────────────────────────────────────────────────── */
+
+:where(.wf-icon) {
+  display: inline-block;
+  flex: none;
+  inline-size: 1.25em;
+  block-size: 1.25em;
+  vertical-align: -0.2em;
+}
+
+@keyframes wf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+:where(.wf-icon--spinner) {
+  animation: wf-spin 0.9s linear infinite;
+}
+
+/* the live region createBuilder renders for state.error */
+:where(.wf-builder-error) {
+  margin-block-end: var(--wf-space-3);
+  padding: var(--wf-space-3) var(--wf-space-4);
+  border: var(--wf-border-width) solid var(--wf-color-danger);
+  border-inline-start-width: 4px;
+  border-radius: var(--wf-radius);
+  background: var(--wf-color-danger-soft);
+  color: var(--wf-color-text);
+  font-size: var(--wf-font-size-sm);
+}
+
+:where(.wf-builder-error:empty) {
+  display: none;
+}
+
+:where(.wf-builder-error__title) {
+  color: var(--wf-color-danger);
+  font-weight: var(--wf-font-weight-bold);
+}
+
+/* ui.unavailable(): a module, function or the payments port is not there */
+:where(.wf-unavailable) {
+  padding: var(--wf-space-4);
+  border: var(--wf-border-width) dashed var(--wf-color-border-strong);
+  border-radius: var(--wf-radius);
+  background: var(--wf-color-surface-sunken);
+  color: var(--wf-color-muted);
+  font-size: var(--wf-font-size-sm);
+  text-align: center;
+}
+
+/* a busy builder keeps its size and tells the pointer */
+:where(.wf-root[aria-busy='true']) {
+  cursor: progress;
+}
+
+/* overlay container (ui.portal): takes no space, sits above the page */
+:where(.wf-portal) {
+  position: relative;
+  z-index: var(--wf-z-modal);
+}

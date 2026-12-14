@@ -172,6 +172,29 @@ const UNITLESS = new Set([
   'stroke-opacity',
   'stroke-width',
 ]);
+/** Elements laid out as blocks: whitespace around and at the edges inside them means nothing. */
+const BLOCK_TAGS = new Set(
+  (
+    'address article aside blockquote body br caption center col colgroup dd details dialog dir ' +
+    'div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 head header hgroup hr ' +
+    'html legend li main menu nav ol optgroup option p search section summary table tbody td ' +
+    'tfoot th thead tr ul'
+  ).split(' ')
+);
+/** Inline-block elements: whitespace at the edges inside them means nothing. */
+const INLINE_BLOCK_TAGS = new Set([
+  'button',
+  'select',
+  'meter',
+  'progress',
+  'object',
+  'video',
+  'audio',
+]);
+/** Elements whose text is kept exactly as written. */
+const PRE_TAGS = new Set(['pre', 'textarea', 'listing', 'plaintext', 'xmp']);
+/** SVG elements whose whitespace is part of the rendered text. */
+const SVG_TEXT_TAGS = new Set(['text', 'tspan', 'textpath', 'title', 'desc', 'a']);
 const VOID_TAGS = new Set([
   'area',
   'base',
@@ -511,23 +534,54 @@ function decodeEntities(s) {
 }
 
 /**
- * JSX-style whitespace: text on one line is kept as written; in text spanning several lines every
- * line is trimmed towards the line breaks, blank lines disappear and the rest is joined by a space.
- * @param {string} raw
- * @returns {string}
+ * Give the static text of a parsed template the whitespace meaning it has in HTML, which is also
+ * what a code formatter assumes when it re-indents an `html` template: every run of whitespace
+ * (line breaks included) is one space; that space disappears at the start and end of a block-level
+ * or inline-block element (and of the template itself) and next to a block-level sibling, and it
+ * is kept between inline content (`<b>a</b> <i>b</i>`, `${a} ${b}`). Text inside `<pre>` and
+ * `<textarea>` is left as written; whitespace-only text between SVG shapes is dropped.
+ * @param {TemplateNode[]} kids
+ * @param {string|null|undefined} parent  Lower-case tag of the parent, `null` for the template
+ *   root, `undefined` for a dynamic tag.
+ * @param {boolean} svg
+ * @returns {TemplateNode[]}
  */
-function collapseText(raw) {
-  if (raw.indexOf('\n') === -1) return raw;
-  const lines = raw.split('\n');
-  /** @type {string[]} */
-  const kept = [];
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i].replace(/\r/g, '');
-    if (i > 0) line = line.replace(/^[ \t]+/, '');
-    if (i < lines.length - 1) line = line.replace(/[ \t]+$/, '');
-    if (line) kept.push(line);
+function tidyTemplate(kids, parent, svg) {
+  const preserve = typeof parent === 'string' && PRE_TAGS.has(parent);
+  const trimInside =
+    parent === null ||
+    (typeof parent === 'string' && (BLOCK_TAGS.has(parent) || INLINE_BLOCK_TAGS.has(parent)));
+  const svgText = svg && typeof parent === 'string' && SVG_TEXT_TAGS.has(parent);
+  /** @param {TemplateNode|undefined} node */
+  const isBlock = (node) =>
+    node !== undefined &&
+    node.t === 2 &&
+    typeof node.tag === 'string' &&
+    BLOCK_TAGS.has(node.tag.toLowerCase());
+  /** @type {TemplateNode[]} */
+  const out = [];
+  for (let i = 0; i < kids.length; i++) {
+    const node = kids[i];
+    if (node.t === 2) {
+      const tag = typeof node.tag === 'string' ? node.tag.toLowerCase() : undefined;
+      const inSvg = tag === 'svg' || (svg && tag !== 'foreignobject');
+      node.kids = tidyTemplate(node.kids, tag, inSvg);
+      out.push(node);
+    } else if (node.t !== 0) {
+      out.push(node);
+    } else if (preserve) {
+      out.push({ t: 0, v: decodeEntities(node.v) });
+    } else {
+      let text = node.v.replace(/[ \t\n\r\f]+/g, ' ');
+      if ((i === 0 && trimInside) || isBlock(kids[i - 1])) text = text.replace(/^ /, '');
+      if ((i === kids.length - 1 && trimInside) || isBlock(kids[i + 1])) {
+        text = text.replace(/ $/, '');
+      }
+      if (text === '' || (text === ' ' && svg && !svgText)) continue;
+      out.push({ t: 0, v: decodeEntities(text) });
+    }
   }
-  return kept.join(' ');
+  return out;
 }
 
 /** @param {string} c @returns {boolean} */
@@ -567,9 +621,8 @@ function parseTemplate(strings) {
   let parts = [];
 
   const flushText = () => {
-    const text = collapseText(buf);
+    if (buf) current.kids.push({ t: 0, v: buf });
     buf = '';
-    if (text) current.kids.push({ t: 0, v: decodeEntities(text) });
   };
   /** @param {boolean} selfClosing */
   const open = (selfClosing) => {
@@ -780,7 +833,7 @@ function parseTemplate(strings) {
     }
   }
   if (mode === TEXT) flushText();
-  return root.kids;
+  return tidyTemplate(root.kids, null, false);
 }
 
 /**
@@ -790,6 +843,12 @@ function parseTemplate(strings) {
 function evalTemplate(nodes, values, out) {
   for (const node of nodes) {
     if (node.t === 0) {
+      if (node.v === ' ') {
+        // whitespace collapses across values that render nothing (`${a} ${null} ${b}`)
+        let at = out.length - 1;
+        while (at >= 0 && (out[at] === null || out[at] === undefined || out[at] === false)) at -= 1;
+        if (at >= 0 && out[at] === ' ') continue;
+      }
       out.push(node.v);
     } else if (node.t === 1) {
       out.push(values[node.i]);
@@ -842,7 +901,10 @@ function evalTemplate(nodes, values, out) {
  * attributes). So neither markup nor attributes can be injected through a value. Supported syntax:
  * elements, void and self-closing tags, quoted / bare / boolean attributes, `...${props}` spread,
  * `<${Component} …>` with `</>` or `<//>` to close, comments, and the entities `&amp; &lt; &gt;
- * &quot; &apos; &nbsp;` plus numeric ones. A template with one root returns that node, otherwise a
+ * &quot; &apos; &nbsp;` plus numeric ones (write `&lt;` for a literal `<`). Whitespace means what
+ * it means in HTML, so re-indenting a template (Prettier does) never changes the result: runs
+ * collapse to one space, which is dropped at the edges of block-level elements and of the template
+ * and kept between inline content. A template with one root returns that node, otherwise a
  * `Fragment`. Parsed templates are cached per call site. Effects: none.
  * @param {TemplateStringsArray} strings
  * @param {...unknown} values

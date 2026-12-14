@@ -34,7 +34,10 @@ import { ConfigError, ValidationError } from '../../src/errors/index.js';
  *   'complete', … } }`): registered when the store has no such slice, replaced otherwise.
  * @property {Partial<import('../../src/core/client.js').Prefs>} [prefs]  Presentation preferences
  *   (`{ locale: 'en-IN', currency: 'INR', hour12: true }`).
- * @property {Record<string, any>} [config]  Extra client config (`{ payments: stubPort }`, `i18n`, …).
+ * @property {Record<string, any>} [config]  Extra client config (`i18n`, `features`, `access`, …).
+ * @property {boolean|Record<string, any>} [payments]  Omitted: the client has the null payments
+ *   port (`ui.available('payments')` is `false`). `true` or an object of overrides: a complete stub
+ *   port from `stubPaymentsPort(overrides)` becomes `client.payments`.
  * @property {boolean|Record<string, any>} [authenticated]  `true` signs in the test user, an object
  *   signs in that user (through `auth.setTokens`, no network).
  * @property {boolean} [isolate=true]  `false` keeps the real registered modules next to the stubs.
@@ -66,6 +69,57 @@ function need(el, what) {
 }
 
 /**
+ * A complete stub `PaymentsPort` (docs/api/07-booking.md): every documented member is a `vi.fn()`
+ * with a quiet default (async members resolve `undefined`, `methods` / `emiPlans` / `refunds` /
+ * `savedMethods.list` resolve `[]`, the synchronous reads return `null` / `[]`), replaced by
+ * whatever `overrides` provides (the `credits`, `savedMethods` and `gateways` groups are merged).
+ * @param {Record<string, any>} [overrides]
+ * @returns {Record<string, any>}
+ */
+export function stubPaymentsPort(overrides = {}) {
+  const o = isObject(overrides) ? overrides : {};
+  const async = () => vi.fn().mockResolvedValue(undefined);
+  const list = () => vi.fn().mockResolvedValue([]);
+  /** @type {Record<string, any>} */
+  const port = {
+    methods: list(),
+    quote: async(),
+    emiPlans: list(),
+    createIntent: async(),
+    mount: async(),
+    tokenize: async(),
+    confirm: async(),
+    handleAction: async(),
+    waitForResult: async(),
+    pay: async(),
+    resumeAfterRedirect: async(),
+    cancel: async(),
+    retry: async(),
+    intent: vi.fn(() => null),
+    status: vi.fn(() => null),
+    quoteState: vi.fn(() => null),
+    receipt: async(),
+    refunds: list(),
+    clear: vi.fn(),
+    ...o,
+    credits: { apply: async(), remove: async(), applied: vi.fn(() => []), ...(o.credits || {}) },
+    savedMethods: {
+      list: list(),
+      remove: async(),
+      setDefault: async(),
+      ...(o.savedMethods || {}),
+    },
+    gateways: {
+      register: vi.fn(),
+      get: vi.fn(),
+      list: vi.fn(() => []),
+      ...(o.gateways || {}),
+    },
+  };
+  return port;
+}
+
+/**
  * Build a real client whose domain modules are the given stubs (see `UiTestClientOptions`).
  * Effects: those of `createClient` (state, `client:ready`); no network, no timers.
  * @param {UiTestClientOptions} [options]
@@ -78,7 +132,7 @@ export function createUiTestClient(options = {}) {
       details: { path: 'options' },
     });
   }
-  const { modules = {}, state = {}, prefs, config, authenticated, isolate } = options;
+  const { modules = {}, state = {}, prefs, config, authenticated, isolate, payments } = options;
   if (!isObject(modules) || !isObject(state)) {
     throw new ConfigError('createUiTestClient: modules and state must be objects', {
       details: { path: isObject(modules) ? 'state' : 'modules' },
@@ -99,8 +153,11 @@ export function createUiTestClient(options = {}) {
       });
     }
   }
+  const fullConfig = payments
+    ? { ...(config || {}), payments: stubPaymentsPort(isObject(payments) ? payments : {}) }
+    : config;
   const client = /** @type {OtaClient & Record<string, any>} */ (
-    createTestClient({ modules: factories, config, isolate: isolate !== false })
+    createTestClient({ modules: factories, config: fullConfig, isolate: isolate !== false })
   );
   for (const [slice, value] of Object.entries(state)) {
     if (client.store.hasSlice(slice)) client.store.set(slice, () => value, { action: 'test/seed' });
