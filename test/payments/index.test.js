@@ -1314,6 +1314,12 @@ describe('redirect round trip', () => {
         id: BOOKING,
         reference: 'WF7Q2K',
         documents: [{ type: 'eticket', label: 'E-ticket', available: false }],
+        // Things that are not plain data never reach storage.
+        loadedAt: new Date(0),
+        index: new Map([['a', 1]]),
+        onChange: () => {},
+        score: Number.NaN,
+        tags: ['direct', undefined, () => {}],
         travelers: [
           {
             firstName: 'Asha',
@@ -1367,6 +1373,11 @@ describe('redirect round trip', () => {
     expect(text).not.toContain('KTN998877');
     expect(text).not.toContain('cs_pi_0001');
     expect(saved.slices.booking.current.documents).toHaveLength(1);
+    expect(saved.slices.booking.current).not.toHaveProperty('loadedAt');
+    expect(saved.slices.booking.current).not.toHaveProperty('index');
+    expect(saved.slices.booking.current).not.toHaveProperty('onChange');
+    expect(saved.slices.booking.current.score).toBeNull();
+    expect(saved.slices.booking.current.tags).toEqual(['direct', null, null]);
     expect(saved.slices.booking.current.travelers[0]).toEqual({
       firstName: 'Asha',
       lastName: 'Rao',
@@ -2320,6 +2331,58 @@ describe('gateway elements in confirm', () => {
     expect(adapter.unmount).toHaveBeenCalledTimes(1);
   });
 
+  it('lets the gateway collect the instrument when pay only gets a container', async () => {
+    const proof = { razorpay_payment_id: 'pay_1', razorpay_signature: 'sig_1' };
+    const adapter = fakeGateway({
+      tokenize: undefined,
+      confirm: vi.fn(async () => ({ status: 'succeeded', payload: proof })),
+    });
+    const { port } = setup({ gateway: adapter });
+    const confirms = spy('post', '/v1/payments/:id/confirm');
+    const host = domHost();
+    const result = await port.pay(BOOKING, { method: 'card' }, { container: host });
+    expect(result.intent.status).toBe('succeeded');
+    expect(adapter.load).toHaveBeenCalledTimes(1);
+    expect(adapter.mount).toHaveBeenCalledTimes(1);
+    expect(adapter.mount.mock.calls[0][0]).toBe(host);
+    const element = await adapter.mount.mock.results[0].value;
+    expect(adapter.confirm).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'pi_0001', status: 'requires_confirmation' }),
+      element
+    );
+    expect(confirms.map((c) => c.body)).toEqual([{ gatewayPayload: proof }]);
+    // The checkout the pipeline opened is closed again, also when the gateway fails.
+    expect(adapter.unmount.mock.calls).toEqual([[element]]);
+    adapter.confirm.mockRejectedValueOnce(new Error('checkout dismissed'));
+    const err = await rejection(port.pay('bkg_2002', { method: 'card' }, { container: host }));
+    expect(err).toBeInstanceOf(PaymentError);
+    expect(err.reason).toBe('gateway');
+    expect(adapter.mount).toHaveBeenCalledTimes(2);
+    expect(adapter.unmount).toHaveBeenCalledTimes(2);
+    port.destroy();
+    expect(adapter.unmount).toHaveBeenCalledTimes(2);
+  });
+
+  it('mounts nothing when an instrument is given, or no gateway could collect one', async () => {
+    const { port, adapter } = setup({ port: { pollIntervalMs: 5 } });
+    const container = domHost();
+    await port.pay(BOOKING, { method: 'upi', vpa: 'asha@okbank' }, { container });
+    await port.pay('bkg_2002', { method: 'card', token: 'tok_frictionless' }, { container });
+    await port.pay(
+      'bkg_3003',
+      { method: 'card', savedMethodId: 'sm_visa_4242', gatewayPayload: { cvcToken: 'x' } },
+      { container }
+    );
+    await port.pay('bkg_4004', { method: 'ota_wallet' }, { container });
+    expect(adapter.mount).not.toHaveBeenCalled();
+    expect(adapter.unmount).not.toHaveBeenCalled();
+
+    const bare = setup({ gateway: fakeGateway({ mount: undefined, handleAction: undefined }) });
+    const paid = await bare.port.pay(BOOKING, { method: 'card' }, { container });
+    expect(paid.intent.status).toBe('succeeded');
+    expect(bare.adapter.tokenize).not.toHaveBeenCalled();
+  });
+
   it('resolves a selector against the page document', async () => {
     const dom = new JSDOM('<!doctype html><html><body><div id="pay"></div></body></html>');
     vi.stubGlobal('document', dom.window.document);
@@ -2340,6 +2403,20 @@ describe('handleAction — other actions', () => {
     const processing = await port.confirm(intent.id, { vpa: 'asha@okbank' });
     expect(processing.status).toBe('processing');
     expect((await port.handleAction(processing)).status).toBe('succeeded');
+  });
+
+  it('never hands a UPI step to the gateway adapter: the SDK watches it', async () => {
+    const { t, port, adapter, navigate } = setup({ port: { pollIntervalMs: 5 } });
+    const result = await port.pay(BOOKING, { method: 'upi', upiFlow: 'intent' });
+    expect(result.intent.status).toBe('succeeded');
+    expect(adapter.handleAction).not.toHaveBeenCalled();
+    expect(navigate).toHaveBeenCalledWith(expect.stringMatching(/^upi:\/\/pay\?/));
+    expect(types(t)).toEqual([
+      'payment:intentCreated',
+      'payment:actionRequired',
+      'payment:processing',
+      'payment:succeeded',
+    ]);
   });
 
   it('polls an action that has no expiry, without a countdown', async () => {
@@ -2744,7 +2821,7 @@ describe('through the MSW server (socket interception)', () => {
   });
 
   it('aborts the requests of the port that are still in flight', async () => {
-    const { t, port } = setup({ context: { socket: true }, backend: { delayMs: 200 } });
+    const { t, port } = setup({ context: { socket: true }, backend: { delayMs: 500 } });
     const pending = rejection(port.methods(BOOKING));
     await pause(20);
     expect(t.http.inflight()).toBe(1);

@@ -84,7 +84,8 @@ import { cardBrand as detectCardBrand, schemas, validate } from '../utils/valida
  * @property {import('../http/client.js').Http} http  HTTP client (the only network path).
  * @property {import('../state/store.js').Store} store  Store; the `payment` slice is registered on it.
  * @property {import('../events/emitter.js').Emitter} events  Emitter for `payment:*` / `wallet:updated`.
- * @property {Readonly<import('../types.js').ClientConfig>} [config]  Client configuration.
+ * @property {Readonly<import('../types.js').ClientConfig>} [config]  Client configuration (accepted
+ *   for symmetry with `createClient`; the port reads nothing from it).
  * @property {import('../core/endpoints.js').Endpoints} [endpoints]  Endpoint table (the documented
  *   default paths when absent; a missing `payments.*` key is registered with its default).
  * @property {{ get: (key: string) => unknown, set: (key: string, value: unknown, options?: { ttlMs?: number }) => void, remove: (key: string) => void }} [storage]
@@ -228,6 +229,19 @@ const CONFIRM_KEYS = Object.freeze([
   'consent',
   'gatewayPayload',
 ]);
+
+/** `confirm` parameters that name an instrument; without any, `pay` lets the gateway collect one. */
+const INSTRUMENT_KEYS = Object.freeze([
+  'token',
+  'vpa',
+  'bankCode',
+  'walletProvider',
+  'upiFlow',
+  'gatewayPayload',
+]);
+
+/** Actions the SDK watches itself (the customer acts elsewhere); never handed to a gateway adapter. */
+const WATCHED_ACTIONS = Object.freeze(['upi_collect', 'upi_intent', 'otp', 'poll']);
 
 /** `quote` parameters sent to the backend. */
 const QUOTE_KEYS = Object.freeze(['method', 'savedMethodId', 'credits', 'emiPlanId', 'currency']);
@@ -743,7 +757,7 @@ export function createPayments(options = {}) {
    * Everything bound to one `attach()`: the injected parts plus the bookkeeping of this attachment
    * (pollers, countdowns, DOM clean‑ups). `null` while detached.
    * @type {null | {
-   *   http: any, store: any, events: any, config: any, endpoints: any, storage: any, access: any,
+   *   http: any, store: any, events: any, endpoints: any, storage: any, access: any,
    *   logger: any, timers: PaymentsTimers, now: () => number, onPaid: OnPaid|null,
    *   waits: Map<string, { promise: Promise<PaymentIntent>, stop: (error: unknown) => void }>,
    *   cleanups: Set<() => void>, creating: Map<string, Promise<PaymentIntent>>,
@@ -1268,6 +1282,15 @@ export function createPayments(options = {}) {
     if (str(result.brand)) out.brand = str(result.brand);
     if (str(result.last4)) out.last4 = String(result.last4).trim().slice(-4);
     return out;
+  }
+
+  /** @param {object} element unmount an element the port mounted (adapter failures are swallowed) */
+  function unmount(element) {
+    const adapter = mounted.get(element);
+    mounted.delete(element);
+    if (adapter && isFn(adapter.unmount)) {
+      safe(() => /** @type {Function} */ (adapter.unmount)(element));
+    }
   }
 
   // ── methods, quote, credits, EMI ──
@@ -1987,9 +2010,10 @@ export function createPayments(options = {}) {
    * Drive `intent.action`, then continue to `waitForResult`: `redirect` persists the state, emits
    * `payment:redirecting` and navigates (resolving with the still pending intent; `onRedirect`
    * returning `false` suppresses the navigation and polls instead); `iframe` / `native_sdk` go to
-   * the gateway adapter's `handleAction`, or — for an iframe — are rendered into `container`;
-   * `upi_collect` / `upi_intent` / `otp` / `poll` wait for the customer with a countdown from
-   * `action.expiresAt` (`payment.action.remainingMs`). Effects: dom (iframe / QR) · nav · storage
+   * the gateway adapter's `handleAction(action, container|null)`, or — for an iframe — are rendered
+   * into `container`; `upi_collect` / `upi_intent` / `otp` / `poll` are watched by the SDK with a
+   * countdown from `action.expiresAt` (`payment.action.remainingMs`; a UPI intent is rendered into
+   * `container`, or its deep link opened). Effects: dom (iframe / QR) · nav · storage
    * `payment.returnState` · state `payment.action` · timer · emit `payment:actionRequired`,
    * `payment:redirecting` and the outcome's event.
    * @param {PaymentIntent} [intent]  default: the current intent
@@ -2037,11 +2061,7 @@ export function createPayments(options = {}) {
       return current;
     }
 
-    if (
-      adapter &&
-      isFn(adapter.handleAction) &&
-      !['upi_collect', 'otp', 'poll'].includes(action.type)
-    ) {
+    if (adapter && isFn(adapter.handleAction) && !WATCHED_ACTIONS.includes(action.type)) {
       let result;
       try {
         await loaded(adapter, current);
@@ -2142,9 +2162,11 @@ export function createPayments(options = {}) {
   }
 
   /**
-   * Convenience pipeline: `quote → createIntent → (tokenize) → confirm → handleAction →
+   * Convenience pipeline: `quote → createIntent → (mount / tokenize) → confirm → handleAction →
    * waitForResult → onPaid`. `params` carries the `createIntent` and the `confirm` parameters; a
-   * mounted `element` is tokenized first when its gateway tokenizes before confirm. Resolves
+   * mounted `element` is tokenized first when its gateway tokenizes before confirm, and when no
+   * instrument at all is given but `ui.container` is, the gateway's own checkout is mounted there
+   * to collect one (and unmounted afterwards). Resolves
    * `{ intent, booking }`; after a full‑page redirect it resolves with the pending intent and
    * `booking: null` (the page is leaving — continue with `resumeAfterRedirect`). Without an
    * `onPaid` callback `booking` is the store's current booking, or `null`. Effects: union of the
@@ -2173,15 +2195,36 @@ export function createPayments(options = {}) {
       if (intent.status === 'requires_confirmation' || intent.status === 'requires_method') {
         /** @type {Record<string, any>} */
         const instrument = pickDefined(p, CONFIRM_KEYS);
-        if (isObjectLike(p.element) && instrument.token === undefined) {
-          const adapter = adapterFor(intent, p.element);
-          if (!isFn(adapter.confirm) && isFn(adapter.tokenize)) {
-            instrument.token = (await tokenize(p.element, p.billingAddress)).token;
-          } else {
-            instrument.element = p.element;
-          }
+        let element = isObjectLike(p.element) ? p.element : null;
+        /** An element this pipeline mounted itself (and unmounts when the gateway is done). */
+        let own = null;
+        const collector = adapterOf(intent);
+        if (
+          !element &&
+          !str(p.savedMethodId) &&
+          !INSTRUMENT_KEYS.some((key) => instrument[key] !== undefined) &&
+          hostOf(u.container) &&
+          collector &&
+          isFn(collector.mount) &&
+          (isFn(collector.confirm) || isFn(collector.tokenize))
+        ) {
+          // No instrument at all: the gateway's own checkout (popup, buttons) collects it.
+          own = await mount(intent, u.container);
+          element = own;
         }
-        intent = await confirmImpl(intent.id, instrument);
+        try {
+          if (element && instrument.token === undefined) {
+            const adapter = adapterFor(intent, element);
+            if (!isFn(adapter.confirm) && isFn(adapter.tokenize)) {
+              instrument.token = (await tokenize(element, p.billingAddress)).token;
+            } else {
+              instrument.element = element;
+            }
+          }
+          intent = await confirmImpl(intent.id, instrument);
+        } finally {
+          if (own) unmount(own);
+        }
       }
       if (intent.status === 'requires_action') {
         intent = await handleActionImpl(intent, u);
@@ -2621,7 +2664,6 @@ export function createPayments(options = {}) {
       http,
       store,
       events,
-      config: deps.config,
       endpoints,
       storage,
       access: isObjectLike(deps.access) && isFn(deps.access.guard) ? deps.access : null,
@@ -2681,12 +2723,7 @@ export function createPayments(options = {}) {
    * @returns {void}
    */
   function destroy() {
-    for (const [element, adapter] of [...mounted]) {
-      if (isFn(adapter.unmount)) {
-        safe(() => /** @type {Function} */ (adapter.unmount)(element));
-      }
-    }
-    mounted.clear();
+    for (const element of [...mounted.keys()]) unmount(element);
     const at = a;
     if (!at) return;
     a = null;
