@@ -394,10 +394,10 @@ function clock(minutes) {
  * ranges are reported as issues.
  * @returns {{ time: string, timeWindow: string }|undefined}
  */
-function timeRange(window, path, issues) {
-  if (!isObject(window) || (window.from === undefined && window.to === undefined)) return undefined;
-  const from = window.from === undefined ? 0 : parseClock(window.from);
-  const to = window.to === undefined ? MINUTES_PER_DAY : parseClock(window.to);
+function timeRange(bounds, path, issues) {
+  if (!isObject(bounds) || (bounds.from === undefined && bounds.to === undefined)) return undefined;
+  const from = bounds.from === undefined ? 0 : parseClock(bounds.from);
+  const to = bounds.to === undefined ? MINUTES_PER_DAY : parseClock(bounds.to);
   if (from === undefined || to === undefined) {
     issues.push(issue(path, 'invalid_time', 'timeWindow bounds must be HH:mm local times'));
     return undefined;
@@ -492,7 +492,7 @@ function buildOriginDestinations(params, options, issues) {
     if (flexDays > MAX_FLEX_DAYS) {
       issues.push(issue(`${path}.flexDays`, 'max', `flexDays cannot exceed ${MAX_FLEX_DAYS}`));
     }
-    const window = timeRange(s.timeWindow, `${path}.timeWindow`, issues);
+    const timeWindow = timeRange(s.timeWindow, `${path}.timeWindow`, issues);
     if (radius !== undefined) {
       if (flexDays > 0) {
         issues.push(
@@ -503,7 +503,7 @@ function buildOriginDestinations(params, options, issues) {
           )
         );
       }
-      if (window) {
+      if (timeWindow) {
         issues.push(
           issue(
             `${path}.timeWindow`,
@@ -514,7 +514,7 @@ function buildOriginDestinations(params, options, issues) {
       }
     } else {
       if (flexDays > 0) range.dateWindow = `I${Math.min(MAX_FLEX_DAYS, flexDays)}D`;
-      if (window) Object.assign(range, window);
+      if (timeWindow) Object.assign(range, timeWindow);
     }
 
     /** @type {Record<string, any>} */
@@ -967,9 +967,9 @@ export function toFlexibleDatesRequest(params, days = MAX_FLEX_DAYS, options = {
       ],
     });
   }
-  const window = clampInt(days, 1, MAX_FLEX_DAYS) ?? MAX_FLEX_DAYS;
+  const flexDays = clampInt(days, 1, MAX_FLEX_DAYS) ?? MAX_FLEX_DAYS;
   const slices = (Array.isArray(p.slices) ? p.slices : []).map((s) =>
-    isObject(s) ? { ...s, flexDays: window } : s
+    isObject(s) ? { ...s, flexDays } : s
   );
   return toSearchRequest(
     { ...p, slices, resultMode: 'combined', includeNearby: false, nearbyRadiusKm: undefined },
@@ -1076,7 +1076,7 @@ function bagRule(allowance, included, price) {
   const rule = { included };
   if (quantity !== undefined) rule.quantity = quantity;
   if (kg !== undefined) rule.weightKg = kg;
-  if (price) rule.price = price;
+  if (price) rule.price = { ...price };
   return rule;
 }
 
@@ -1234,33 +1234,33 @@ export function fromFareRules(fareRules, pricingOptions, options = {}) {
   return { conditions, fareRules: out };
 }
 
-/** Itemised `{ code, label, amount }` lines (§3.5 `items[]`). */
-function priceItems(p, tps, currency, servicesCharged) {
+/**
+ * The wire `Tax` lines behind a price (§3.5): every traveler's `price.taxes[]` when each traveler
+ * itemises them (the offer‑level list is often absent), else the price's own `taxes[]`, else none.
+ * @returns {Record<string, any>[]}
+ */
+function taxLines(p, tps) {
+  const itemised =
+    tps.length > 0 && tps.every((tp) => isObject(tp.price) && objects(tp.price.taxes).length > 0);
+  return itemised ? tps.flatMap((tp) => objects(tp.price.taxes)) : objects(p.taxes);
+}
+
+/** Itemised `{ code, label, amount }` lines (§3.5 `items[]`); taxes are aggregated by code. */
+function priceItems(p, taxes, currency, servicesCharged) {
   /** @type {NonNullable<PriceBreakdown['items']>} */
   const items = [];
   const push = (itemCode, label, amount) => {
     if (amount) items.push({ code: itemCode, label, amount: { ...amount } });
   };
-  const offerTaxes = objects(p.taxes);
-  if (offerTaxes.length) {
-    for (const tax of offerTaxes) {
-      const taxCode = str(tax.code) ?? 'TAX';
-      push(taxCode, `Tax ${taxCode}`, toMoney(tax.amount, currency));
-    }
-  } else if (everyTravelerHasTaxes(tps)) {
-    // Offer‑level taxes are often absent: aggregate the per‑traveler lines by code.
-    /** @type {Map<string, unknown[]>} */
-    const byCode = new Map();
-    for (const tp of tps) {
-      for (const tax of objects(tp.price.taxes)) {
-        const taxCode = str(tax.code) ?? 'TAX';
-        if (!byCode.has(taxCode)) byCode.set(taxCode, []);
-        byCode.get(taxCode).push(tax);
-      }
-    }
-    for (const [taxCode, entries] of byCode) {
-      push(taxCode, `Tax ${taxCode}`, sumAmounts(entries, currency));
-    }
+  /** @type {Map<string, Record<string, any>[]>} */
+  const byCode = new Map();
+  for (const tax of taxes) {
+    const taxCode = str(tax.code) ?? 'TAX';
+    if (!byCode.has(taxCode)) byCode.set(taxCode, []);
+    byCode.get(taxCode).push(tax);
+  }
+  for (const [taxCode, entries] of byCode) {
+    push(taxCode, `Tax ${taxCode}`, sumAmounts(entries, currency));
   }
   for (const fee of objects(p.fees)) {
     const type = code(fee.type) ?? 'FEE';
@@ -1285,13 +1285,6 @@ function priceItems(p, tps, currency, servicesCharged) {
   }
   push('REFUNDABLE_TAXES', 'refundable taxes', toMoney(p.refundableTaxes, currency));
   return items;
-}
-
-/** Whether every traveler pricing itemises its taxes (only then does their sum cover the offer). */
-function everyTravelerHasTaxes(tps) {
-  return (
-    tps.length > 0 && tps.every((tp) => isObject(tp.price) && objects(tp.price.taxes).length > 0)
-  );
 }
 
 /** `a` equals `b` by value; `false` when the figures do not compare. */
@@ -1321,8 +1314,8 @@ function billingOf(billedPrice, price) {
  * `base`, `fees` = Σ `fees[]`, `taxes` = Σ `travelerPricings[].price.taxes[]` when every traveler
  * itemises them (else the price's own `taxes[]`, else `total − base − fees` on the fare total),
  * `discounts` = Σ `discounts[]`, `perPax` ← the first ADULT traveler's `price.total` (else `total`),
- * `items[]` (taxes by code, fees, charged additional services, margins, discounts, refundable taxes;
- * `'A'` suffixes flagged in the label), `refundableTaxes` and `margins[]`. `ancillaries` = Σ
+ * `items[]` (those tax lines summed by code, fees, charged additional services, margins, discounts,
+ * refundable taxes; `'A'` suffixes flagged in the label), `refundableTaxes` and `margins[]`. `ancillaries` = Σ
  * `additionalServices[]` only when those services are part of the amount due: a search response quotes
  * the first extra bag there while `grandTotal` still equals `total`, so with both totals present and
  * equal the entries are a quote (surfaced on the chargeable `BagRule.price`, §3.7), not a charge, and
@@ -1346,14 +1339,10 @@ export function fromPrice(price, travelerPricings = []) {
   const fareTotal = toMoney(p.total ?? p.grandTotal, currency) ?? total;
   const base = toMoney(p.base, currency) ?? zero(currency);
   const fees = sumAmounts(p.fees, currency);
-  let taxes;
-  if (everyTravelerHasTaxes(tps)) {
-    taxes = sumAmounts(
-      tps.flatMap((tp) => objects(tp.price.taxes)),
-      currency
-    );
-  } else if (objects(p.taxes).length) taxes = sumAmounts(p.taxes, currency);
-  else taxes = safeDifference(fareTotal, base, fees) ?? zero(currency);
+  const lines = taxLines(p, tps);
+  const taxes = lines.length
+    ? sumAmounts(lines, currency)
+    : (safeDifference(fareTotal, base, fees) ?? zero(currency));
   const perPax =
     (isObject(tp0?.price)
       ? toMoney(tp0.price.total, str(tp0.price.currency) ?? currency)
@@ -1367,7 +1356,7 @@ export function fromPrice(price, travelerPricings = []) {
     p.total !== undefined && p.grandTotal !== undefined && sameAmount(total, fareTotal);
   const servicesCharged = services.length > 0 && !quotedOnly;
   if (servicesCharged) breakdown.ancillaries = sumAmounts(services, currency);
-  const items = priceItems(p, tps, currency, servicesCharged);
+  const items = priceItems(p, lines, currency, servicesCharged);
   if (items.length) breakdown.items = items;
   const refundableTaxes = toMoney(p.refundableTaxes, currency);
   if (refundableTaxes) breakdown.refundableTaxes = refundableTaxes;
