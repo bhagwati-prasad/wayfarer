@@ -57,12 +57,37 @@ function calls(t) {
 
 /** Run `fn`, returning what it rejects with (fails when it resolves). */
 async function rejection(fn) {
+  let rejected = false;
+  let error;
   try {
     await fn();
   } catch (e) {
-    return e;
+    rejected = true;
+    error = e;
   }
-  throw new Error('expected a rejection');
+  expect(rejected, 'expected a rejection').toBe(true);
+  return error;
+}
+
+/** Wait (a few milliseconds at most) until `condition()` holds. */
+async function until(condition) {
+  for (let i = 0; i < 500 && !condition(); i++) await delay(2);
+  expect(condition()).toBe(true);
+}
+
+/** A handler that holds `GET path` until `release()` is called, then answers `{ data }`. */
+function gated(path, data) {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  server.use(
+    http.get(`${BASE}${path}`, async () => {
+      await gate;
+      return HttpResponse.json({ data });
+    })
+  );
+  return release;
 }
 
 const paths = (error) => error.issues.map((i) => `${i.path}:${i.code}`);
@@ -394,6 +419,35 @@ describe('travelers.create', () => {
     ).toEqual(['trv_4']);
   });
 
+  it('accepts names in any alphabet (the itinerary rules apply at checkout)', async () => {
+    const t = setup();
+    const saved = await t.travelers.create({
+      firstName: 'Zoë',
+      lastName: 'Müller-Østergård',
+      secondLastName: 'Nuñez',
+      gender: 'F',
+      dob: '1991-01-01',
+    });
+    expect(saved).toMatchObject({ firstName: 'Zoë', lastName: 'Müller-Østergård', type: 'ADT' });
+    const slot = { id: 's1', type: 'ADT', index: 0 };
+    const atCheckout = t.travelers.validate(t.travelers.toTraveler(saved, slot), {
+      slot,
+      travelDate: '2027-03-10',
+    });
+    expect(atCheckout.issues.map((i) => `${i.path}:${i.code}`).sort()).toEqual([
+      'firstName:name',
+      'lastName:name',
+      'secondLastName:name',
+    ]);
+    expect(
+      t.travelers.validate(t.travelers.toTraveler(saved, slot), {
+        slot,
+        travelDate: '2027-03-10',
+        requirements: { nameRules: { maxLength: 60, charset: 'any' } },
+      }).valid
+    ).toBe(true);
+  });
+
   it('validates before any request', async () => {
     const t = setup();
     const error = await rejection(() =>
@@ -412,8 +466,8 @@ describe('travelers.create', () => {
           { airline: 'BA', number: '12345678' },
           { airline: 'ba', number: '87654321' },
         ],
-        assistance: ['wheelchair'],
-        mealPref: 'XX',
+        assistance: ['needs a wheelchair'],
+        mealPref: 'no nuts please',
       })
     );
     expect(error).toBeInstanceOf(ValidationError);
@@ -532,6 +586,12 @@ describe('travelers.update', () => {
       'patch:required',
     ]);
     expect(paths(await rejection(() => t.travelers.update('trv_1', [])))).toEqual(['patch:type']);
+    // without a cached profile only the patch itself is checked
+    expect(
+      paths(
+        await rejection(() => t.travelers.update('trv_1', { firstName: '', dob: '1988-04-31' }))
+      )
+    ).toEqual(['firstName:required', 'dob:date']);
     expect(calls(t)).toEqual([]);
     expect(await rejection(() => t.travelers.update('trv_9', { title: 'Dr' }))).toBeInstanceOf(
       NotFoundError
@@ -1300,7 +1360,7 @@ describe('travelers.validate', () => {
         { airline: 'BA', number: '12AB' },
         { airline: 'ba', number: '12345678' },
       ],
-      assistance: ['WCHR', 'ABCD', 'wchr', 'wheelchair'],
+      assistance: ['WCHR', 'ABCD', 'wchr', 'wheel chair'],
       mealPref: 'ZZZZ',
     };
     // before any lookup: format checks only
@@ -1774,11 +1834,30 @@ describe('session changes', () => {
   });
 
   it('aborts a request of the previous user and keeps its answer out of the store', async () => {
-    const t = setup({ backend: { delayMs: 40 } });
+    const t = setup();
+    const release = gated('/v1/me/travelers', [{ id: 'old_1', ...ADULT }]);
     const pending = t.travelers.list();
-    await delay(5);
+    const settled = rejection(() => pending);
+    await until(() => t.http.inflight('travelers') === 1);
     t.authenticateAs({ ...TEST_USER, id: 'u_other' });
-    expect(await rejection(() => pending)).toBeInstanceOf(AbortError);
+    release();
+    expect(await settled).toBeInstanceOf(AbortError);
+    expect(t.http.inflight()).toBe(0);
+    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+
+  it('keeps a late answer out of the store even when the request could not be aborted', async () => {
+    const t = setup();
+    // the session changes in the very tick the request is issued, before it is in flight
+    const pending = t.travelers.create({
+      firstName: 'Priya',
+      lastName: 'Sharma',
+      gender: 'F',
+      dob: '1990-07-23',
+    });
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    await pending.catch(() => undefined);
     expect(t.state()).toMatchObject({ profiles: [], loaded: false });
     expect(t.emitted('travelers:changed')).toEqual([]);
   });
@@ -1816,13 +1895,20 @@ describe('destroy', () => {
   });
 
   it('aborts what is in flight', async () => {
-    const t = setup({ backend: { delayMs: 40 } });
-    const list = t.travelers.list();
-    const codes = t.travelers.options.assistanceCodes();
-    await delay(5);
+    const t = setup();
+    const releaseList = gated('/v1/me/travelers', []);
+    const releaseCodes = gated('/v1/reference/ssr', []);
+    const list = rejection(() => t.travelers.list());
+    const codes = rejection(() => t.travelers.options.assistanceCodes());
+    await until(
+      () => t.http.inflight('travelers') === 1 && t.http.inflight('travelers.reference') === 1
+    );
     t.travelers.destroy();
-    expect(await rejection(() => list)).toBeInstanceOf(AbortError);
-    expect(await rejection(() => codes)).toBeInstanceOf(AbortError);
+    releaseList();
+    releaseCodes();
+    expect(await list).toBeInstanceOf(AbortError);
+    expect(await codes).toBeInstanceOf(AbortError);
+    expect(t.http.inflight()).toBe(0);
     expect(t.state()).toMatchObject({ profiles: [], loaded: false });
   });
 });

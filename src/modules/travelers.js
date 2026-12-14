@@ -154,6 +154,8 @@ const MAX_LOYALTY = 10;
 /** `cityName`‑like free text of a document (`[a-zA-Z -]{1,35}` on the wire). */
 const MAX_PLACE_LENGTH = 35;
 const MAX_RELATION_LENGTH = 40;
+/** Name length when the requirements give none (the default of `utils/validation.js`). */
+const MAX_NAME_LENGTH = 60;
 
 /** Every `TravelDocument['type']` a saved profile may hold. */
 const DOCUMENT_TYPES = Object.freeze([
@@ -190,8 +192,11 @@ const UNSAFE_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype']);
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const COUNTRY_RE = /^[A-Za-z]{2}$/;
 const AIRLINE_RE = /^[A-Za-z0-9]{2}$/;
-/** IATA SSR / meal codes are four letters (`WCHR`, `VGML`). */
-const SSR_CODE_RE = /^[A-Z]{4}$/;
+/**
+ * Shape of a meal / assistance code while its reference list is not loaded: a short token (IATA
+ * codes are four letters — `WCHR`, `VGML` — but the lists are the backend's), never free text.
+ */
+const CODE_RE = /^[A-Za-z0-9_-]{2,10}$/;
 const NAME_FILLER_RE = /[\s'’-]/g;
 
 /** @type {Readonly<TravelersState>} */
@@ -493,7 +498,7 @@ function extraTravelerIssues(t, rules, env) {
   const out = [];
   const { type, requirements } = rules;
   const nameRules = isPlainObject(requirements.nameRules) ? requirements.nameRules : {};
-  const maxLength = isFiniteNumber(nameRules.maxLength) ? nameRules.maxLength : 60;
+  const maxLength = isFiniteNumber(nameRules.maxLength) ? nameRules.maxLength : MAX_NAME_LENGTH;
   const charset = nameRules.charset === 'any' ? 'any' : 'latin';
 
   if (!isEmpty(t.secondLastName) && !isNameValid(t.secondLastName, { maxLength, charset })) {
@@ -604,7 +609,7 @@ function extraTravelerIssues(t, rules, env) {
     const code = str(raw);
     if (!code) return;
     const upper = code.toUpperCase();
-    const known = env.assistance ? env.assistance.has(upper) : SSR_CODE_RE.test(upper);
+    const known = env.assistance ? env.assistance.has(upper) : CODE_RE.test(code);
     if (!known) out.push(issue(`assistance[${i}]`, 'assistanceCode', { code }));
     if (seenCodes.has(upper)) {
       out.push(issue(`assistance[${i}]`, 'duplicate', { of: seenCodes.get(upper) }));
@@ -615,7 +620,7 @@ function extraTravelerIssues(t, rules, env) {
   const meal = str(t.mealPref);
   if (meal) {
     const upper = meal.toUpperCase();
-    const known = env.meals ? env.meals.has(upper) : SSR_CODE_RE.test(upper);
+    const known = env.meals ? env.meals.has(upper) : CODE_RE.test(meal);
     if (!known) out.push(issue('mealPref', 'mealCode', { code: meal }));
   }
   return out;
@@ -899,9 +904,10 @@ function allIssues(travelers, contact, vctx, env) {
 
 /**
  * Issues of a profile handed to `create` (whole profile) or `update` (a patch, validated on top of
- * the cached profile when there is one and reported for the patched fields only). Names, gender,
- * date of birth, documents (any `TravelDocument` type; an unchanged document already on file is not
- * re‑checked for expiry), loyalty, preferences, `relation`, `isDefault`.
+ * the cached profile when there is one and reported for the patched fields only). Names (letters
+ * of any alphabet), gender, date of birth, documents (any `TravelDocument` type; an unchanged
+ * document already on file is not re‑checked for expiry), loyalty, preferences, `relation`,
+ * `isDefault`.
  * @param {Record<string, any>} input
  * @param {{ partial: boolean, base?: Readonly<TravelerProfile>, env: ValidationEnv }} how
  * @returns {ValidationIssue[]}
@@ -915,6 +921,8 @@ function profileIssues(input, how) {
   const schemaType = type || 'ADT';
   const probe = type ? candidate : { ...candidate, type: schemaType };
   const requirements = {
+    // A saved profile may spell names in any alphabet; the itinerary's own rules apply at checkout.
+    nameRules: { maxLength: MAX_NAME_LENGTH, charset: 'any' },
     perType: {
       [schemaType]: { fields: [], documents: [{ types: [...DOCUMENT_TYPES], required: false }] },
     },

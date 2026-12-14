@@ -1,29 +1,28 @@
 /**
  * MSW handlers for the saved‑traveler backend behind `travelers` (docs/api/06-itinerary.md §2,
  * docs/BACKEND-MAPPING.md §2.5; every route is backend‑defined, none is Amadeus‑shaped).
- * `createHandlers(options)` returns the handlers of one stateful, in‑memory backend: the profiles of
- * the signed‑in customer (list, read, create, patch, delete, default), their documents and loyalty
- * sub‑resources (which answer the updated profile), import of the travelers of a past booking, and
- * the public reference lists the traveler form needs (loyalty programmes with their number pattern,
- * special‑assistance codes, meal codes per airline). Profiles live in the `travelers` collection of
- * the mock db (`options.db`, else a private one), seeded once per db with three profiles — a default
- * adult, a child and an infant — unless records are there already; the import route reads the
- * `bookings` collection the booking handlers own (domain `Booking`s or Amadeus flight orders), then
- * `options.bookings`, whose default holds the ticketed‑order fixture as `bkg_sample`. URLs are
- * `baseUrl` + the path of `createEndpoints().get(key)`; successes answer `{ data, meta? }` envelopes
- * with the shapes of `src/types.js`, failures RFC 9457 `application/problem+json` documents
- * `{ type, title, status, detail, code, requestId }`.
- *
- * Error scenarios: `/v1/me/*` without an `Authorization` header answers `401 UNAUTHENTICATED`
- * (unless `requireAuth: false`); an unknown profile, document, loyalty account or booking answers
- * `404 NOT_FOUND`; an invalid body or parameter answers `422 VALIDATION_FAILED` with `errors[]`
+ * `createHandlers(options)` returns the handlers of one stateful, in‑memory backend: the profiles
+ * of the signed‑in customer (list, read, create, patch, delete, default), their documents and
+ * loyalty sub‑resources (which answer the updated profile), import of the travelers of a past
+ * booking, and the public reference lists the traveler form needs (loyalty programmes with their
+ * number pattern, special‑assistance codes, meal codes per airline). Profiles live in the
+ * `travelers` collection of the mock db (`options.db`, else a private one), seeded once per db with
+ * three profiles — a default adult, a child and an infant — unless records are there already; the
+ * import route reads the `bookings` collection the booking handlers own (domain `Booking`s or
+ * Amadeus flight orders), then `options.bookings`, whose default holds the ticketed‑order fixture
+ * as `bkg_sample`. URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer
+ * `{ data, meta? }` envelopes with the shapes of `src/types.js`, failures RFC 9457
+ * `application/problem+json` documents `{ type, title, status, detail, code, requestId }`. Error
+ * scenarios: `/v1/me/*` without an `Authorization` header answers `401 UNAUTHENTICATED` (unless
+ * `requireAuth: false`); an unknown profile, document, loyalty account or booking answers `404
+ * NOT_FOUND`; an invalid body or parameter answers `422 VALIDATION_FAILED` with `errors[]`
  * (`source.pointer` names the field — a missing name, a malformed date, a loyalty number that does
- * not match its programme, an eleventh loyalty account, an unknown `select` id); a profile with
- * the name and date of birth of an existing one, or one more than `maxProfiles`, answers
- * `409 CONFLICT`; `options.scenarios` (endpoint key or `'*'` → scenario) or the request header
+ * not match its programme, an eleventh loyalty account, an unknown `select` id); a profile with the
+ * name and date of birth of an existing one, or one more than `maxProfiles`, answers `409
+ * CONFLICT`; `options.scenarios` (endpoint key or `'*'` → scenario) or the request header
  * `X-Mock-Scenario` select `server-error` (500), `unavailable` (503 + `Retry-After`),
- * `rate-limited` (429 + `Retry-After`) or `empty` (an empty list; ignored by routes that answer
- * one record). Dev / test only: no module‑level mutable state (everything lives in the db of one
+ * `rate-limited` (429 + `Retry-After`) or `empty` (an empty list; ignored by routes that answer one
+ * record). Dev / test only: no module‑level mutable state (everything lives in the db of one
  * `createHandlers()` call), never imported by `src/index.js`.
  */
 

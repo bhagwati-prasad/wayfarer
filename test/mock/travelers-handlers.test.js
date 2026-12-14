@@ -937,15 +937,13 @@ describe('options', () => {
 
     // records another file or a test put there are never replaced by the seed
     const own = createMockDb();
-    own
-      .collection('travelers')
-      .set('mine', {
-        id: 'mine',
-        ...PRIYA,
-        type: 'ADT',
-        isDefault: true,
-        updatedAt: '2026-01-01T00:00:00Z',
-      });
+    own.collection('travelers').set('mine', {
+      id: 'mine',
+      ...PRIYA,
+      type: 'ADT',
+      isDefault: true,
+      updatedAt: '2026-01-01T00:00:00Z',
+    });
     server.use(...createHandlers({ db: own, baseUrl: 'https://d.example.test' }));
     expect(await ids('https://d.example.test')).toEqual(['mine']);
     // a reset db is seeded again on the next request
