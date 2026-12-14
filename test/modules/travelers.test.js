@@ -799,6 +799,11 @@ describe('travelers.loyalty', () => {
     // cache: false always goes to the network
     await t.travelers.loyalty.programmes({ cache: false });
     expect(calls(t)).toHaveLength(3);
+    // labels come in the locale of the request: another locale is another list
+    t.store.set('prefs', { locale: 'fr-FR' });
+    await t.travelers.loyalty.programmes();
+    await t.travelers.loyalty.programmes();
+    expect(calls(t)).toHaveLength(4);
   });
 
   it('serves a new module from the HTTP cache of the same storage', async () => {
@@ -1460,6 +1465,16 @@ describe('travelers.validateAll', () => {
         { slots: SLOTS, ...DATES }
       ).valid
     ).toBe(true);
+    // a traveler who fits no free slot of its type is checked against the slot that is left
+    expect(
+      issuesOf(
+        travelers.validateAll(
+          [{ ...ADULT }, { ...ADULT, firstName: 'Vikram' }],
+          { ...CONTACT },
+          { slots: SLOTS.slice(0, 2), ...DATES }
+        )
+      ).sort()
+    ).toEqual(['travelers[1].dob:ageForType', 'travelers[1].type:enum']);
     // a traveler without a type takes the next free slot, whose type it then has to fit
     const untyped = { ...CHILD, type: undefined };
     expect(

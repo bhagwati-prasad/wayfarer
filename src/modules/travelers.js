@@ -694,7 +694,8 @@ function travelerIssues(traveler, options, env) {
 
 /**
  * Assign a slot to every traveler: by `slotId` first, then — for travelers without one — the first
- * free slot of their type in slot order (any free slot when the traveler has no type).
+ * free slot of their type in slot order, and at last whatever slot is still free (so a traveler who
+ * fits no remaining slot is reported against that slot's type instead of being skipped).
  * @param {unknown[]} travelers @param {PassengerSlot[]|undefined} slots
  * @returns {(PassengerSlot|undefined)[]}
  */
@@ -703,22 +704,35 @@ function matchSlots(travelers, slots) {
   const out = travelers.map(() => undefined);
   if (!slots) return out;
   const taken = new Set();
+  /** @param {number} i @param {PassengerSlot|undefined} slot */
+  const take = (i, slot) => {
+    if (!slot) return;
+    out[i] = slot;
+    taken.add(slot.id);
+  };
   travelers.forEach((t, i) => {
     const id = isPlainObject(t) ? str(t.slotId) : undefined;
-    const slot = id ? slots.find((s) => s.id === id) : undefined;
-    if (slot) {
-      out[i] = slot;
-      taken.add(slot.id);
-    }
+    if (id)
+      take(
+        i,
+        slots.find((s) => s.id === id)
+      );
+  });
+  const unplaced = (t, i) => !out[i] && isPlainObject(t) && !str(t.slotId);
+  travelers.forEach((t, i) => {
+    const type = unplaced(t, i) ? paxTypeOf(/** @type {any} */ (t).type) : undefined;
+    if (type)
+      take(
+        i,
+        slots.find((s) => !taken.has(s.id) && s.type === type)
+      );
   });
   travelers.forEach((t, i) => {
-    if (out[i] || !isPlainObject(t) || str(t.slotId)) return;
-    const type = paxTypeOf(t.type);
-    const slot = slots.find((s) => !taken.has(s.id) && (!type || s.type === type));
-    if (slot) {
-      out[i] = slot;
-      taken.add(slot.id);
-    }
+    if (unplaced(t, i))
+      take(
+        i,
+        slots.find((s) => !taken.has(s.id))
+      );
   });
   return out;
 }
@@ -1111,7 +1125,10 @@ export function createTravelersModule(ctx) {
   let destroyed = false;
   /** Bumped when the signed‑in user changes: an answer of an older generation never reaches the store. */
   let generation = 0;
-  /** Reference lists fetched so far. @type {Map<string, { at: number, value: any, compiled?: any }>} */
+  /**
+   * Reference lists fetched so far, with the locale their labels came in.
+   * @type {Map<string, { at: number, locale: string, value: any, compiled?: any }>}
+   */
   const memo = new Map();
 
   // ── session ──
@@ -1554,9 +1571,20 @@ export function createTravelersModule(ctx) {
 
   // ── reference lookups ──
 
+  /** Locale the backend labels reference rows in: `prefs.locale` (what `http` sends), else i18n's. */
+  function labelLocale() {
+    const prefs =
+      typeof ctx.store.hasSlice === 'function' && ctx.store.hasSlice('prefs')
+        ? ctx.store.get('prefs')
+        : undefined;
+    const preferred = isPlainObject(prefs) ? str(prefs.locale) : undefined;
+    if (preferred) return preferred;
+    return (ctx.i18n && typeof ctx.i18n.getLocale === 'function' && ctx.i18n.getLocale()) || '';
+  }
+
   /**
-   * One cached reference list: from memory while fresh, else through `http` with a storage‑backed
-   * cache entry (`opts.cache: false` skips both).
+   * One cached reference list: from memory while fresh and in the current locale, else through
+   * `http` with a storage‑backed cache entry (`opts.cache: false` skips both).
    * @param {string} key  memo key
    * @param {string} endpoint  endpoint key
    * @param {Record<string, unknown>|undefined} query
@@ -1568,17 +1596,33 @@ export function createTravelersModule(ctx) {
   async function reference(key, endpoint, query, parse, compile, opts) {
     alive();
     const given = isPlainObject(opts) ? opts : {};
+    const locale = labelLocale();
     const hit = memo.get(key);
-    if (hit && given.cache !== false && ctx.now() - hit.at < REFERENCE_TTL_MS) {
+    if (
+      hit &&
+      hit.locale === locale &&
+      given.cache !== false &&
+      ctx.now() - hit.at < REFERENCE_TTL_MS
+    ) {
       return clone(hit.value);
     }
     /** @type {Record<string, unknown>} */
-    const options = { tag: REFERENCE_TAG, cache: { ttlMs: REFERENCE_TTL_MS }, ...given };
+    const options = {
+      tag: REFERENCE_TAG,
+      // The HTTP cache keys by method + URL; the labels also depend on the locale.
+      cache: { ttlMs: REFERENCE_TTL_MS, key: `travelers.${key}|${locale}` },
+      ...given,
+    };
     if (query) options.query = { ...(isPlainObject(given.query) ? given.query : {}), ...query };
     const res = await ctx.http.get(ctx.endpoints.get(endpoint), options);
     const value = deepFreeze(parse(res.data));
     if (!destroyed) {
-      memo.set(key, { at: ctx.now(), value, compiled: compile ? compile(value) : undefined });
+      memo.set(key, {
+        at: ctx.now(),
+        locale,
+        value,
+        compiled: compile ? compile(value) : undefined,
+      });
     }
     return clone(value);
   }
@@ -1929,9 +1973,10 @@ export function createTravelersModule(ctx) {
    * pattern once `loyalty.programmes()` ran), assistance and meal codes, contact fields, and the
    * backend `FieldRule`s of the type or of the slot (`requirements.perTraveler`). Ages and document
    * validity are taken at the departure date of the last segment (`lastTravelDate`, else
-   * `travelDate`), the senior floor (`SRC` ≥ 60) at `travelDate`. `international` bars driving
-   * licences and — only when no `requirements` are given — asks for an identity document and the
-   * nationality. Issue paths are relative to the traveler. Effects: none.
+   * `travelDate`; `ageRules.refDate` does not move it, an infant or child has to fit its band until
+   * the last flight leaves), the senior floor (`SRC` ≥ 60) at `travelDate`. `international` bars
+   * driving licences and — only when no `requirements` are given — asks for an identity document
+   * and the nationality. Issue paths are relative to the traveler. Effects: none.
    * @param {Traveler|Partial<Traveler>} traveler
    * @param {TravelerValidationOptions} [options]
    * @returns {ValidationResult}
@@ -1943,11 +1988,12 @@ export function createTravelersModule(ctx) {
 
   /**
    * `validate` for every traveler (paths `travelers[i].…`; slots matched by `slotId`, else by order
-   * and type) plus the cross‑traveler checks: one traveler per slot (`travelerCount`, `duplicate`,
-   * `unknownSlot`), the same person / document / loyalty account twice (`duplicateTraveler`,
-   * `duplicateDocument`, `duplicate`), an adult for minors (`adultRequired`), lap infants per adult
-   * (`infantsPerAdult`, `associatedAdult`), seats (`maxPassengers`), and exactly one valid contact
-   * (`contact.…`, `contactCount`; `contact.gst` only where GST is available). Effects: none.
+   * and type, else by order alone) plus the cross‑traveler checks: one traveler per slot
+   * (`travelerCount`, `duplicate`, `unknownSlot`), the same person / document / loyalty account
+   * twice (`duplicateTraveler`, `duplicateDocument`, `duplicate`), an adult for minors
+   * (`adultRequired`), lap infants per adult (`infantsPerAdult`, `associatedAdult`), seats
+   * (`maxPassengers`), and exactly one valid contact (`contact.…`, `contactCount`; `contact.gst`
+   * only where GST is available). Effects: none.
    * @param {Traveler[]} travelers
    * @param {Contact} contact
    * @param {TravelersValidationContext} [vctx]
