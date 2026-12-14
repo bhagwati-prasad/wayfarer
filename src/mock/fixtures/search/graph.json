@@ -1,0 +1,214 @@
+{
+  "points": [
+    {
+      "date": "2027-11-06",
+      "price": {
+        "amount": "15181.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-07",
+      "price": {
+        "amount": "15955.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-08",
+      "price": {
+        "amount": "15858.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-09",
+      "price": {
+        "amount": "16538.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-10",
+      "price": {
+        "amount": "16296.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-11",
+      "price": {
+        "amount": "16797.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-12",
+      "price": {
+        "amount": "16359.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-13",
+      "price": {
+        "amount": "15832.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-14",
+      "price": {
+        "amount": "16073.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-15",
+      "price": {
+        "amount": "15428.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-16",
+      "price": {
+        "amount": "15609.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-17",
+      "price": {
+        "amount": "14970.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-18",
+      "price": {
+        "amount": "15220.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-19",
+      "price": {
+        "amount": "14705.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-20",
+      "price": {
+        "amount": "14282.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-21",
+      "price": {
+        "amount": "14798.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-22",
+      "price": {
+        "amount": "14569.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-23",
+      "price": {
+        "amount": "15261.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-24",
+      "price": {
+        "amount": "15170.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-25",
+      "price": {
+        "amount": "15946.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-26",
+      "price": {
+        "amount": "15878.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-27",
+      "price": {
+        "amount": "15772.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-28",
+      "price": {
+        "amount": "16442.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-29",
+      "price": {
+        "amount": "16185.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-11-30",
+      "price": {
+        "amount": "16671.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-12-01",
+      "price": {
+        "amount": "16220.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-12-02",
+      "price": {
+        "amount": "16520.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-12-03",
+      "price": {
+        "amount": "15912.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-12-04",
+      "price": {
+        "amount": "15263.50",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-12-05",
+      "price": {
+        "amount": "15445.50",
+        "currency": "INR"
+      }
+    }
+  ]
+}

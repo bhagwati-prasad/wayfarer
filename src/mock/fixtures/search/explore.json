@@ -1,0 +1,185 @@
+[
+  {
+    "place": {
+      "code": "GOI",
+      "type": "airport",
+      "name": "Dabolim Airport",
+      "city": "Goa",
+      "cityCode": "GOI",
+      "country": "India",
+      "countryCode": "IN",
+      "tz": "Asia/Kolkata",
+      "lat": 15.3808,
+      "lng": 73.8314
+    },
+    "price": {
+      "amount": "8420.00",
+      "currency": "INR"
+    },
+    "dates": {
+      "out": "2027-11-19",
+      "back": "2027-11-23"
+    },
+    "themes": [
+      "beach",
+      "nightlife"
+    ]
+  },
+  {
+    "place": {
+      "code": "BOM",
+      "type": "airport",
+      "name": "Chhatrapati Shivaji Maharaj International Airport",
+      "city": "Mumbai",
+      "cityCode": "BOM",
+      "country": "India",
+      "countryCode": "IN",
+      "tz": "Asia/Kolkata",
+      "lat": 19.0896,
+      "lng": 72.8656
+    },
+    "price": {
+      "amount": "9870.00",
+      "currency": "INR"
+    },
+    "dates": {
+      "out": "2027-11-20",
+      "back": "2027-11-27"
+    },
+    "themes": [
+      "city",
+      "food"
+    ]
+  },
+  {
+    "place": {
+      "code": "IXL",
+      "type": "airport",
+      "name": "Kushok Bakula Rimpochee Airport",
+      "city": "Leh",
+      "cityCode": "IXL",
+      "country": "India",
+      "countryCode": "IN",
+      "tz": "Asia/Kolkata",
+      "lat": 34.1359,
+      "lng": 77.5465
+    },
+    "price": {
+      "amount": "11250.00",
+      "currency": "INR"
+    },
+    "dates": {
+      "out": "2027-11-12",
+      "back": "2027-11-17"
+    },
+    "themes": [
+      "mountains",
+      "adventure"
+    ]
+  },
+  {
+    "place": {
+      "code": "DXB",
+      "type": "airport",
+      "name": "Dubai International Airport",
+      "city": "Dubai",
+      "cityCode": "DXB",
+      "country": "United Arab Emirates",
+      "countryCode": "AE",
+      "tz": "Asia/Dubai",
+      "lat": 25.2532,
+      "lng": 55.3657
+    },
+    "price": {
+      "amount": "21840.00",
+      "currency": "INR"
+    },
+    "dates": {
+      "out": "2027-11-26",
+      "back": "2027-12-01"
+    },
+    "themes": [
+      "city",
+      "shopping"
+    ]
+  },
+  {
+    "place": {
+      "code": "BKK",
+      "type": "airport",
+      "name": "Suvarnabhumi Airport",
+      "city": "Bangkok",
+      "cityCode": "BKK",
+      "country": "Thailand",
+      "countryCode": "TH",
+      "tz": "Asia/Bangkok",
+      "lat": 13.69,
+      "lng": 100.7501
+    },
+    "price": {
+      "amount": "24310.00",
+      "currency": "INR"
+    },
+    "dates": {
+      "out": "2027-11-18",
+      "back": "2027-11-25"
+    },
+    "themes": [
+      "city",
+      "food",
+      "beach"
+    ]
+  },
+  {
+    "place": {
+      "code": "SIN",
+      "type": "airport",
+      "name": "Singapore Changi Airport",
+      "city": "Singapore",
+      "cityCode": "SIN",
+      "country": "Singapore",
+      "countryCode": "SG",
+      "tz": "Asia/Singapore",
+      "lat": 1.3644,
+      "lng": 103.9915
+    },
+    "price": {
+      "amount": "31990.00",
+      "currency": "INR"
+    },
+    "dates": {
+      "out": "2027-12-03",
+      "back": "2027-12-09"
+    },
+    "themes": [
+      "city",
+      "family"
+    ]
+  },
+  {
+    "place": {
+      "code": "LHR",
+      "type": "airport",
+      "name": "Heathrow Airport",
+      "city": "London",
+      "cityCode": "LHR",
+      "country": "United Kingdom",
+      "countryCode": "GB",
+      "tz": "Europe/London",
+      "lat": 51.47,
+      "lng": -0.4543
+    },
+    "price": {
+      "amount": "92107.00",
+      "currency": "INR"
+    },
+    "dates": {
+      "out": "2027-12-10",
+      "back": "2027-12-20"
+    },
+    "themes": [
+      "city",
+      "culture"
+    ]
+  }
+]

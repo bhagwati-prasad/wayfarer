@@ -1,0 +1,320 @@
+{
+  "rows": [
+    "2027-11-17",
+    "2027-11-18",
+    "2027-11-19",
+    "2027-11-20",
+    "2027-11-21",
+    "2027-11-22",
+    "2027-11-23"
+  ],
+  "cols": [
+    "2027-11-24",
+    "2027-11-25",
+    "2027-11-26",
+    "2027-11-27",
+    "2027-11-28",
+    "2027-11-29",
+    "2027-11-30"
+  ],
+  "cells": [
+    [
+      {
+        "price": {
+          "amount": "31710.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "32370.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31880.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31197.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31530.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "33870.00",
+          "currency": "INR"
+        }
+      },
+      null
+    ],
+    [
+      {
+        "price": {
+          "amount": "31060.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31720.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31230.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "30547.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "30880.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "33220.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "32360.00",
+          "currency": "INR"
+        }
+      }
+    ],
+    [
+      {
+        "price": {
+          "amount": "30800.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31460.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "30970.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "30287.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "30620.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "32960.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "32100.00",
+          "currency": "INR"
+        }
+      }
+    ],
+    [
+      {
+        "price": {
+          "amount": "31001.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31661.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31171.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "30489.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "30821.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "33161.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "32301.50",
+          "currency": "INR"
+        }
+      }
+    ],
+    [
+      {
+        "price": {
+          "amount": "31940.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "32600.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "32110.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31427.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31760.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "34100.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "33240.00",
+          "currency": "INR"
+        }
+      }
+    ],
+    [
+      {
+        "price": {
+          "amount": "33270.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "33930.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "33440.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "32757.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "33090.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "35430.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "34570.00",
+          "currency": "INR"
+        }
+      }
+    ],
+    [
+      null,
+      {
+        "price": {
+          "amount": "32790.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "32300.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31617.50",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "31950.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "34290.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "price": {
+          "amount": "33430.00",
+          "currency": "INR"
+        }
+      }
+    ]
+  ]
+}

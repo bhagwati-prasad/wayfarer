@@ -1,0 +1,115 @@
+{
+  "level": "low",
+  "typicalRange": {
+    "min": {
+      "amount": "31000.00",
+      "currency": "INR"
+    },
+    "max": {
+      "amount": "36500.00",
+      "currency": "INR"
+    }
+  },
+  "trend": "rising",
+  "advice": "buy",
+  "history": [
+    {
+      "date": "2027-05-18",
+      "price": {
+        "amount": "31800.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-19",
+      "price": {
+        "amount": "32375.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-20",
+      "price": {
+        "amount": "32950.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-21",
+      "price": {
+        "amount": "33525.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-22",
+      "price": {
+        "amount": "34100.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-23",
+      "price": {
+        "amount": "31885.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-24",
+      "price": {
+        "amount": "32460.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-25",
+      "price": {
+        "amount": "33035.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-26",
+      "price": {
+        "amount": "33610.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-27",
+      "price": {
+        "amount": "31395.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-28",
+      "price": {
+        "amount": "31970.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-29",
+      "price": {
+        "amount": "32545.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-30",
+      "price": {
+        "amount": "33120.00",
+        "currency": "INR"
+      }
+    },
+    {
+      "date": "2027-05-31",
+      "price": {
+        "amount": "33695.00",
+        "currency": "INR"
+      }
+    }
+  ]
+}

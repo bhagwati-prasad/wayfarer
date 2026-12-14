@@ -1,0 +1,215 @@
+{
+  "month": "2027-11",
+  "days": {
+    "2027-11-01": {
+      "price": {
+        "amount": "15619.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-02": {
+      "price": {
+        "amount": "16479.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-03": {
+      "price": {
+        "amount": "14974.25",
+        "currency": "INR"
+      },
+      "level": "low"
+    },
+    "2027-11-04": {
+      "price": {
+        "amount": "15834.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-05": {
+      "price": {
+        "amount": "18344.25",
+        "currency": "INR"
+      },
+      "level": "high"
+    },
+    "2027-11-06": {
+      "price": {
+        "amount": "15189.25",
+        "currency": "INR"
+      },
+      "level": "low"
+    },
+    "2027-11-07": {
+      "price": {
+        "amount": "17699.25",
+        "currency": "INR"
+      },
+      "level": "high"
+    },
+    "2027-11-08": {
+      "price": {
+        "amount": "16909.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-09": {
+      "price": {
+        "amount": "15404.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-10": {
+      "price": {
+        "amount": "16264.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-11": {
+      "price": {
+        "amount": "14759.25",
+        "currency": "INR"
+      },
+      "level": "low"
+    },
+    "2027-11-12": {
+      "price": {
+        "amount": "17269.25",
+        "currency": "INR"
+      },
+      "level": "high"
+    },
+    "2027-11-13": {
+      "price": {
+        "amount": "16479.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-14": {
+      "price": {
+        "amount": "16624.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-15": {
+      "price": {
+        "amount": "15834.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-16": {
+      "price": {
+        "amount": "16694.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-17": {
+      "price": {
+        "amount": "15189.25",
+        "currency": "INR"
+      },
+      "level": "low"
+    },
+    "2027-11-18": {
+      "price": {
+        "amount": "16049.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-19": {
+      "price": {
+        "amount": "18559.25",
+        "currency": "INR"
+      },
+      "level": "high"
+    },
+    "2027-11-20": {
+      "price": {
+        "amount": "15404.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-21": {
+      "price": {
+        "amount": "17914.25",
+        "currency": "INR"
+      },
+      "level": "high"
+    },
+    "2027-11-22": {
+      "price": {
+        "amount": "14759.25",
+        "currency": "INR"
+      },
+      "level": "low"
+    },
+    "2027-11-23": {
+      "price": {
+        "amount": "15619.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-24": {
+      "price": {
+        "amount": "16479.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-25": {
+      "price": {
+        "amount": "14974.25",
+        "currency": "INR"
+      },
+      "level": "low"
+    },
+    "2027-11-26": {
+      "price": {
+        "amount": "17484.25",
+        "currency": "INR"
+      },
+      "level": "high"
+    },
+    "2027-11-27": {
+      "price": {
+        "amount": "16694.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-28": {
+      "price": {
+        "amount": "16839.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-29": {
+      "price": {
+        "amount": "16049.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    },
+    "2027-11-30": {
+      "price": {
+        "amount": "16909.25",
+        "currency": "INR"
+      },
+      "level": "typical"
+    }
+  }
+}

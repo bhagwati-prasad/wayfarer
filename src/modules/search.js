@@ -459,15 +459,19 @@ function sliceParams(params, i) {
 }
 
 /**
- * Filters without their empty members, as sent to a server‑filtered session.
+ * Filters without their empty members and without the members that still hold their default, as
+ * sent to a server‑filtered session.
  * @param {Filters} filters
+ * @param {Filters} defaults  `defaultFilters(facets)`
  * @returns {Record<string, unknown>|undefined}
  */
-function compactFilters(filters) {
+function compactFilters(filters, defaults) {
   /** @type {Record<string, unknown>} */
   const out = {};
+  const base = /** @type {Record<string, unknown>} */ (isObj(defaults) ? defaults : {});
   for (const [key, value] of Object.entries(isObj(filters) ? filters : {})) {
     if (value === undefined || value === null) continue;
+    if (hasOwn(base, key) && deepEqual(base[key], value)) continue;
     if (Array.isArray(value)) {
       if (value.length) out[key] = value;
     } else if (isObj(value)) {
@@ -501,6 +505,11 @@ function allianceTable(value) {
     }
   } else if (isObj(value)) {
     for (const [key, list] of Object.entries(value)) if (Array.isArray(list)) out[key] = list;
+  }
+  // The adapter looks a name up as given, lower-cased and upper-cased: index the lower-case form too.
+  for (const key of Object.keys(out)) {
+    const folded = key.toLowerCase();
+    if (!hasOwn(out, folded)) out[folded] = out[key];
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -2035,7 +2044,11 @@ export function createSearchModule(ctx) {
         ...run.opts,
         tag: run.tag,
         signal: combineSignals(run.opts.signal, run.controller.signal),
-        query: { filters: compactFilters(s.filters), sort: s.sort.key, dir: s.sort.dir || 'asc' },
+        query: {
+          filters: compactFilters(s.filters, defaultFilters(s.facets)),
+          sort: s.sort.key,
+          dir: s.sort.dir || 'asc',
+        },
       });
       if (!isLive(run)) return;
       run.primary = response;
