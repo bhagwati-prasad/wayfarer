@@ -102,6 +102,47 @@ import { shortId } from '../utils/id.js';
  */
 
 /**
+ * The API `createSearchModule` returns (`client.search`, docs/api/05-search.md §1). Every network
+ * function takes a trailing `RequestOpts`.
+ * @typedef {Object} SearchApi
+ * @property {(params: SearchParams, options?: { mode?: 'poll'|'single'|'stream', autoPoll?: boolean, tag?: string, keepPrevious?: boolean }, opts?: RequestOpts) => Promise<SearchSession>} create
+ * @property {(sessionId: string, options?: { resume?: boolean }, opts?: RequestOpts) => Promise<SearchSession>} get
+ * @property {(sessionId?: string, opts?: RequestOpts) => Promise<SearchSession>} poll
+ * @property {() => void} stop
+ * @property {() => void} cancel
+ * @property {(opts?: RequestOpts) => Promise<SearchSession>} refresh
+ * @property {() => SearchSession|null} current
+ * @property {() => SearchState['status']} status  `'idle'` until the first search
+ * @property {() => SearchParams|null} params
+ * @property {(partial: Partial<Filters>, options?: { replace?: boolean }) => void} setFilters
+ * @property {(keys?: (keyof Filters)[]) => void} resetFilters
+ * @property {(sort: Sort) => void} setSort
+ * @property {(sliceIndex?: number) => (Offer|SliceOffer)[]} visibleOffers  per‑slice mode: the
+ *   offers of the slice being chosen, or of `sliceIndex`
+ * @property {() => Facets} facets
+ * @property {() => ResultsSummary} summary
+ * @property {() => import('./filters.js').Chip[]} activeFilterChips
+ * @property {(page?: { cursor?: string, limit?: number }, opts?: RequestOpts) => Promise<(Offer|SliceOffer)[]>} page
+ * @property {(sliceIndex: number, sliceOfferId: string|null, opts?: RequestOpts) => Promise<Offer|null>} selectSliceOffer
+ * @property {(params?: SearchParams, options?: { days?: number }, opts?: RequestOpts) => Promise<DateGrid>} flexibleDates
+ * @property {(params: SearchParams|undefined, options: { month: string, returnMonth?: string }, opts?: RequestOpts) => Promise<CalendarFares>} calendar
+ * @property {(params: SearchParams|undefined, options: { from: string, to: string, tripLengthDays?: number }, opts?: RequestOpts) => Promise<{ points: { date: string, price: Money }[] }>} priceGraph
+ * @property {(query: { origin: string, dates?: { from: string, to: string } | { month: string }, budget?: Money, tripLengthDays?: number, themes?: string[], region?: string, directOnly?: boolean }, opts?: RequestOpts) => Promise<Destination[]>} explore
+ * @property {(sessionId?: string, opts?: RequestOpts) => Promise<{ airports: { place: Place, price: Money }[], dates: { date: string, price: Money }[] }>} nearbyAlternatives
+ * @property {(target?: string|SearchParams, opts?: RequestOpts) => Promise<PriceInsight>} insights
+ * @property {(params: SearchParams) => ValidationResult} validate
+ * @property {() => SearchParams} defaults
+ * @property {(params: SearchParams) => SearchParams} normalize
+ * @property {(params?: SearchParams, options?: { base?: string }) => string} toUrl
+ * @property {(url?: string) => SearchParams|null} fromUrl
+ * @property {() => { expiresAt: string, remainingMs: number }|null} expiry
+ * @property {{ list: () => SearchParams[], remove: (index: number) => void, clear: () => void }} history
+ * @property {{ add: (offerId: string) => void, remove: (offerId: string) => void, list: () => (Offer|SliceOffer)[], clear: () => void }} compare
+ * @property {(params?: SearchParams, alertOpts?: { targetPrice?: Money, channels?: string[], frequency?: string }, opts?: RequestOpts) => Promise<PriceAlert>} track
+ * @property {() => void} destroy  stop polling and streaming, abort requests, clear timers
+ */
+
+/**
  * One search in flight or on screen: what `create` / `get` started and the poller, stream and
  * envelopes that belong to it. Lives in the factory closure; a newer run replaces it.
  * @typedef {Object} Run
@@ -538,7 +579,7 @@ function priceDiffers(a, b) {
  * Effects: state `search` (initial) · storage read (history) · a store subscription on
  * `offers.selection.bySlice`, released by `destroy()`.
  * @param {import('../core/context.js').ModuleContext} ctx
- * @returns {Record<string, any>}  the API of docs/api/05-search.md §1 plus `destroy()`
+ * @returns {SearchApi}  the API of docs/api/05-search.md §1 plus `destroy()`
  */
 export function createSearchModule(ctx) {
   const { store, events, http, endpoints, timers } = ctx;
@@ -2917,7 +2958,8 @@ export function createSearchModule(ctx) {
     offSelection();
   }
 
-  return ctx.access.wrap('search', {
+  /** @type {SearchApi} */
+  const api = {
     create,
     get,
     poll,
@@ -2952,5 +2994,6 @@ export function createSearchModule(ctx) {
     compare,
     track: trackSearch,
     destroy,
-  });
+  };
+  return ctx.access.wrap('search', api);
 }

@@ -96,6 +96,14 @@ async function advance(t, ms) {
 }
 
 /**
+ * Advance the fake clock by `total` in small steps, letting the network settle after each, so that
+ * a request started by one timer is answered before the next timer is due.
+ */
+async function advanceSteps(t, total, step = 500) {
+  for (let done = 0; done < total; done += step) await advance(t, Math.min(step, total - done));
+}
+
+/**
  * Advance the fake clock step by step — letting the network settle in between — until `promise`
  * settles. Resolves `{ value | error, elapsed }` (fake ms advanced).
  */
@@ -417,6 +425,31 @@ describe('validate', () => {
       ])
     );
     for (const issue of bad.issues) expect(typeof issue.message).toBe('string');
+
+    // provider limits on windows (BACKEND-MAPPING §2.2): flexDays ≤ 3, well-formed time windows
+    const windows = search.validate({
+      ...OW,
+      slices: [{ ...OW.slices[0], flexDays: 5, timeWindow: { from: '25:00', to: '06:00' } }],
+    });
+    expect(codes(windows)).toEqual(
+      expect.arrayContaining(['slices[0].flexDays:enum', 'slices[0].timeWindow.from:pattern'])
+    );
+    expect(
+      search.validate({
+        ...OW,
+        slices: [{ ...OW.slices[0], flexDays: 3, timeWindow: { from: '06:00', to: '12:00' } }],
+      }).valid
+    ).toBe(true);
+    // what only the request builder can tell is reported too
+    const carriers = search.validate({
+      ...OW,
+      corporateCodes: ['TOOLONG1'],
+      fareTypes: ['corporate'],
+    });
+    expect(carriers.valid).toBe(false);
+    expect(
+      carriers.issues.every((i) => typeof i.path === 'string' && typeof i.code === 'string')
+    ).toBe(true);
   });
 
   it('enforces the limits: seated versus total travelers, legs, advance days', () => {
@@ -952,7 +985,7 @@ describe('polling and streaming', () => {
       config: { search: { mode: 'poll', pollIntervalMs: 1000, maxPollMs: 3500 } },
     });
     await search.create(OW);
-    await advance(t, 3500);
+    await advanceSteps(t, 3500);
     expect(count('GET', SESSION_RE)).toBe(3);
     expect(search.status()).toBe('complete');
     expect(search.current().offers).toHaveLength(7);
@@ -1235,7 +1268,7 @@ describe('expiry', () => {
       config: { search: { mode: 'poll', pollIntervalMs: 1500, maxPollMs: 600000 } },
     });
     await search.create(OW);
-    await advance(t, 4000);
+    await advanceSteps(t, 4000);
     expect(search.status()).toBe('expired');
     const polls = count('GET', SESSION_RE);
     expect(polls).toBe(2);
