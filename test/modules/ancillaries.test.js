@@ -106,7 +106,10 @@ function selection(id, type, fields = {}) {
 
 /**
  * A context with the mock backend, a stubbed itinerary module (and its slice), the module under
- * test, and a log of every request that reached the backend.
+ * test, and a log of every request that reached the backend. Requests are resolved in process
+ * against the server's handlers (`localFetch`) unless `real: true` asks for `fetch` and the MSW
+ * server itself: MSW 3 intercepts at the socket level, and a long run of requests on one kept-alive
+ * socket trips Node's listener-leak warning.
  */
 function setup(options = {}) {
   const {
@@ -116,6 +119,7 @@ function setup(options = {}) {
     extra = [],
     modules = {},
     stub = true,
+    real = false,
     ...contextOptions
   } = options;
   const db = createMockDb();
@@ -137,6 +141,7 @@ function setup(options = {}) {
   const holder = { itinerary };
   const t = createTestContext({
     guest: true,
+    ...(real ? {} : { fetch: localFetch }),
     ...contextOptions,
     modules: {
       ...(stub
@@ -252,7 +257,7 @@ describe('createAncillariesModule', () => {
 
 describe('ancillaries.catalog', () => {
   it('loads the catalogue of the current itinerary, caches it and reloads with fresh', async () => {
-    const { ancillaries, t, paths, state, log } = setup();
+    const { ancillaries, t, paths, state, log } = setup({ real: true });
     const catalog = await ancillaries.catalog();
     expect(paths()).toEqual([`GET ${ITN}/ancillaries`]);
     expect(log[0].headers['x-guest-token']).toBe(TEST_GUEST.guestToken);
@@ -370,7 +375,7 @@ describe('ancillaries.catalog', () => {
   });
 
   it('forwards opts to http (headers, signal)', async () => {
-    const { ancillaries, log } = setup();
+    const { ancillaries, log } = setup({ real: true });
     await ancillaries.catalog({}, { headers: { 'X-Trace': 'abc' } });
     expect(log[0].headers['x-trace']).toBe('abc');
     const controller = new AbortController();
@@ -486,7 +491,7 @@ describe('ancillaries.selected / total / summary', () => {
 
 describe('ancillaries.add / remove / clear', () => {
   it('adds a service: request, state, itinerary price and ancillaries:changed', async () => {
-    const { ancillaries, t, log, state } = setup();
+    const { ancillaries, t, log, state } = setup({ real: true });
     await ancillaries.catalog();
     const before = t.store.get('itinerary.current');
     const itinerary = await ancillaries.add({
@@ -1083,7 +1088,7 @@ describe('ancillaries.seats.select / unselect', () => {
   });
 
   it('refreshes the seat map on SEAT_TAKEN, then rethrows', async () => {
-    const { ancillaries, t, paths, state } = setup();
+    const { ancillaries, t, paths, state } = setup({ real: true });
     const before = await ancillaries.seats.map('seg_1');
     expect(seatIn(before, '12A').available).toBe(true);
     const error = await fails(
@@ -1571,7 +1576,7 @@ describe('ancillaries.insurance', () => {
   });
 
   it('accepts a decline answered without a body', async () => {
-    const { ancillaries, state, t } = setup({
+    const { ancillaries, state, t, paths } = setup({
       extra: [
         msw.post(`${BASE}${ITN}/insurance/decline`, () => new HttpResponse(null, { status: 204 })),
       ],
@@ -1581,6 +1586,21 @@ describe('ancillaries.insurance', () => {
     expect(state().insurance.decision).toBe('declined');
     expect(state().selected.map((s) => s.type)).toEqual(['carbon_offset']);
     expect(t.emitted('insurance:changed')).toHaveLength(1);
+    expect(paths().at(-1)).toBe(`POST ${ITN}/insurance/decline`);
+
+    // with an insurance on the cart, the cart without it is asked for
+    await ancillaries.insurance.add('ins_basic');
+    expect(state().selected.map((s) => s.type)).toEqual(['carbon_offset', 'insurance']);
+    await ancillaries.insurance.decline();
+    expect(paths().slice(-2)).toEqual([`POST ${ITN}/insurance/decline`, `DELETE ${ITN}/insurance`]);
+    expect(state().selected.map((s) => s.type)).toEqual(['carbon_offset']);
+    expect(state().insurance).toMatchObject({ decision: 'declined', quoteId: null });
+    expect(t.store.get('itinerary.current.price.total')).toEqual(INR('31550.00'));
+    expect(t.emitted('insurance:changed').map((e) => e.payload.decision)).toEqual([
+      'declined',
+      'added',
+      'declined',
+    ]);
   });
 
   it('validates an insurance selection', async () => {
@@ -2109,21 +2129,35 @@ describe('ancillaries.withContext', () => {
 
 describe('ancillaries — itinerary events', () => {
   it('takes the selections of an updated itinerary and drops seat maps of removed segments', async () => {
-    const { ancillaries, t, state, setItinerary } = setup();
+    const { ancillaries, t, state, setItinerary, paths } = setup();
+    const catalog = await ancillaries.catalog();
     await ancillaries.seats.map('seg_1');
     await ancillaries.seats.map('seg_3');
     await ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_2', seatNumber: '13A' });
     await ancillaries.add({ serviceId: 'svc_carbon' });
     const [seat] = state().selected;
-    const next = clone(t.store.get('itinerary.current'));
+    // same flights, one selection less: the catalogue still applies
+    const fewer = { ...clone(t.store.get('itinerary.current')), ancillaries: [seat] };
+    setItinerary(fewer);
+    t.events.emit('itinerary:updated', { itinerary: fewer });
+    expect(state().selected).toEqual([seat]);
+    expect(state().catalog).toBe(catalog);
+    expect(Object.keys(state().seatMapsBySegment)).toEqual(['seg_1', 'seg_3']);
+
+    // the return flights left the cart: their seat maps go, and the catalogue must be reloaded
+    const next = clone(fewer);
     next.offers[0].slices = [next.offers[0].slices[0]];
-    next.ancillaries = [seat];
     setItinerary(next);
     t.events.emit('itinerary:updated', { itinerary: next });
     expect(state().selected).toEqual([seat]);
     expect(state().total).toEqual(INR('0.00'));
     expect(Object.keys(state().seatMapsBySegment)).toEqual(['seg_1']);
     expect(state().context).toEqual({ type: 'itinerary', id: 'itn_demo' });
+    expect(state().catalog).toBeNull();
+    expect(state().insurance.quotes).toBeNull();
+    const sent = paths().length;
+    await ancillaries.catalog();
+    expect(paths()).toHaveLength(sent + 1);
 
     // without a payload the current itinerary is read; a seat that left the cart is released
     const emptied = { ...clone(next), ancillaries: [] };
@@ -2205,7 +2239,7 @@ describe('ancillaries — itinerary events', () => {
 
 describe('ancillaries — changes are sent one at a time', () => {
   it('sends the second change after the first has been answered', async () => {
-    const { ancillaries, t, state } = setup({ handlers: { delayMs: 15 } });
+    const { ancillaries, t, state } = setup({ real: true, handlers: { delayMs: 15 } });
     const first = ancillaries.add({ serviceId: 'svc_carbon' });
     const second = ancillaries.add({ serviceId: 'svc_transfer' });
     const third = ancillaries.seats.select({
@@ -2245,7 +2279,10 @@ describe('ancillaries — changes are sent one at a time', () => {
     expect(state().selected).toHaveLength(1);
   });
   it('drops the answer for a cart that was replaced while the request was in flight', async () => {
-    const { ancillaries, t, state, setItinerary } = setup({ handlers: { delayMs: 30 } });
+    const { ancillaries, t, state, setItinerary } = setup({
+      real: true,
+      handlers: { delayMs: 30 },
+    });
     const pending = ancillaries.add({ serviceId: 'svc_carbon' });
     for (let i = 0; i < 200 && t.http.inflight() < 1; i += 1) await pause(1);
     expect(t.http.inflight()).toBe(1);
@@ -2275,7 +2312,11 @@ describe('ancillaries — access', () => {
     );
 
   it("is 'guest' level by default: an anonymous caller gets a guest session first", async () => {
-    const { ancillaries, t, log, paths } = setup({ guest: false, extra: [guestSession()] });
+    const { ancillaries, t, log, paths } = setup({
+      guest: false,
+      real: true,
+      extra: [guestSession()],
+    });
     for (const key of ['catalog', 'add', 'seats.select', 'insurance.decline', 'bundles.apply']) {
       expect(t.access.levelOf(`ancillaries.${key}`)).toBe('guest');
     }
@@ -2324,6 +2365,32 @@ describe('ancillaries — access', () => {
     expect(paths()).toEqual([]);
     expect(t.auth.isGuest()).toBe(false);
     expect(t.emitted('auth:*')).toEqual([]);
+  });
+
+  it('never triggers a gated sibling getter from a read helper', async () => {
+    // an itinerary module that guards `current` like everything else ('guest' by default)
+    const current = vi.fn(() => null);
+    const { ancillaries, t, paths } = setup({
+      guest: false,
+      modules: { itinerary: (ctx) => ctx.access.wrap('itinerary', { current, destroy() {} }) },
+    });
+    expect(ancillaries.total()).toEqual(INR('0.00'));
+    expect(ancillaries.validate().valid).toBe(true);
+    expect(ancillaries.selected()).toEqual([]);
+    // the store answered; the guarded getter (which would start a guest login) was not called
+    expect(current).not.toHaveBeenCalled();
+    expect(paths()).toEqual([]);
+    expect(t.emitted('auth:*')).toEqual([]);
+    // with a session the getter is the source
+    await t.asGuest();
+    expect(ancillaries.selected()).toEqual([]);
+    expect(current).toHaveBeenCalled();
+    expectIssue(await fails(ancillaries.catalog()), 'itinerary', 'required');
+    t.access.setPolicy({ rules: { 'itinerary.*': 'auth', 'ancillaries.*': 'guest' } });
+    current.mockClear();
+    expect(ancillaries.total()).toEqual(INR('0.00'));
+    expect(current).not.toHaveBeenCalled();
+    expect(t.emitted('auth:required')).toEqual([]);
   });
 
   it("rejects an anonymous caller with AuthError and auth:required when the policy says 'auth'", async () => {
@@ -2425,7 +2492,7 @@ describe('ancillaries.destroy', () => {
   });
 
   it('does not apply an answer that arrives after destroy()', async () => {
-    const { ancillaries, t, state } = setup({ handlers: { delayMs: 30 } });
+    const { ancillaries, t, state } = setup({ real: true, handlers: { delayMs: 30 } });
     // a request under the caller's own tag is not aborted with the module's
     const pending = fails(ancillaries.add({ serviceId: 'svc_carbon' }, { tag: 'mine' }));
     for (let i = 0; i < 200 && t.http.inflight('mine') < 1; i += 1) await pause(1);
@@ -2442,7 +2509,7 @@ describe('ancillaries.destroy', () => {
   it('starts no timer of its own: nothing is pending after a full flow or after destroy', async () => {
     vi.useFakeTimers({ toFake: FAKE_TIMERS });
     vi.setSystemTime(new Date('2027-01-15T05:00:00Z'));
-    const { ancillaries, t, state } = setup({ fetch: localFetch });
+    const { ancillaries, t, state } = setup();
     await ancillaries.catalog();
     await ancillaries.seats.map('seg_1');
     await ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_2', seatNumber: '13A' });

@@ -13,7 +13,13 @@
  * classes of `src/errors/index.js`; it never decides prices itself and never persists anything.
  */
 
-import { AbortError, ApiError, ItineraryExpiredError, ValidationError } from '../errors/index.js';
+import {
+  AbortError,
+  ApiError,
+  ItineraryExpiredError,
+  ValidationError,
+  isSdkError,
+} from '../errors/index.js';
 import { ageAt } from '../utils/datetime.js';
 import { add as addMoney, money } from '../utils/money.js';
 import { deepEqual, isPlainObject } from '../utils/object.js';
@@ -608,17 +614,37 @@ export function createAncillariesModule(ctx) {
   }
 
   /**
-   * The current itinerary, read synchronously: the itinerary module's `current()` (a guarded
-   * getter may answer with a promise for an anonymous caller; then the store is read instead).
+   * Whether calling a sibling's getter is free of side effects right now: a getter the access
+   * policy gates would start a guest login (`'guest'`) or reject and emit `auth:required`
+   * (`'auth'`) for a caller without the session it asks for.
+   * @param {string} key
+   * @returns {boolean}
+   */
+  function callsThrough(key) {
+    try {
+      const level = ctx.access.levelOf(key);
+      if (level === 'open' || ctx.auth.isAuthenticated()) return true;
+      return level === 'guest' && ctx.auth.isGuest();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The current itinerary, read synchronously: the itinerary module's `current()` when calling it
+   * has no side effect (see `callsThrough`) and it answers at once, else `itinerary.current` of the
+   * store — which is what that getter reads.
    * @returns {Record<string, any>|null}
    */
   function itineraryNow() {
     try {
       const sibling = ctx.modules.itinerary;
-      if (sibling && typeof sibling.current === 'function') {
+      if (sibling && typeof sibling.current === 'function' && callsThrough('itinerary.current')) {
         const value = sibling.current();
         if (isPlainObject(value)) return value;
         if (value === null) return null;
+        // a promise is not an answer; make sure it never becomes an unhandled rejection
+        if (value && typeof value.then === 'function') value.then(noop, noop);
       }
     } catch {
       // fall through to the store
@@ -723,8 +749,9 @@ export function createAncillariesModule(ctx) {
     let selected = base.selected;
     if (cart.type === 'itinerary' && selected.length === 0) {
       const current = itineraryNow();
-      if (current && current.id === cart.id)
+      if (current && current.id === cart.id) {
         selected = list(current.ancillaries).filter(isSelection);
+      }
     }
     const next = derive({ ...base, context: { type: cart.type, id: cart.id }, selected }, base);
     ctx.store.set(SLICE, () => next, { action: 'ancillaries/context' });
@@ -733,15 +760,22 @@ export function createAncillariesModule(ctx) {
 
   /**
    * Apply `updater` to the slice when it still describes `cart` (a response that arrives after the
-   * slice moved to another cart is dropped). Effects: state `ancillaries`.
+   * slice moved to another cart is dropped); what it writes is tagged with the cart.
+   * Effects: state `ancillaries`.
    * @param {CartRef} cart
    * @param {(state: AncillariesState) => AncillariesState} updater
    * @param {string} action
    */
   function commit(cart, updater, action) {
-    ctx.store.set(SLICE, (state) => (owns(state, cart) ? updater(state) : state), {
-      action: `ancillaries/${action}`,
-    });
+    ctx.store.set(
+      SLICE,
+      (state) => {
+        if (!owns(state, cart)) return state;
+        const next = updater(state);
+        return next.context ? next : { ...next, context: { type: cart.type, id: cart.id } };
+      },
+      { action: `ancillaries/${action}` }
+    );
   }
 
   /**
@@ -1564,7 +1598,7 @@ export function createAncillariesModule(ctx) {
           res = await answered(plan.send());
         } catch (e) {
           // The seat went to someone else: show the map as it is now, then fail as the server did.
-          const code = e instanceof ApiError ? e.code : undefined;
+          const code = isSdkError(e) ? e.code : undefined;
           if (plan.segmentId && (code === 'SEAT_TAKEN' || code === 'SERVICE_UNAVAILABLE')) {
             try {
               await loadSeatMap(
@@ -1960,7 +1994,7 @@ export function createAncillariesModule(ctx) {
     /**
      * Shared pipeline of the insurance changes: emits `insurance:changed` only.
      * @param {string} action
-     * @param {(cart: CartRef, state: AncillariesState, info: CartInfo) => { send: () => Promise<any>, settle: (insurance: InsuranceState) => InsuranceState }} prepare
+     * @param {(cart: CartRef, state: AncillariesState, info: CartInfo) => { send: () => Promise<any>, settle: (insurance: InsuranceState) => InsuranceState, cleanUp?: () => Promise<any> }} prepare
      * @returns {Promise<Itinerary>}
      */
     function insuranceChange(action, prepare) {
@@ -1970,12 +2004,22 @@ export function createAncillariesModule(ctx) {
         const state = adopt(cart);
         const plan = prepare(cart, state, infoOf(boundBookingId));
         const res = await answered(plan.send());
-        // `decline` may answer without a cart (204): the selection then stands as it is
+        // `decline` may answer without a cart (204). The selection then stands as it is, unless
+        // an insurance is on it: the cart without it is asked for, so state and price stay true.
         const carriesCart = isPlainObject(res.data) && Array.isArray(res.data.ancillaries);
-        const itinerary =
-          carriesCart || action !== 'decline'
-            ? applyCart(cart, res, `insurance/${action}`).itinerary
-            : currentCart(cart);
+        /** @type {Itinerary} */
+        let itinerary;
+        if (carriesCart || action !== 'decline') {
+          itinerary = applyCart(cart, res, `insurance/${action}`).itinerary;
+        } else if (slice().selected.some((s) => s.type === 'insurance') && plan.cleanUp) {
+          itinerary = applyCart(
+            cart,
+            await answered(plan.cleanUp()),
+            `insurance/${action}`
+          ).itinerary;
+        } else {
+          itinerary = currentCart(cart);
+        }
         commit(
           cart,
           (current) => {
@@ -2079,16 +2123,18 @@ export function createAncillariesModule(ctx) {
     }
 
     /**
-     * Record that the traveler explicitly declined insurance (an insurance on the cart is removed by
-     * the backend). Effects: net `POST /itineraries/{id}/insurance/decline` · state
-     * `ancillaries.insurance` (and `ancillaries.selected`, `itinerary.price` when the answer carries
-     * the cart) · emit `insurance:changed`.
+     * Record that the traveler explicitly declined insurance; an insurance on the cart goes with it
+     * (the backend's answer carries the cart without it, else `DELETE /itineraries/{id}/insurance`
+     * is sent as well). Effects: net `POST /itineraries/{id}/insurance/decline` · state
+     * `ancillaries.insurance` (and `ancillaries.selected`, `itinerary.price` when an insurance was
+     * removed) · emit `insurance:changed`.
      * @param {RequestOpts} [opts]
      * @returns {Promise<void>}
      */
     function insuranceDecline(opts) {
       return insuranceChange('decline', (cart) => ({
         send: () => ctx.http.post(pathOf(cart, 'insurance.decline'), undefined, req(opts)),
+        cleanUp: () => ctx.http.delete(pathOf(cart, 'insurance.remove'), req(opts)),
         settle: (insurance) => ({
           ...insurance,
           decision: 'declined',
@@ -2585,8 +2631,9 @@ export function createAncillariesModule(ctx) {
 
   /**
    * Follow the cart: a new or changed itinerary brings its own selections (seat maps of segments
-   * that left the cart are dropped), a cleared one empties the slice. A slice that currently
-   * describes a booking is left alone. Effects: state `ancillaries`.
+   * that left the cart are dropped, and so are a catalogue and quotes that refer to them: the next
+   * `catalog()` loads them again), a cleared one empties the slice. A slice that currently describes
+   * a booking is left alone. Effects: state `ancillaries`.
    * @param {unknown} payload
    */
   function onItinerary(payload) {
@@ -2615,12 +2662,27 @@ export function createAncillariesModule(ctx) {
       const theirs = current.ancillaries.filter(isSelection);
       if (!deepEqual(theirs, selected)) selected = theirs;
     }
+    // a catalogue that sells for segments / slices the cart no longer has must be loaded again
+    let { catalog, insurance } = base;
+    if (catalog && info.segments.size > 0) {
+      const sold = [...list(catalog.services), ...list(catalog.bundles)];
+      const stale =
+        catalog.seatMapsAvailable.some((key) => !info.segments.has(key)) ||
+        sold.some((s) => str(s.segmentId) && !info.segments.has(s.segmentId)) ||
+        sold.some((s) => str(s.sliceId) && !info.slices.has(s.sliceId));
+      if (stale) {
+        catalog = null;
+        if (insurance.quotes !== null) insurance = { ...insurance, quotes: null };
+      }
+    }
     const context =
       base.context && base.context.id === id ? base.context : { type: 'itinerary', id };
     const next = derive(
       {
         ...base,
         context: /** @type {CartRef} */ (context),
+        catalog,
+        insurance,
         selected,
         seatMapsBySegment: reconcileSeatMaps(maps, selected, base.selected),
       },

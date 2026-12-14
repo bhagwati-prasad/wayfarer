@@ -1,6 +1,7 @@
 // MSW handlers of the ancillaries backend: every route of the module answers with valid shapes, the
 // backend is stateful (also through a shared db) and the documented error scenarios are produced.
 import { describe, it, expect } from 'vitest';
+import { getResponse } from 'msw';
 import { server } from '../setup.js';
 import { createHandlers, handlers } from '../../src/mock/handlers/ancillaries.js';
 import { createMockDb } from '../../src/mock/db.js';
@@ -26,14 +27,20 @@ const PROTECTION_TYPES = [
   'price_lock',
 ];
 
-/** @returns {Promise<{ status: number, type: string|null, body: any, requestId: string|null }>} */
-async function call(method, path, body, headers = GUEST) {
+/**
+ * Send one request to the handlers registered on the MSW server and read the answer. By default the
+ * request is resolved in process (`getResponse`, same handlers and precedence as the server): MSW 3
+ * intercepts at the socket level and a long run of requests on one kept-alive socket trips Node's
+ * listener-leak warning. `callReal` goes through `fetch` and the server itself.
+ * @returns {Promise<{ status: number, type: string|null, body: any, requestId: string|null }>}
+ */
+async function call(method, path, body, headers = GUEST, send = dispatch) {
   const init = { method, headers: { ...headers } };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
-  const res = await fetch(`${BASE}${path}`, init);
+  const res = await send(`${BASE}${path}`, init);
   const text = await res.text();
   return {
     status: res.status,
@@ -41,6 +48,17 @@ async function call(method, path, body, headers = GUEST) {
     requestId: res.headers.get('x-request-id'),
     body: text ? JSON.parse(text) : undefined,
   };
+}
+
+async function dispatch(url, init) {
+  const request = new Request(url, init);
+  const response = await getResponse(server.listHandlers(), request);
+  if (!response) throw new TypeError(`no handler for ${request.method} ${request.url}`);
+  return response;
+}
+
+function callReal(method, path, body, headers = GUEST) {
+  return call(method, path, body, headers, fetch);
 }
 
 function use(options) {
@@ -244,6 +262,31 @@ describe('mock/handlers/ancillaries — route table', () => {
     expect(removed.status).toBe(200);
   });
 
+  it('answers through the MSW server itself (fetch)', async () => {
+    use();
+    const catalog = await callReal('GET', `${ITN}/ancillaries`);
+    expect(catalog.status).toBe(200);
+    expect(catalog.type).toContain('application/json');
+    const seat = await callReal('POST', `${ITN}/seats`, {
+      segmentId: 'seg_1',
+      passengerId: 'pax_2',
+      seatNumber: '13A',
+    });
+    expect(seat.status).toBe(201);
+    expectCart(seat.body.data, { id: 'itn_1' });
+    expectProblem(
+      await callReal('POST', `${ITN}/seats`, {
+        segmentId: 'seg_1',
+        passengerId: 'pax_2',
+        seatNumber: '12A',
+      }),
+      409,
+      'SEAT_TAKEN'
+    );
+    const released = await callReal('DELETE', `${ITN}/seats?segmentId=seg_1&passengerId=pax_2`);
+    expect(released.body.data.ancillaries).toEqual([]);
+  });
+
   it('listens on a custom origin and on overridden endpoint paths', async () => {
     use({
       baseUrl: 'https://mock.example/',
@@ -263,25 +306,29 @@ describe('mock/handlers/ancillaries — route table', () => {
 
   it('requires a guest or user session unless requireAuth is off', async () => {
     use();
-    expectProblem(await call('GET', `${ITN}/ancillaries`, undefined, {}), 401, 'UNAUTHENTICATED');
     expectProblem(
-      await call('POST', `${BKG}/seats`, { segmentId: 'seg_1' }, {}),
+      await callReal('GET', `${ITN}/ancillaries`, undefined, {}),
       401,
       'UNAUTHENTICATED'
     );
-    const bearer = await call('GET', `${ITN}/ancillaries`, undefined, {
+    expectProblem(
+      await callReal('POST', `${BKG}/seats`, { segmentId: 'seg_1' }, {}),
+      401,
+      'UNAUTHENTICATED'
+    );
+    const bearer = await callReal('GET', `${ITN}/ancillaries`, undefined, {
       Authorization: 'Bearer acc_test',
     });
     expect(bearer.status).toBe(200);
     server.resetHandlers();
     use({ requireAuth: false });
-    expect((await call('GET', `${ITN}/ancillaries`, undefined, {})).status).toBe(200);
+    expect((await callReal('GET', `${ITN}/ancillaries`, undefined, {})).status).toBe(200);
   });
 
   it('delays every answer by delayMs', async () => {
     use({ delayMs: 40 });
     const started = Date.now();
-    const res = await call('GET', `${ITN}/insurance`);
+    const res = await callReal('GET', `${ITN}/insurance`);
     expect(res.status).toBe(200);
     expect(Date.now() - started).toBeGreaterThanOrEqual(35);
   });
