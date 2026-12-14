@@ -16,15 +16,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 9,
       "itineraries": [
         {
           "duration": "PT2H50M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2026-12-01T06:30:00" },
-              "arrival": { "iataCode": "BLR", "terminal": "1", "at": "2026-12-01T09:20:00" },
+              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2027-12-01T06:30:00" },
+              "arrival": { "iataCode": "BLR", "terminal": "1", "at": "2027-12-01T09:20:00" },
               "carrierCode": "6E",
               "number": "2041",
               "aircraft": { "code": "32N" },
@@ -41,8 +41,8 @@
           "duration": "PT1H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BLR", "terminal": "1", "at": "2026-12-04T10:15:00" },
-              "arrival": { "iataCode": "HYD", "at": "2026-12-04T11:30:00" },
+              "departure": { "iataCode": "BLR", "terminal": "1", "at": "2027-12-04T10:15:00" },
+              "arrival": { "iataCode": "HYD", "at": "2027-12-04T11:30:00" },
               "carrierCode": "6E",
               "number": "6427",
               "aircraft": { "code": "320" },
@@ -59,8 +59,8 @@
           "duration": "PT2H20M",
           "segments": [
             {
-              "departure": { "iataCode": "HYD", "at": "2026-12-07T18:40:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2026-12-07T21:00:00" },
+              "departure": { "iataCode": "HYD", "at": "2027-12-07T18:40:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2027-12-07T21:00:00" },
               "carrierCode": "6E",
               "number": "2024",
               "aircraft": { "code": "32N" },
@@ -208,15 +208,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-21",
+      "lastTicketingDate": "2027-10-21",
       "numberOfBookableSeats": 5,
       "itineraries": [
         {
           "duration": "PT2H45M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2026-12-01T07:10:00" },
-              "arrival": { "iataCode": "BLR", "terminal": "2", "at": "2026-12-01T09:55:00" },
+              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2027-12-01T07:10:00" },
+              "arrival": { "iataCode": "BLR", "terminal": "2", "at": "2027-12-01T09:55:00" },
               "carrierCode": "AI",
               "number": "503",
               "aircraft": { "code": "320" },
@@ -233,8 +233,8 @@
           "duration": "PT1H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BLR", "terminal": "2", "at": "2026-12-04T13:20:00" },
-              "arrival": { "iataCode": "HYD", "at": "2026-12-04T14:35:00" },
+              "departure": { "iataCode": "BLR", "terminal": "2", "at": "2027-12-04T13:20:00" },
+              "arrival": { "iataCode": "HYD", "at": "2027-12-04T14:35:00" },
               "carrierCode": "AI",
               "number": "516",
               "aircraft": { "code": "320" },
@@ -251,8 +251,8 @@
           "duration": "PT2H20M",
           "segments": [
             {
-              "departure": { "iataCode": "HYD", "at": "2026-12-07T17:25:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2026-12-07T19:45:00" },
+              "departure": { "iataCode": "HYD", "at": "2027-12-07T17:25:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2027-12-07T19:45:00" },
               "carrierCode": "AI",
               "number": "840",
               "aircraft": { "code": "321" },
@@ -448,15 +448,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 7,
       "itineraries": [
         {
           "duration": "PT2H45M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2026-12-01T08:00:00" },
-              "arrival": { "iataCode": "BLR", "terminal": "1", "at": "2026-12-01T10:45:00" },
+              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2027-12-01T08:00:00" },
+              "arrival": { "iataCode": "BLR", "terminal": "1", "at": "2027-12-01T10:45:00" },
               "carrierCode": "QP",
               "number": "1402",
               "aircraft": { "code": "7M8" },
@@ -473,8 +473,8 @@
           "duration": "PT1H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BLR", "terminal": "1", "at": "2026-12-04T15:05:00" },
-              "arrival": { "iataCode": "HYD", "at": "2026-12-04T16:20:00" },
+              "departure": { "iataCode": "BLR", "terminal": "1", "at": "2027-12-04T15:05:00" },
+              "arrival": { "iataCode": "HYD", "at": "2027-12-04T16:20:00" },
               "carrierCode": "QP",
               "number": "1536",
               "aircraft": { "code": "7M8" },
@@ -491,8 +491,8 @@
           "duration": "PT2H20M",
           "segments": [
             {
-              "departure": { "iataCode": "HYD", "at": "2026-12-07T20:15:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2026-12-07T22:35:00" },
+              "departure": { "iataCode": "HYD", "at": "2027-12-07T20:15:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2027-12-07T22:35:00" },
               "carrierCode": "QP",
               "number": "1409",
               "aircraft": { "code": "7M8" },
@@ -571,15 +571,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 9,
       "itineraries": [
         {
           "duration": "PT2H50M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2026-12-01T06:30:00" },
-              "arrival": { "iataCode": "BLR", "terminal": "1", "at": "2026-12-01T09:20:00" },
+              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2027-12-01T06:30:00" },
+              "arrival": { "iataCode": "BLR", "terminal": "1", "at": "2027-12-01T09:20:00" },
               "carrierCode": "6E",
               "number": "2041",
               "aircraft": { "code": "32N" },
@@ -642,15 +642,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-21",
+      "lastTicketingDate": "2027-10-21",
       "numberOfBookableSeats": 5,
       "itineraries": [
         {
           "duration": "PT2H45M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2026-12-01T07:10:00" },
-              "arrival": { "iataCode": "BLR", "terminal": "2", "at": "2026-12-01T09:55:00" },
+              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2027-12-01T07:10:00" },
+              "arrival": { "iataCode": "BLR", "terminal": "2", "at": "2027-12-01T09:55:00" },
               "carrierCode": "AI",
               "number": "503",
               "aircraft": { "code": "320" },
@@ -715,15 +715,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 9,
       "itineraries": [
         {
           "duration": "PT1H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BLR", "terminal": "1", "at": "2026-12-04T10:15:00" },
-              "arrival": { "iataCode": "HYD", "at": "2026-12-04T11:30:00" },
+              "departure": { "iataCode": "BLR", "terminal": "1", "at": "2027-12-04T10:15:00" },
+              "arrival": { "iataCode": "HYD", "at": "2027-12-04T11:30:00" },
               "carrierCode": "6E",
               "number": "6427",
               "aircraft": { "code": "320" },
@@ -786,15 +786,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-21",
+      "lastTicketingDate": "2027-10-21",
       "numberOfBookableSeats": 5,
       "itineraries": [
         {
           "duration": "PT1H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BLR", "terminal": "2", "at": "2026-12-04T13:20:00" },
-              "arrival": { "iataCode": "HYD", "at": "2026-12-04T14:35:00" },
+              "departure": { "iataCode": "BLR", "terminal": "2", "at": "2027-12-04T13:20:00" },
+              "arrival": { "iataCode": "HYD", "at": "2027-12-04T14:35:00" },
               "carrierCode": "AI",
               "number": "516",
               "aircraft": { "code": "320" },
@@ -859,15 +859,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 9,
       "itineraries": [
         {
           "duration": "PT2H20M",
           "segments": [
             {
-              "departure": { "iataCode": "HYD", "at": "2026-12-07T18:40:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2026-12-07T21:00:00" },
+              "departure": { "iataCode": "HYD", "at": "2027-12-07T18:40:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2027-12-07T21:00:00" },
               "carrierCode": "6E",
               "number": "2024",
               "aircraft": { "code": "32N" },
@@ -930,15 +930,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-21",
+      "lastTicketingDate": "2027-10-21",
       "numberOfBookableSeats": 5,
       "itineraries": [
         {
           "duration": "PT2H20M",
           "segments": [
             {
-              "departure": { "iataCode": "HYD", "at": "2026-12-07T17:25:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2026-12-07T19:45:00" },
+              "departure": { "iataCode": "HYD", "at": "2027-12-07T17:25:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2027-12-07T19:45:00" },
               "carrierCode": "AI",
               "number": "840",
               "aircraft": { "code": "321" },

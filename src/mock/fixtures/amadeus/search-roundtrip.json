@@ -15,15 +15,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 9,
       "itineraries": [
         {
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2026-11-20T06:10:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T08:25:00" },
+              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2027-11-20T06:10:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T08:25:00" },
               "carrierCode": "6E",
               "number": "2134",
               "aircraft": { "code": "32N" },
@@ -40,8 +40,8 @@
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T19:00:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2026-11-27T21:15:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T19:00:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2027-11-27T21:15:00" },
               "carrierCode": "6E",
               "number": "5213",
               "aircraft": { "code": "32N" },
@@ -286,15 +286,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-21",
+      "lastTicketingDate": "2027-10-21",
       "numberOfBookableSeats": 4,
       "itineraries": [
         {
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-20T07:00:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T09:15:00" },
+              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-20T07:00:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T09:15:00" },
               "carrierCode": "AI",
               "number": "865",
               "aircraft": { "code": "321" },
@@ -311,8 +311,8 @@
           "duration": "PT2H10M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T18:00:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-27T20:10:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T18:00:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-27T20:10:00" },
               "carrierCode": "AI",
               "number": "864",
               "aircraft": { "code": "321" },
@@ -651,15 +651,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-21",
+      "lastTicketingDate": "2027-10-21",
       "numberOfBookableSeats": 2,
       "itineraries": [
         {
           "duration": "PT4H15M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-20T09:40:00" },
-              "arrival": { "iataCode": "AMD", "terminal": "1", "at": "2026-11-20T11:15:00" },
+              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-20T09:40:00" },
+              "arrival": { "iataCode": "AMD", "terminal": "1", "at": "2027-11-20T11:15:00" },
               "carrierCode": "AI",
               "number": "441",
               "aircraft": { "code": "320" },
@@ -671,8 +671,8 @@
               "co2Emissions": [{ "weight": 71, "weightUnit": "KG", "cabin": "ECONOMY" }]
             },
             {
-              "departure": { "iataCode": "AMD", "terminal": "1", "at": "2026-11-20T12:30:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T13:55:00" },
+              "departure": { "iataCode": "AMD", "terminal": "1", "at": "2027-11-20T12:30:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T13:55:00" },
               "carrierCode": "AI",
               "number": "9811",
               "aircraft": { "code": "320" },
@@ -689,8 +689,8 @@
           "duration": "PT2H10M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T18:00:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-27T20:10:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T18:00:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-27T20:10:00" },
               "carrierCode": "AI",
               "number": "864",
               "aircraft": { "code": "321" },
@@ -880,15 +880,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 7,
       "itineraries": [
         {
           "duration": "PT3H45M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2026-11-20T14:20:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T18:05:00" },
+              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2027-11-20T14:20:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T18:05:00" },
               "carrierCode": "6E",
               "number": "6011",
               "aircraft": { "code": "320" },
@@ -900,8 +900,8 @@
                 {
                   "iataCode": "JAI",
                   "duration": "PT45M",
-                  "arrivalAt": "2026-11-20T15:15:00",
-                  "departureAt": "2026-11-20T16:00:00"
+                  "arrivalAt": "2027-11-20T15:15:00",
+                  "departureAt": "2027-11-20T16:00:00"
                 }
               ],
               "blacklistedInEU": false,
@@ -913,8 +913,8 @@
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T10:20:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2026-11-27T12:35:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T10:20:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2027-11-27T12:35:00" },
               "carrierCode": "6E",
               "number": "318",
               "aircraft": { "code": "320" },
@@ -1048,15 +1048,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-25",
+      "lastTicketingDate": "2027-10-25",
       "numberOfBookableSeats": 3,
       "itineraries": [
         {
           "duration": "PT2H10M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-20T17:30:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T19:40:00" },
+              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-20T17:30:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T19:40:00" },
               "carrierCode": "AI",
               "number": "887",
               "aircraft": { "code": "788" },
@@ -1073,8 +1073,8 @@
           "duration": "PT2H10M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T20:30:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-27T22:40:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T20:30:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-27T22:40:00" },
               "carrierCode": "AI",
               "number": "888",
               "aircraft": { "code": "788" },
@@ -1362,15 +1362,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-18",
+      "lastTicketingDate": "2027-10-18",
       "numberOfBookableSeats": 9,
       "itineraries": [
         {
           "duration": "PT2H10M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-20T21:30:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T23:40:00" },
+              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-20T21:30:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T23:40:00" },
               "carrierCode": "IX",
               "number": "1135",
               "aircraft": { "code": "7M8" },
@@ -1387,8 +1387,8 @@
           "duration": "PT2H10M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T07:25:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-27T09:35:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T07:25:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-27T09:35:00" },
               "carrierCode": "IX",
               "number": "1136",
               "aircraft": { "code": "7M8" },
@@ -1541,15 +1541,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-19",
+      "lastTicketingDate": "2027-10-19",
       "numberOfBookableSeats": 5,
       "itineraries": [
         {
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-20T05:45:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T08:00:00" },
+              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-20T05:45:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T08:00:00" },
               "carrierCode": "SG",
               "number": "8701",
               "aircraft": { "code": "738" },
@@ -1566,8 +1566,8 @@
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T21:35:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-27T23:50:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T21:35:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-27T23:50:00" },
               "carrierCode": "SG",
               "number": "8702",
               "aircraft": { "code": "738" },
@@ -1701,15 +1701,15 @@
       "nonHomogeneous": false,
       "oneWay": false,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 6,
       "itineraries": [
         {
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2026-11-20T11:05:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T13:20:00" },
+              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2027-11-20T11:05:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T13:20:00" },
               "carrierCode": "QP",
               "number": "1123",
               "aircraft": { "code": "7M8" },
@@ -1726,8 +1726,8 @@
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T15:10:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2026-11-27T17:25:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T15:10:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2027-11-27T17:25:00" },
               "carrierCode": "QP",
               "number": "1124",
               "aircraft": { "code": "7M8" },
@@ -1861,15 +1861,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 9,
       "itineraries": [
         {
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2026-11-20T06:10:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T08:25:00" },
+              "departure": { "iataCode": "DEL", "terminal": "1", "at": "2027-11-20T06:10:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T08:25:00" },
               "carrierCode": "6E",
               "number": "2134",
               "aircraft": { "code": "32N" },
@@ -1971,15 +1971,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-21",
+      "lastTicketingDate": "2027-10-21",
       "numberOfBookableSeats": 4,
       "itineraries": [
         {
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-20T07:00:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T09:15:00" },
+              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-20T07:00:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T09:15:00" },
               "carrierCode": "AI",
               "number": "865",
               "aircraft": { "code": "321" },
@@ -2089,15 +2089,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-21",
+      "lastTicketingDate": "2027-10-21",
       "numberOfBookableSeats": 2,
       "itineraries": [
         {
           "duration": "PT4H15M",
           "segments": [
             {
-              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-20T09:40:00" },
-              "arrival": { "iataCode": "AMD", "terminal": "1", "at": "2026-11-20T11:15:00" },
+              "departure": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-20T09:40:00" },
+              "arrival": { "iataCode": "AMD", "terminal": "1", "at": "2027-11-20T11:15:00" },
               "carrierCode": "AI",
               "number": "441",
               "aircraft": { "code": "320" },
@@ -2109,8 +2109,8 @@
               "co2Emissions": [{ "weight": 71, "weightUnit": "KG", "cabin": "ECONOMY" }]
             },
             {
-              "departure": { "iataCode": "AMD", "terminal": "1", "at": "2026-11-20T12:30:00" },
-              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-20T13:55:00" },
+              "departure": { "iataCode": "AMD", "terminal": "1", "at": "2027-11-20T12:30:00" },
+              "arrival": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-20T13:55:00" },
               "carrierCode": "AI",
               "number": "9811",
               "aircraft": { "code": "320" },
@@ -2260,15 +2260,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-20",
+      "lastTicketingDate": "2027-10-20",
       "numberOfBookableSeats": 9,
       "itineraries": [
         {
           "duration": "PT2H15M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T19:00:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2026-11-27T21:15:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T19:00:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "1", "at": "2027-11-27T21:15:00" },
               "carrierCode": "6E",
               "number": "5213",
               "aircraft": { "code": "32N" },
@@ -2370,15 +2370,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-21",
+      "lastTicketingDate": "2027-10-21",
       "numberOfBookableSeats": 4,
       "itineraries": [
         {
           "duration": "PT2H10M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T18:00:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-27T20:10:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T18:00:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-27T20:10:00" },
               "carrierCode": "AI",
               "number": "864",
               "aircraft": { "code": "321" },
@@ -2488,15 +2488,15 @@
       "nonHomogeneous": false,
       "oneWay": true,
       "paymentCardRequired": false,
-      "lastTicketingDate": "2026-10-18",
+      "lastTicketingDate": "2027-10-18",
       "numberOfBookableSeats": 9,
       "itineraries": [
         {
           "duration": "PT2H10M",
           "segments": [
             {
-              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2026-11-27T07:25:00" },
-              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2026-11-27T09:35:00" },
+              "departure": { "iataCode": "BOM", "terminal": "2", "at": "2027-11-27T07:25:00" },
+              "arrival": { "iataCode": "DEL", "terminal": "3", "at": "2027-11-27T09:35:00" },
               "carrierCode": "IX",
               "number": "1136",
               "aircraft": { "code": "7M8" },
