@@ -9,7 +9,11 @@ import {
   isNoUpsell,
 } from '../../src/adapters/amadeus/upsell.js';
 import * as upsellModule from '../../src/adapters/amadeus/upsell.js';
-import { fromSearchResponse, mergeOneWaySearches } from '../../src/adapters/amadeus/search.js';
+import {
+  fromFlightOffer,
+  fromSearchResponse,
+  mergeOneWaySearches,
+} from '../../src/adapters/amadeus/search.js';
 import { combineOffers } from '../../src/adapters/amadeus/pricing.js';
 import { fromIssueArray } from '../../src/adapters/amadeus/common.js';
 import { deepFreeze } from '../../src/utils/object.js';
@@ -1318,6 +1322,87 @@ describe('fromUpsell id scoping across fan-out slices and odd answers', SLOW, ()
     });
     // Frozen input: any write to the envelope or the base would have thrown.
     expect(toUpsellRequest(base).data.flightOffers[0]).toEqual(base);
+  });
+
+  it('makes every upsold offer say about its own fare family what its family says', () => {
+    /** What an offer and its family must never disagree on. */
+    const verdict = (f) => ({
+      tier: f.tier,
+      priceDelta: f.priceDelta,
+      isCurrent: f.isCurrent,
+      sliceIndex: f.sliceIndex,
+    });
+    const agree = (out) => {
+      expect(out.offers).toHaveLength(out.families.length);
+      out.offers.forEach((offer, i) => {
+        expect(verdict(offer.fareFamily)).toEqual(verdict(out.families[i]));
+        // … through values of its own: changing one never changes the other.
+        expect(offer.fareFamily).not.toBe(out.families[i]);
+        expect(offer.fareFamily.priceDelta).not.toBe(out.families[i].priceDelta);
+      });
+    };
+
+    // A combined base: only the base brand is current; the upsells carry their real delta.
+    const combined = fromUpsell(upsellFx, { baseOffers: [BASE], ctx: CTX });
+    agree(combined);
+    expect(
+      combined.offers.map((o) => [
+        o.fareFamily.code,
+        o.fareFamily.isCurrent,
+        o.fareFamily.priceDelta.amount,
+      ])
+    ).toEqual([
+      ['ECOVALUE', true, '0.00'],
+      ['ECOCLASSIC', false, '7182.00'],
+      ['ECOFLEX', false, '16758.00'],
+    ]);
+    for (const offer of combined.offers) expect(offer.fareFamily).not.toHaveProperty('sliceIndex');
+    // On its own (as a search offer) the very same FlightOffer claims to be the current brand.
+    const alone = fromFlightOffer(upsellFx.data[1], {
+      ...CTX,
+      dictionaries: upsellFx.dictionaries,
+    });
+    expect(alone.fareFamily).toMatchObject({ code: 'ECOCLASSIC', tier: 0, isCurrent: true });
+    expect(alone.fareFamily.priceDelta.amount).toBe('0.00');
+
+    // Per-slice bases: the slice is copied too.
+    const session = fromSearchResponse(roundtripFx, CTX);
+    const outbound = session.sliceOffers[0].find((o) => o.id === 's1:10');
+    const inbound = session.sliceOffers[1].find((o) => o.id === 's1:13');
+    const perSlice = fromUpsell(perSliceEnvelope(), { baseOffers: [outbound, inbound], ctx: CTX });
+    agree(perSlice);
+    expect(perSlice.offers.map((o) => [o.fareFamily.sliceIndex, o.fareFamily.isCurrent])).toEqual([
+      [0, true],
+      [0, false],
+      [0, false],
+      [1, true],
+      [1, false],
+      [1, false],
+    ]);
+
+    // No base at all: nothing is current, and the delta is the one against the cheapest sibling.
+    const orphans = fromUpsell(upsellFx, { ctx: CTX });
+    agree(orphans);
+    expect(orphans.offers.map((o) => o.fareFamily.isCurrent)).toEqual([false, false, false]);
+    expect(orphans.offers.map((o) => o.fareFamily.priceDelta.amount)).toEqual([
+      '0.00',
+      '7182.00',
+      '16758.00',
+    ]);
+
+    // Unbranded content: the offer has no fare family of its own to contradict the family's.
+    const unbranded = copy(upsellFx);
+    for (const fo of unbranded.data) {
+      for (const tp of fo.travelerPricings) {
+        for (const detail of tp.fareDetailsBySegment) {
+          delete detail.brandedFare;
+          delete detail.brandedFareLabel;
+        }
+      }
+    }
+    const plain = fromUpsell(unbranded, { baseOffers: [BASE], ctx: CTX });
+    expect(plain.families).toHaveLength(3);
+    for (const offer of plain.offers) expect(offer.fareFamily).toBeUndefined();
   });
 });
 

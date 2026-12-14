@@ -15,6 +15,7 @@ import {
   fromCreditCardFees,
   fromDetailedFareRules,
   toAdditionalServices,
+  toAssociatedAdultIds,
   combineOffers,
 } from '../../src/adapters/amadeus/pricing.js';
 import { fromFlightOffer } from '../../src/adapters/amadeus/search.js';
@@ -346,7 +347,15 @@ describe('toTravelers', () => {
 
       expect(child.contact).toBeUndefined();
       expect(child.documents).toBeUndefined();
-      expect(infant.associatedAdultId).toBe('1');
+      // The pricing Traveler has no associatedAdultId: the link is on travelerPricings[] alone.
+      expect(infant).toEqual({
+        id: '4',
+        dateOfBirth: '2025-06-06',
+        gender: 'MALE',
+        name: { firstName: 'Vir', lastName: 'Sharma' },
+      });
+      expect(out.some((t) => 'associatedAdultId' in t)).toBe(false);
+      expect(toAssociatedAdultIds(TRAVELERS, SLOTS)).toEqual({ 4: '1' });
 
       for (const t of out) expectValid(PRICING, 'Traveler', t);
     }
@@ -1408,7 +1417,7 @@ describe('toTravelers — ids, enums and phones', () => {
     );
   });
 
-  it('sends associatedAdultId for lap infants only, as the wire id of the adult it names', () => {
+  it('never sends associatedAdultId on a traveler and pairs lap infants through toAssociatedAdultIds', () => {
     const slots = [
       { id: '5', type: 'ADT' },
       { id: '6', type: 'ADT' },
@@ -1416,42 +1425,50 @@ describe('toTravelers — ids, enums and phones', () => {
       { id: '8', type: 'INF' },
       { id: '9', type: 'CHD' },
     ];
-    const out = toTravelers(
-      [
-        person({ id: 'tp_a', associatedAdultId: '6' }),
-        person({ id: 'tp_b', slotId: '6' }),
-        person({ type: 'INF', associatedAdultId: 'tp_a' }),
-        person({ type: 'INF', associatedAdultId: '6' }),
-        person({ type: 'CHD', id: 'tp_c' }),
-      ],
-      undefined,
-      slots
+    const family = [
+      person({ id: 'tp_a', associatedAdultId: '6' }),
+      person({ id: 'tp_b', slotId: '6' }),
+      person({ type: 'INF', associatedAdultId: 'tp_a' }),
+      person({ type: 'INF', associatedAdultId: '6' }),
+      person({ type: 'CHD', id: 'tp_c' }),
+    ];
+    const before = snapshot(family);
+    // Traveler (Stakeholder + contact, loyalty, discounts) has no such property in the Price,
+    // Create Orders and Order Management specs: the wire travelers never carry it, for either target.
+    for (const options of [undefined, { target: 'pricing' }, { target: 'orders' }]) {
+      const out = toTravelers(family, undefined, slots, options);
+      expect(out.map((t) => t.id)).toEqual(['5', '6', '7', '8', '9']);
+      expect(out.filter((t) => 'associatedAdultId' in t)).toEqual([]);
+    }
+    // The pairing is still there for callers, in the wire ids toTravelers hands out: lap infants
+    // only, the adult named by SDK traveler id, slot id or wire id.
+    expect(toAssociatedAdultIds(family, slots)).toEqual({ 7: '5', 8: '6' });
+    expect(snapshot(family)).toBe(before);
+    // The same body through toPricingRequest.
+    const { body } = toPricingRequest(PRICED, { travelers: family, slots });
+    expect(body.data.travelers.filter((t) => 'associatedAdultId' in t)).toEqual([]);
+    expect(body.data.flightOffers[0].travelerPricings.map((tp) => tp.associatedAdultId)).toEqual(
+      PRICED.travelerPricings.map((tp) => tp.associatedAdultId)
     );
-    expect(out.map((t) => [t.id, t.associatedAdultId])).toEqual([
-      ['5', undefined],
-      ['6', undefined],
-      ['7', '5'],
-      ['8', '6'],
-      ['9', undefined],
-    ]);
-    for (const t of out) expect('associatedAdultId' in t).toBe(t.associatedAdultId !== undefined);
   });
 
-  it('drops an associatedAdultId that cannot be an adult and keeps one outside the list', () => {
-    const out = toTravelers([
+  it('pairs no infant with a child, an infant or itself, and keeps an adult outside the list', () => {
+    const list = [
       person({ type: 'CHD', id: 'tp_c' }),
       person({ type: 'INF', associatedAdultId: 'tp_c' }),
       person({ type: 'INF', slotId: '3', associatedAdultId: '3' }),
       person({ type: 'INF', associatedAdultId: '12' }),
       person({ type: 'INS', associatedAdultId: '1' }),
-    ]);
-    expect(out.map((t) => [t.id, t.associatedAdultId])).toEqual([
-      ['1', undefined],
-      ['2', undefined],
-      ['3', undefined],
-      ['4', '12'],
-      ['5', undefined],
-    ]);
+    ];
+    expect(toTravelers(list).map((t) => t.id)).toEqual(['1', '2', '3', '4', '5']);
+    expect(toAssociatedAdultIds(list)).toEqual({ 4: '12' });
+    // Nothing to pair: an empty map, never a throw.
+    expect(toAssociatedAdultIds([person({}), person({ type: 'INF' })])).toEqual({});
+    expect(toAssociatedAdultIds(undefined)).toEqual({});
+    expect(toAssociatedAdultIds(null, null)).toEqual({});
+    expect(
+      toAssociatedAdultIds([null, 'x', person({ type: 'INF', associatedAdultId: 7 })])
+    ).toEqual({ 1: '7' });
   });
 
   it('writes phones as digits and never repeats the calling code in the number', SLOW, () => {
@@ -2246,6 +2263,9 @@ describe('toAdditionalServices — what the wire can carry', () => {
     expect(firstOf(other, '1')).toEqual({ chargeableCheckedBags: { id: '2', quantity: 1 } });
     const anonymous = toAdditionalServices([bag({}), bag({})], PRICED);
     expect(firstOf(anonymous, '1')).toEqual({ chargeableCheckedBags: { quantity: 2 } });
+    // An empty id is no id for a bag either: it is not sent as `id: ''`.
+    const blank = toAdditionalServices([bag({ serviceId: '' }), bag({ serviceId: ' ' })], PRICED);
+    expect(firstOf(blank, '1')).toEqual({ chargeableCheckedBags: { quantity: 2 } });
     // Checked and cabin bags live side by side.
     const both = toAdditionalServices(
       [bag({ serviceId: '1' }), bag({ serviceId: '4', type: 'cabin_baggage' })],
@@ -2278,6 +2298,21 @@ describe('toAdditionalServices — what the wire can carry', () => {
       expect(seatOf('row 12 exit')).toBeUndefined();
       expect(seatOf(undefined)).toBeUndefined();
       expect(seatOf('window', { serviceId: 'st_1' })).toEqual({ chargeableSeat: { id: 'st_1' } });
+      // An empty or blank service id is no id: with no seat number either, nothing is emitted —
+      // never `chargeableSeat { id: '' }` — and the segment keeps no empty additionalServices.
+      for (const serviceId of ['', '   ', 's1:', null]) {
+        expect(seatOf('window', { serviceId })).toBeUndefined();
+        expect(seatOf(undefined, { serviceId })).toBeUndefined();
+        expect(seatOf('12a', { serviceId })).toEqual({ chargeableSeat: { number: '12A' } });
+        const nothing = toAdditionalServices(
+          [seat({ passengerId: '2', detail: 'aisle', serviceId })],
+          PRICED
+        );
+        expect(servicesOf(nothing).flat()).toEqual(new Array(8).fill(undefined));
+        expect(snapshot(nothing)).not.toContain('chargeableSeat');
+      }
+      // A numeric id is an id.
+      expect(seatOf('window', { serviceId: 0 })).toEqual({ chargeableSeat: { id: '0' } });
       const out = toAdditionalServices(
         [seat({ passengerId: '2', detail: 'Seat 33d', serviceId: 'st_9' })],
         PRICED

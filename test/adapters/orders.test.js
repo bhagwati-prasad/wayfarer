@@ -21,7 +21,11 @@ import {
   toTrip,
   fromRemarks,
 } from '../../src/adapters/amadeus/orders.js';
-import { combineOffers, fromBags } from '../../src/adapters/amadeus/pricing.js';
+import {
+  combineOffers,
+  fromBags,
+  toAssociatedAdultIds,
+} from '../../src/adapters/amadeus/pricing.js';
 import { fromFlightOffer } from '../../src/adapters/amadeus/search.js';
 import { ValidationError } from '../../src/errors/index.js';
 import { expectValid } from '../helpers/swagger.js';
@@ -251,8 +255,19 @@ describe('toFlightOrderRequest', () => {
         gender: 'FEMALE',
         name: { firstName: 'Ira', lastName: 'Sharma' },
       });
-      // the infant's adult is named by SDK traveler id and travels as wire id
-      expect(data.travelers[3].associatedAdultId).toBe('2');
+      // Traveler has no associatedAdultId in the Create Orders spec: the infant's adult is the one
+      // the priced offer names on travelerPricings[], and nothing is repeated on travelers[]
+      expect(data.travelers[3]).toEqual({
+        id: '4',
+        dateOfBirth: '2025-06-06',
+        gender: 'MALE',
+        name: { firstName: 'Vir', lastName: 'Sharma' },
+      });
+      expect(data.travelers.some((t) => 'associatedAdultId' in t)).toBe(false);
+      expect(
+        data.flightOffers[0].travelerPricings.map((tp) => [tp.travelerId, tp.associatedAdultId])
+      ).toEqual(PRICED.travelerPricings.map((tp) => [tp.travelerId, tp.associatedAdultId]));
+      expect(PRICED.travelerPricings[3].associatedAdultId).toBe('1');
 
       // contact fan-out: STANDARD + INVOICE (C-26)
       expect(data.contacts.map((c) => c.purpose)).toEqual(['STANDARD', 'INVOICE']);
@@ -418,7 +433,9 @@ describe('toFlightOrderRequest', () => {
       ['1', 'Arjun'],
       ['3', 'Ira'],
     ]);
-    expect(data.travelers[0].associatedAdultId).toBe('2');
+    // the pairing the SDK travelers state stays off the wire travelers, in whatever spelling
+    expect('associatedAdultId' in data.travelers[0]).toBe(false);
+    expect(toAssociatedAdultIds(travelers, slots)).toEqual({ slot_d: 'slot_b' });
     // the lead (the first adult in the list) carries the booking contact next to her own email
     expect(data.travelers[1].contact).toMatchObject({
       emailAddress: 'priya@example.com',
@@ -536,18 +553,31 @@ describe('toFlightOrderRequest', () => {
     });
   });
 
-  it('drops an associatedAdultId that names nobody in the order', () => {
-    const travelers = [...TRAVELERS.slice(0, 3), { ...TRAVELERS[3], associatedAdultId: 'ghost' }];
-    const { data } = build({ travelers });
-    expect(data.travelers[3]).toEqual({
+  it('never sends associatedAdultId on travelers[], whatever the SDK traveler names', SLOW, () => {
+    const infant = {
       id: '4',
       dateOfBirth: '2025-06-06',
       gender: 'MALE',
       name: { firstName: 'Vir', lastName: 'Sharma' },
-    });
-    // a wire id is kept as it is
-    const wired = [...TRAVELERS.slice(0, 3), { ...TRAVELERS[3], associatedAdultId: '1' }];
-    expect(build({ travelers: wired }).data.travelers[3].associatedAdultId).toBe('1');
+    };
+    // an SDK traveler id, a slot id, a wire id, nobody of the order: none of them reaches the wire
+    for (const associatedAdultId of ['tp_9', '2', '1', 'ghost', undefined]) {
+      const travelers = [...TRAVELERS.slice(0, 3), { ...TRAVELERS[3], associatedAdultId }];
+      const { data } = build({ travelers });
+      expect(data.travelers[3]).toEqual(infant);
+      // the priced offer keeps the link Amadeus priced the infant with
+      expect(data.flightOffers[0].travelerPricings[3]).toMatchObject({
+        travelerId: '4',
+        travelerType: 'HELD_INFANT',
+        associatedAdultId: '1',
+      });
+    }
+    expectValid(ORDERS, 'Traveler', infant);
+    // Amadeus-shaped travelers are the caller's own wire objects and go out as given
+    const wire = build().data.travelers.map((t) =>
+      t.id === '4' ? { ...t, associatedAdultId: '1' } : t
+    );
+    expect(build({ travelers: wire }).data.travelers[3].associatedAdultId).toBe('1');
   });
 
   it('books a split-mode combined offer part by part, even when the parts share wire ids', () => {
@@ -890,6 +920,22 @@ describe('toFlightOrderRequest', () => {
     const vague = { ...seat, passengerId: '1', segmentId: 's1:1:2', detail: 'window' };
     delete vague.serviceId;
     expect(refused(vague).code).toBe('not_found');
+    // an empty or blank service id is no seat product either: `chargeableSeat { id: '' }` books nothing
+    for (const serviceId of ['', '   ', 's1:']) {
+      expect(refused({ ...vague, serviceId })).toMatchObject({
+        path: 'ancillaries[2]',
+        code: 'not_found',
+      });
+      expect(refused({ ...vague, serviceId, detail: undefined }).code).toBe('not_found');
+    }
+    // … while the same selection with a seat number is placed, without an empty id
+    const numbered = build(
+      {},
+      itineraryOf({ ancillaries: [{ ...vague, serviceId: '', detail: '12A' }] })
+    ).data.flightOffers[0];
+    expect(
+      numbered.travelerPricings[0].fareDetailsBySegment.map((d) => d.additionalServices)
+    ).toContainEqual({ chargeableSeat: { number: '12A' } });
     // kinds Amadeus has no field for are the OTA's business: skipped, not refused
     expect(build({}, itineraryOf({ ancillaries: [meal] })).data.flightOffers).toEqual([PRICED]);
     // a payment is never quietly left off the order

@@ -11,7 +11,7 @@ import {
   readBookableSeats,
 } from '../../src/adapters/amadeus/availability.js';
 import * as availabilityModule from '../../src/adapters/amadeus/availability.js';
-import { fromSearchResponse } from '../../src/adapters/amadeus/search.js';
+import { fromSearchResponse, toSearchRequest } from '../../src/adapters/amadeus/search.js';
 import { combineOffers } from '../../src/adapters/amadeus/pricing.js';
 import { OfferUnavailableError, ValidationError } from '../../src/errors/index.js';
 import { deepFreeze } from '../../src/utils/object.js';
@@ -1439,6 +1439,62 @@ describe('toAvailabilityRequest hardening', () => {
       { id: '3', travelerType: 'ADULT' },
       { id: '4', travelerType: 'HELD_INFANT', associatedAdultId: '3' },
       { id: '5', travelerType: 'HELD_INFANT', associatedAdultId: '1' },
+    ]);
+  });
+
+  it('lets only ADULT travelers hold a lap infant on the params path, as toSearchRequest does', () => {
+    const codesOf = (build, passengers) => {
+      try {
+        build({ tripType: 'one_way', slices: [slice], passengers });
+      } catch (e) {
+        expect(e).toBeInstanceOf(ValidationError);
+        return e.issues.map((i) => [i.path, i.code, i.params]);
+      }
+      return [];
+    };
+    // Parties the search refuses are refused here too: youth and seniors hold no infant.
+    for (const [passengers, adults] of [
+      [{ adults: 1, seniors: 1, infants: 2 }, 1],
+      [{ adults: 1, youth: 2, seniors: 2, infants: 2 }, 1],
+      [{ youth: 1, infants: 1 }, 0],
+      [{ seniors: 2, infants: 1 }, 0],
+      [{ adults: 2, children: 1, infantsSeated: 1, infants: 3 }, 2],
+    ]) {
+      const refusal = [
+        ['passengers.infants', 'infants_exceed_adults', { infants: passengers.infants, adults }],
+      ];
+      expect(codesOf(toAvailabilityRequest, passengers)).toEqual(refusal);
+      expect(codesOf(toSearchRequest, passengers)).toEqual(refusal);
+    }
+    // Parties the search accepts are accepted, each infant on the lap of an ADULT.
+    for (const passengers of [
+      { adults: 1, infants: 1 },
+      { adults: 2, seniors: 1, youth: 1, infants: 2 },
+      { adults: 9, infants: 9 },
+    ]) {
+      expect(codesOf(toAvailabilityRequest, passengers)).toEqual([]);
+      expect(codesOf(toSearchRequest, passengers)).toEqual([]);
+      const held = (body) =>
+        body.travelers
+          .filter((t) => t.travelerType === 'HELD_INFANT')
+          .map((t) => body.travelers.find((a) => a.id === t.associatedAdultId)?.travelerType);
+      const params = { tripType: 'one_way', slices: [slice], passengers };
+      const expected = new Array(passengers.infants).fill('ADULT');
+      expect(held(toAvailabilityRequest(params))).toEqual(expected);
+      expect(held(toSearchRequest(params))).toEqual(expected);
+    }
+    expect(
+      toAvailabilityRequest({
+        slices: [slice],
+        passengers: { adults: 2, seniors: 1, youth: 1, infants: 2 },
+      }).travelers
+    ).toEqual([
+      { id: '1', travelerType: 'ADULT' },
+      { id: '2', travelerType: 'ADULT' },
+      { id: '3', travelerType: 'YOUNG' },
+      { id: '4', travelerType: 'SENIOR' },
+      { id: '5', travelerType: 'HELD_INFANT', associatedAdultId: '1' },
+      { id: '6', travelerType: 'HELD_INFANT', associatedAdultId: '2' },
     ]);
   });
 

@@ -2396,11 +2396,131 @@ describe('fromItinerary / fromSegment', () => {
       airportChange: true,
       localTimeOnly: true,
     });
+    // That wait is a guess (two airports, two zones): it is flagged, and never summed into the slice.
+    expect(wall.segments.map((seg) => seg.durationMinutes)).toEqual([480, 270]);
+    expect(wall.durationMinutes).toBe(0);
     // One side unknown: still the wall clock, still flagged.
     const half = fromItinerary(itinerary, { tz: { JFK: 'America/New_York' } });
     expect(half.layovers[0]).toMatchObject({ durationMinutes: 210, localTimeOnly: true });
     expect(half.segments[0].arrivalAt).toBe(`${Y}-12-10T21:00:00-05:00`);
     expect(half.segments[0].localTimeOnly).toBe(true);
+    expect(half.durationMinutes).toBe(0);
+    // The stated duration always wins, guessed parts or not.
+    expect(fromItinerary({ ...itinerary, duration: 'PT17H' }).durationMinutes).toBe(1020);
+  });
+
+  it('derives a missing duration from the timestamps only when both carry an offset (C-1)', () => {
+    // Delhi 13:15 to London 18:05 is a 10 h 20 min flight; the two wall clocks are 290 min apart.
+    const longHaul = {
+      id: '1',
+      carrierCode: 'AI',
+      number: '111',
+      departure: { iataCode: 'DEL', at: `${Y}-11-02T13:15:00` },
+      arrival: { iataCode: 'LHR', at: `${Y}-11-02T18:05:00` },
+    };
+    const tz = { DEL: 'Asia/Kolkata', LHR: 'Europe/London' };
+    const unknown = fromSegment(longHaul, undefined);
+    expect(unknown.durationMinutes).toBe(0);
+    expect(unknown.localTimeOnly).toBe(true);
+    const exact = fromSegment(longHaul, undefined, { tz });
+    expect([exact.departureAt, exact.arrivalAt]).toEqual([
+      `${Y}-11-02T13:15:00+05:30`,
+      `${Y}-11-02T18:05:00+00:00`,
+    ]);
+    expect(exact.durationMinutes).toBe(620);
+    // One offset is not enough: a zoned departure against a wall-clock arrival is still a guess.
+    for (const half of [{ DEL: 'Asia/Kolkata' }, { LHR: 'Europe/London' }]) {
+      expect(fromSegment(longHaul, undefined, { tz: half }).durationMinutes).toBe(0);
+    }
+    // Offsets that already come on the wire count like attached ones.
+    const zoned = {
+      ...longHaul,
+      departure: { iataCode: 'DEL', at: `${Y}-11-02T13:15:00+05:30` },
+      arrival: { iataCode: 'LHR', at: `${Y}-11-02T18:05:00Z` },
+    };
+    expect(fromSegment(zoned, undefined).durationMinutes).toBe(620);
+    // A stated duration is taken as it is, offsets or not.
+    expect(fromSegment({ ...longHaul, duration: 'PT10H20M' }, undefined).durationMinutes).toBe(620);
+    expect(fromSegment({ ...zoned, duration: 'PT9H' }, undefined).durationMinutes).toBe(540);
+
+    // The slice follows: unknown without zones (the filters read 0 as unknown), exact with them.
+    const direct = { segments: [longHaul] };
+    expect(fromItinerary(direct).durationMinutes).toBe(0);
+    expect(fromItinerary(direct, { tz }).durationMinutes).toBe(620);
+    expect(fromItinerary({ ...direct, duration: 'PT10H20M' }).durationMinutes).toBe(620);
+    const offer = fromFlightOffer({ id: '1', itineraries: [direct] });
+    expect(offer.slices[0].durationMinutes).toBe(0);
+    expect(offer.slices[0].segments[0].durationMinutes).toBe(0);
+  });
+
+  it('sums segments and layovers into a slice duration only when no part is a guess (C-1)', () => {
+    const leg = (id, from, depart, to, arrive, duration) => ({
+      id,
+      carrierCode: 'QR',
+      number: `57${id}`,
+      departure: { iataCode: from, at: `${Y}-11-02T${depart}:00` },
+      arrival: { iataCode: to, at: `${Y}-11-02T${arrive}:00` },
+      ...(duration ? { duration } : {}),
+    });
+    const viaDoha = (first, second) => ({
+      segments: [
+        leg('1', 'DEL', '02:00', 'DOH', '04:00', first),
+        leg('2', 'DOH', '06:00', 'LHR', '11:00', second),
+      ],
+    });
+    const waits = (slice) => slice.layovers.map((l) => [l.durationMinutes, l.localTimeOnly]);
+
+    // Stated flight times and a wait on one airport's own clock: every part is known.
+    const stated = fromItinerary(viaDoha('PT4H30M', 'PT8H'));
+    expect(waits(stated)).toEqual([[120, true]]);
+    expect(stated.durationMinutes).toBe(270 + 120 + 480);
+    // One flight time missing: neither a partial sum nor a wall-clock stand-in.
+    for (const partial of [viaDoha('PT4H30M', undefined), viaDoha(undefined, 'PT8H')]) {
+      const slice = fromItinerary(partial);
+      expect(waits(slice)).toEqual([[120, true]]);
+      expect(slice.durationMinutes).toBe(0);
+    }
+    const bare = fromItinerary(viaDoha());
+    expect(bare.segments.map((seg) => seg.durationMinutes)).toEqual([0, 0]);
+    expect(bare.durationMinutes).toBe(0);
+
+    // With every zone known the parts come from instants and add up to the elapsed time.
+    const tz = { DEL: 'Asia/Kolkata', DOH: 'Asia/Qatar', LHR: 'Europe/London' };
+    const zoned = fromItinerary(viaDoha(), { tz });
+    expect(zoned.segments.map((seg) => seg.durationMinutes)).toEqual([270, 480]);
+    expect(waits(zoned)).toEqual([[120, undefined]]);
+    expect(zoned.durationMinutes).toBe(870);
+    // Only the two ends zoned: the flights stay unknown, the slice is the elapsed time between two
+    // instants (02:00+05:30 to 11:00Z).
+    const ends = fromItinerary(viaDoha(), { tz: { DEL: 'Asia/Kolkata', LHR: 'Europe/London' } });
+    expect(ends.segments.map((seg) => seg.durationMinutes)).toEqual([0, 0]);
+    expect(waits(ends)).toEqual([[120, true]]);
+    expect(ends.durationMinutes).toBe(870);
+    // One end zoned is no instant pair.
+    expect(fromItinerary(viaDoha(), { tz: { DEL: 'Asia/Kolkata' } }).durationMinutes).toBe(0);
+
+    // A connection that leaves "before" the previous flight lands gives no wait to add.
+    const impossible = fromItinerary({
+      segments: [
+        leg('1', 'DEL', '02:00', 'DOH', '07:00', 'PT4H30M'),
+        leg('2', 'DOH', '06:00', 'LHR', '11:00', 'PT8H'),
+      ],
+    });
+    expect(waits(impossible)).toEqual([[0, true]]);
+    expect(impossible.durationMinutes).toBe(0);
+    // Timestamps that do not parse, or an airport nobody names, give none either.
+    const broken = viaDoha('PT4H30M', 'PT8H');
+    broken.segments[1].departure = { iataCode: 'DOH', at: 'soon' };
+    expect(fromItinerary(broken).durationMinutes).toBe(0);
+    const nameless = viaDoha('PT4H30M', 'PT8H');
+    delete nameless.segments[0].arrival.iataCode;
+    delete nameless.segments[1].departure.iataCode;
+    expect(fromItinerary(nameless).layovers[0]).toMatchObject({
+      durationMinutes: 120,
+      airportChange: false,
+      localTimeOnly: true,
+    });
+    expect(fromItinerary(nameless).durationMinutes).toBe(0);
   });
 
   it('converts a bare segment: name-only operating carrier, emissions in pounds, cabin per traveler', () => {
@@ -2441,7 +2561,8 @@ describe('fromItinerary / fromSegment', () => {
       destination: { code: 'SEA', type: 'airport' },
       departureAt: `${Y}-12-10T08:00:00`,
       arrivalAt: `${Y}-12-10T10:10:00`,
-      durationMinutes: 130,
+      // no ISO duration and no offsets: the flight time is unknown, not the wall-clock difference
+      durationMinutes: 0,
       cabin: 'business',
       aircraft: { code: 'CR7', name: 'CR7' },
       bookingClass: 'J',
@@ -2520,7 +2641,9 @@ describe('fromItinerary / fromSegment', () => {
       ],
     });
     expect(slice.layovers[0]).toMatchObject({ durationMinutes: 0, localTimeOnly: true });
-    expect(slice.durationMinutes).toBe(415 + 0 + 40);
+    // … and a wait that does not compute is not summed: the slice duration is unknown, not 455.
+    expect(slice.durationMinutes).toBe(0);
+    expect(fromItinerary({ segments: [], duration: '-PT3H' }).durationMinutes).toBe(0);
   });
 });
 
