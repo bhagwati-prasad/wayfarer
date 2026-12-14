@@ -134,6 +134,18 @@ function fakeGateway(overrides = {}) {
   };
 }
 
+/** A logger that records every entry. */
+function capture() {
+  const entries = [];
+  const logger = Object.fromEntries(
+    ['debug', 'info', 'warn', 'error'].map((level) => [
+      level,
+      (message, data) => entries.push({ level, message, data }),
+    ])
+  );
+  return { entries, logger };
+}
+
 /** What `createClient` hands to `port.attach` (plus the injectable clock and timers). */
 function depsOf(t, extra = {}) {
   return {
@@ -164,9 +176,9 @@ function makeContext({ socket = false, ...options } = {}) {
 
 /**
  * A mock backend, a test context (guest session by default) and an attached port.
- * `gateway: null` registers no adapter.
+ * `gateway: null` registers no adapter; `deps` overrides what the port is attached with.
  */
-function setup({ port: portOptions = {}, context = {}, backend = {}, gateway } = {}) {
+function setup({ port: portOptions = {}, context = {}, backend = {}, gateway, deps = {} } = {}) {
   server.use(...createHandlers(backend));
   const navigate = vi.fn();
   const adapter = gateway === undefined ? fakeGateway() : gateway;
@@ -178,7 +190,7 @@ function setup({ port: portOptions = {}, context = {}, backend = {}, gateway } =
     ...portOptions,
   });
   const t = makeContext({ guest: true, payments: port, ...context });
-  port.attach(depsOf(t));
+  port.attach(depsOf(t, deps));
   cleanup.push(port);
   return { t, port, navigate, adapter };
 }
@@ -667,6 +679,10 @@ describe('quote, credits and EMI plans', () => {
     const hdfc = await port.emiPlans(BOOKING, { bin: '4111 1111 1111 1111', bank: 'HDFC' });
     expect(hdfc.map((p) => p.bank)).toEqual(['HDFC', 'HDFC']);
     expect(calls[1].url).toBe(`${BASE}/v1/bookings/${BOOKING}/emi-plans?bin=41111111&bank=HDFC`);
+    // The caller's own query parameters are kept next to the SDK's.
+    await port.emiPlans(BOOKING, { bank: 'ICIC' }, { query: { market: 'IN' } });
+    const query = new URL(calls[2].url).searchParams;
+    expect([query.get('market'), query.get('bank')]).toEqual(['IN', 'ICIC']);
   });
 });
 
@@ -2103,10 +2119,12 @@ describe('savedMethods, receipt and refunds', () => {
       msw.post(`${BASE}/v1/bookings/:id/payments`, () => HttpResponse.json({ data: { ok: true } })),
       msw.post(`${BASE}/v1/bookings/:id/payment-quote`, () => HttpResponse.json({ data: [] }))
     );
+    server.use(msw.get(`${BASE}/v1/bookings/:id/receipt`, () => HttpResponse.json({ data: [] })));
     for (const call of [
       () => port.methods(BOOKING),
       () => port.createIntent(BOOKING, { method: 'card' }),
       () => port.quote(BOOKING, { method: 'card' }),
+      () => port.receipt(BOOKING),
     ]) {
       const err = await rejection(call());
       expect(err).toBeInstanceOf(ApiError);
@@ -2168,43 +2186,34 @@ describe('validateCard, cardBrand and secrets', () => {
   });
 
   it('never stores, persists or logs tokens, client secrets, device data or UPI addresses', async () => {
-    const logged = [];
-    const logger = Object.fromEntries(
-      ['debug', 'info', 'warn', 'error'].map((level) => [
-        level,
-        (message, data) => logged.push({ level, message, data }),
-      ])
-    );
-    const { t, port } = setup({ gateway: fakeGateway({ handleAction: undefined }) });
-    port.attach(depsOf(t, { logger, http: t.http }));
-    const failing = {
-      get: (key) => t.storage.get(key),
-      remove: (key) => t.storage.remove(key),
-      set: (key, value, options) => {
+    const { entries: logged, logger } = capture();
+    const kept = new Map();
+    const storage = {
+      get: (key) => kept.get(key),
+      remove: (key) => kept.delete(key),
+      set: (key, value) => {
         if (key === 'payment.returnState') throw new Error('QuotaExceededError');
-        t.storage.set(key, value, options);
+        kept.set(key, value);
       },
     };
-    const other = createPayments({ gateways: [fakeGateway({ handleAction: undefined })] });
-    cleanup.push(other);
-    const t2 = makeContext({ guest: true });
-    other.attach(depsOf(t2, { logger, storage: failing }));
-
-    const host = domHost();
-    const intent = await other.createIntent(BOOKING, { method: 'card' });
+    const { t, port } = setup({
+      gateway: fakeGateway({ handleAction: undefined }),
+      deps: { logger, storage },
+    });
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
     // A storage failure is logged (with the key, not the data) and never breaks the payment.
     expect(logged.map((e) => [e.level, e.message])).toEqual([
       ['warn', "payments: could not persist 'payment.returnState'"],
     ]);
-    const element = await other.mount(intent, host);
-    const { token } = await other.tokenize(element);
-    await other.confirm(intent.id, { token: 'tok_secret_123', deviceData: { fp: 'fp_secret_9' } });
-    const upi = await other.createIntent('bkg_2002', { method: 'upi' });
-    await other.confirm(upi.id, { vpa: 'private.person@okbank' });
-    await rejection(other.retry('bkg_2002', { method: 'upi', vpa: 'private.person@okbank' }));
+    const element = await port.mount(intent, domHost());
+    const { token } = await port.tokenize(element);
+    await port.confirm(intent.id, { token: 'tok_secret_123', deviceData: { fp: 'fp_secret_9' } });
+    const upi = await port.createIntent('bkg_2002', { method: 'upi' });
+    await port.confirm(upi.id, { vpa: 'private.person@okbank' });
+    await rejection(port.retry('bkg_2002', { method: 'upi', vpa: 'private.person@okbank' }));
 
-    const state = JSON.stringify(t2.store.snapshot());
-    const stored = JSON.stringify(t.storage.keys().map((k) => [k, t.storage.get(k)]));
+    const state = JSON.stringify(t.store.snapshot());
+    const stored = JSON.stringify([...kept]);
     const logs = JSON.stringify(logged);
     for (const secret of ['tok_secret_123', token, 'fp_secret_9', 'private.person@okbank']) {
       expect(state).not.toContain(secret);
@@ -2215,7 +2224,486 @@ describe('validateCard, cardBrand and secrets', () => {
     expect(state).toContain('cs_pi_0002');
     expect(stored).not.toContain('cs_pi_');
     expect(logs).not.toContain('cs_pi_');
-    expect(stored).toContain('pi_0002');
+    expect(kept.get('payment.intent.id')).toBe('pi_0002');
+  });
+});
+
+// ── gateway elements in the flows ─────────────────────────────────────────────────────────────────
+
+describe('gateway elements in confirm', () => {
+  it('confirms an element with the adapter that mounted it and tells the backend the outcome', async () => {
+    const adapter = fakeGateway({
+      tokenize: undefined,
+      confirm: vi.fn(async () => ({ status: 'succeeded' })),
+    });
+    const { port } = setup({
+      gateway: adapter,
+      context: { config: { locale: 'en-IN', currency: 'INR' } },
+    });
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    const element = await port.mount(intent, domHost());
+    // Adapters get the customer's locale and currency along with the intent.
+    expect(adapter.mount.mock.calls[0][1]).toMatchObject({ locale: 'en-IN', currency: 'INR' });
+    expect(adapter.load.mock.calls[0][0]).toMatchObject({ intent, payments: port });
+    const confirms = spy('post', '/v1/payments/:id/confirm');
+    const done = await port.confirm(intent.id, { element });
+    expect(done.status).toBe('succeeded');
+    expect(adapter.confirm).toHaveBeenCalledWith(intent, element);
+    // No proof from the gateway: the backend is told the gateway's status.
+    expect(confirms.map((c) => c.body)).toEqual([{ gatewayPayload: { status: 'succeeded' } }]);
+  });
+
+  it('fetches an intent that is not the current one before handing it to the gateway', async () => {
+    const adapter = fakeGateway({
+      tokenize: undefined,
+      confirm: vi.fn(async () => ({ status: 'succeeded', payload: { ok: 1 } })),
+    });
+    const { port } = setup({ gateway: adapter });
+    const first = await port.createIntent(BOOKING, { method: 'card' });
+    await port.createIntent('bkg_2002', { method: 'upi' });
+    const polls = spy('get', '/v1/payments/:id');
+    const element = { el: null, isComplete: () => true, on: () => () => {} };
+    const done = await port.confirm(first.id, { element });
+    expect(polls).toHaveLength(1);
+    expect(adapter.confirm.mock.calls[0][0]).toMatchObject({
+      id: first.id,
+      clientSecret: 'cs_pi_0001',
+    });
+    expect(done).toMatchObject({ id: first.id, status: 'succeeded' });
+    expect(port.intent()).toBe(done);
+  });
+
+  it('rejects a gateway that can neither confirm nor tokenize, and passes SDK errors through', async () => {
+    const { port } = setup({ gateway: { name: 'fake', load: vi.fn(async () => {}) } });
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    const element = { el: null };
+    const err = await rejection(port.confirm(intent.id, { element }));
+    expect(err).toBeInstanceOf(UnsupportedError);
+    expect(err.feature).toBe('payments.gateway.fake.confirm');
+
+    const incomplete = new ValidationError('The card number is incomplete', {
+      issues: [{ path: 'number', code: 'card', message: 'incomplete' }],
+    });
+    port.gateways.register(
+      fakeGateway({
+        tokenize: vi.fn(async () => {
+          throw incomplete;
+        }),
+      })
+    );
+    expect(await rejection(port.tokenize(element))).toBe(incomplete);
+    expect(await rejection(port.confirm(intent.id, { element }))).toBe(incomplete);
+  });
+
+  it('wraps a failing mount, rejects a gateway that returns no element and survives a failing unmount', async () => {
+    const adapter = fakeGateway({
+      mount: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('container is detached'))
+        .mockResolvedValueOnce(null)
+        .mockResolvedValue({ el: null, isComplete: () => false, on: () => () => {} }),
+      unmount: vi.fn(() => {
+        throw new Error('already gone');
+      }),
+    });
+    const { port } = setup({ gateway: adapter });
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    const failed = await rejection(port.mount(intent, domHost()));
+    expect(failed).toBeInstanceOf(PaymentError);
+    expect(failed.reason).toBe('gateway');
+    expect(failed.message).toBe('container is detached');
+    const empty = await rejection(port.mount(intent, domHost()));
+    expect(empty).toBeInstanceOf(PaymentError);
+    expect(empty.message).toMatch(/did not return a payment element/);
+    await port.mount(intent, domHost());
+    expect(() => port.destroy()).not.toThrow();
+    expect(adapter.unmount).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves a selector against the page document', async () => {
+    const dom = new JSDOM('<!doctype html><html><body><div id="pay"></div></body></html>');
+    vi.stubGlobal('document', dom.window.document);
+    const { port, adapter } = setup();
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    await port.mount(intent, '#pay');
+    expect(adapter.mount.mock.calls[0][0]).toBe(dom.window.document.getElementById('pay'));
+    expect(await rejection(port.mount(intent, '#nope'))).toBeInstanceOf(ValidationError);
+  });
+});
+
+// ── more customer actions ────────────────────────────────────────────────────────────────────────
+
+describe('handleAction — other actions', () => {
+  it('just waits for an intent that needs no action', async () => {
+    const { port } = setup({ port: { pollIntervalMs: 5 } });
+    const intent = await port.createIntent(BOOKING, { method: 'upi' });
+    const processing = await port.confirm(intent.id, { vpa: 'asha@okbank' });
+    expect(processing.status).toBe('processing');
+    expect((await port.handleAction(processing)).status).toBe('succeeded');
+  });
+
+  it('polls an action that has no expiry, without a countdown', async () => {
+    const { t, port } = setup({ port: { pollIntervalMs: 5 }, gateway: null });
+    const intent = await port.createIntent(BOOKING, { method: 'wallet' });
+    await port.confirm(intent.id, { walletProvider: 'paytm' });
+    const done = await port.handleAction({
+      ...intent,
+      status: 'requires_action',
+      action: { type: 'poll' },
+    });
+    expect(done.status).toBe('succeeded');
+    expect(t.emitted('payment:actionRequired')[0].payload.action).toEqual({ type: 'poll' });
+  });
+
+  it('renders an HTML challenge with srcdoc and a QR image, and skips an unsafe deep link', async () => {
+    const { port } = setup({ port: { pollIntervalMs: 5 }, gateway: null });
+    const host = domHost();
+    const seen = [];
+    server.use(
+      msw.get(`${BASE}/v1/payments/:id`, () => {
+        seen.push(host.innerHTML);
+      })
+    );
+    const card = await port.createIntent(BOOKING, { method: 'card' });
+    const challenged = await port.confirm(card.id, { token: 'tok_ok' });
+    const html = '<form id="acs" method="post"></form>';
+    const paid = await port.handleAction(
+      { ...challenged, action: { type: 'iframe', html } },
+      { container: host }
+    );
+    expect(paid.status).toBe('succeeded');
+    const frame = new JSDOM(seen[0]).window.document.querySelector('iframe');
+    expect(frame.getAttribute('srcdoc')).toBe(html);
+    expect(frame.hasAttribute('src')).toBe(false);
+    expect(host.innerHTML).toBe('');
+
+    const upi = await port.createIntent('bkg_2002', { method: 'upi' });
+    const pending = await port.confirm(upi.id, { upiFlow: 'intent' });
+    seen.length = 0;
+    const qr = 'data:image/png;base64,iVBORw0KGgo=';
+    const done = await port.handleAction(
+      { ...pending, action: { ...pending.action, qr, deepLink: 'javascript:alert(1)' } },
+      { container: host }
+    );
+    expect(done.status).toBe('succeeded');
+    const box = new JSDOM(seen[0]).window.document.querySelector('.wf-payment-action--upi');
+    expect(box.querySelector('img.wf-payment-action__qr').getAttribute('src')).toBe(qr);
+    expect(box.hasAttribute('data-qr')).toBe(false);
+    expect(box.querySelector('a')).toBeNull();
+    expect(host.innerHTML).toBe('');
+  });
+
+  it('cannot display a challenge without a usable URL or markup, or without a document', async () => {
+    const { t, port, navigate } = setup({ port: { pollIntervalMs: 5 }, gateway: null });
+    const card = await port.createIntent(BOOKING, { method: 'card' });
+    const challenged = await port.confirm(card.id, { token: 'tok_ok' });
+    for (const action of [{ type: 'iframe' }, { type: 'iframe', url: 'javascript:alert(1)' }]) {
+      const err = await rejection(
+        port.handleAction({ ...challenged, action }, { container: domHost() })
+      );
+      expect(err).toBeInstanceOf(PaymentError);
+      expect(err.reason).toBe('requires_action');
+      expect(err.message).toMatch(/cannot be displayed/);
+    }
+    // A host that is not attached to any document: nothing is rendered, the SDK still watches.
+    const upi = await port.createIntent('bkg_2002', { method: 'upi' });
+    const pending = await port.confirm(upi.id, { upiFlow: 'intent' });
+    const container = { appendChild: vi.fn() };
+    expect((await port.handleAction(pending, { container })).status).toBe('succeeded');
+    expect(container.appendChild).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(t.store.get('payment.status')).toBe('succeeded');
+  });
+
+  it('rejects a native SDK step no adapter provides, and surfaces a crashing adapter', async () => {
+    const { t, port } = setup({ gateway: null });
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    const native = {
+      ...intent,
+      status: 'requires_action',
+      action: { type: 'native_sdk', params: { wallet: 'gpay' } },
+    };
+    const err = await rejection(port.handleAction(native));
+    expect(err).toBeInstanceOf(PaymentError);
+    expect(err.reason).toBe('requires_action');
+    expect(t.store.get('payment.error')).toBe(err);
+
+    const crashing = fakeGateway({
+      handleAction: vi.fn(async () => {
+        throw new Error('wallet SDK crashed');
+      }),
+    });
+    port.gateways.register(crashing);
+    const crashed = await rejection(port.handleAction(native));
+    expect(crashed).toBeInstanceOf(PaymentError);
+    expect(crashed.reason).toBe('gateway');
+    expect(crashed.message).toBe('wallet SDK crashed');
+    expect(crashing.handleAction).toHaveBeenCalledWith(native.action, null);
+    expect(types(t)).toEqual(['payment:intentCreated', 'payment:actionRequired', 'payment:failed']);
+  });
+
+  it('keeps polling when the gateway returns no proof, and follows a second action after one', async () => {
+    const quiet = setup({
+      gateway: fakeGateway({ handleAction: vi.fn(async () => ({ status: 'processing' })) }),
+      port: { pollIntervalMs: 5 },
+    });
+    const confirms = spy('post', '/v1/payments/:id/confirm');
+    const paid = await quiet.port.pay(BOOKING, { method: 'card', token: 'tok_ok' });
+    expect(paid.intent.status).toBe('succeeded');
+    expect(confirms).toHaveLength(1);
+
+    const twice = setup({ port: { pollIntervalMs: 5 } });
+    let proofs = 0;
+    server.use(
+      msw.post(`${BASE}/v1/payments/:id/confirm`, async ({ request, params }) => {
+        const body = await request.clone().json();
+        if (!body.gatewayPayload) return undefined;
+        proofs += 1;
+        if (proofs > 1) return undefined;
+        return HttpResponse.json({
+          data: {
+            id: params.id,
+            bookingId: BOOKING,
+            status: 'requires_action',
+            amount: { amount: '12750.00', currency: 'INR' },
+            method: { type: 'card', gateway: 'fake' },
+            action: { type: 'iframe', url: 'https://acs.example/step-2' },
+            createdAt: '2026-03-01T10:00:00Z',
+          },
+        });
+      })
+    );
+    const result = await twice.port.pay(BOOKING, { method: 'card', token: 'tok_ok' });
+    expect(result.intent.status).toBe('succeeded');
+    expect(twice.adapter.handleAction).toHaveBeenCalledTimes(2);
+    expect(twice.adapter.handleAction.mock.calls[1][0].url).toBe('https://acs.example/step-2');
+    expect(types(twice.t)).toEqual([
+      'payment:intentCreated',
+      'payment:actionRequired',
+      'payment:actionRequired',
+      'payment:succeeded',
+    ]);
+  });
+});
+
+// ── more failure paths ───────────────────────────────────────────────────────────────────────────
+
+describe('failure bookkeeping', () => {
+  it('records nothing for an aborted request and reports a decline of a non-current intent', async () => {
+    const { t, port } = setup();
+    const first = await port.createIntent(BOOKING, { method: 'card' });
+    const second = await port.createIntent('bkg_2002', { method: 'upi' });
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await rejection(
+      port.confirm(second.id, { vpa: 'asha@okbank' }, { signal: controller.signal })
+    );
+    expect(aborted).toBeInstanceOf(AbortError);
+    expect(t.store.get('payment.error')).toBeNull();
+
+    const declined = await rejection(port.confirm(first.id, { token: 'tok_declined' }));
+    expect(declined.reason).toBe('declined');
+    // The current intent (the UPI one) is untouched; the failure is still recorded and announced.
+    expect(port.intent()).toBe(second);
+    expect(port.status()).toBe('requires_confirmation');
+    expect(t.store.get('payment.error')).toBe(declined);
+    expect(t.emitted('payment:failed').map((e) => e.payload)).toMatchObject([
+      { intent: { id: first.id }, error: declined },
+    ]);
+  });
+
+  it('replays the failed intent when pay is called again: retry is the way to a new one', async () => {
+    const { t, port } = setup();
+    await rejection(port.pay(BOOKING, { method: 'card', token: 'tok_declined' }));
+    const creates = spy('post', '/v1/bookings/:id/payments');
+    const confirms = spy('post', '/v1/payments/:id/confirm');
+    const again = await rejection(port.pay(BOOKING, { method: 'card', token: 'tok_ok' }));
+    expect(again).toBeInstanceOf(PaymentError);
+    expect(again.reason).toBe('declined');
+    expect(creates).toHaveLength(1);
+    expect(confirms).toHaveLength(0);
+    expect(port.intent().id).toBe('pi_0001');
+    expect(t.store.get('payment.error')).toBe(again);
+  });
+
+  it('leaves the error of any failed pipeline step in the slice', async () => {
+    const { t, port } = setup();
+    const err = await rejection(port.pay('bkg_3003', { method: 'paypal' }));
+    expect(err).toBeInstanceOf(PaymentError);
+    expect(err.reason).toBe('method_unavailable');
+    expect(t.store.get('payment.error')).toBe(err);
+    expect(port.intent()).toBeNull();
+    expect(types(t)).toEqual([]);
+    expect(await rejection(port.pay(BOOKING, { method: 'cheque' }))).toBeInstanceOf(
+      ValidationError
+    );
+  });
+
+  it('retries even when the open intent cannot be cancelled', async () => {
+    const { entries, logger } = capture();
+    const { port } = setup({ deps: { logger } });
+    const first = await port.createIntent(BOOKING, { method: 'card' });
+    server.use(
+      msw.post(`${BASE}/v1/payments/:id/cancel`, () => problem(503, 'SERVICE_UNAVAILABLE'))
+    );
+    const result = await port.retry(BOOKING, { method: 'ota_wallet' });
+    expect(result.intent.status).toBe('succeeded');
+    expect(result.intent.id).not.toBe(first.id);
+    expect(entries).toEqual([
+      {
+        level: 'debug',
+        message: 'payments.retry: the previous intent could not be cancelled',
+        data: { intentId: first.id, error: expect.any(ApiError) },
+      },
+    ]);
+  });
+
+  it('uses the booking step of the attachment when neither ui nor options give one', async () => {
+    const onPaid = vi.fn(async (intent) => ({ id: intent.bookingId, status: 'confirmed' }));
+    const { port } = setup({ deps: { onPaid } });
+    const result = await port.pay(BOOKING, { method: 'ota_wallet' });
+    expect(result.booking).toEqual({ id: BOOKING, status: 'confirmed' });
+    expect(onPaid).toHaveBeenCalledWith(result.intent);
+  });
+});
+
+describe('resumeAfterRedirect — failures', () => {
+  const stuck = {
+    id: 'pi_5',
+    bookingId: BOOKING,
+    status: 'processing',
+    amount: { amount: '100.00', currency: 'INR' },
+    createdAt: '2026-03-01T10:00:00Z',
+  };
+
+  it('rejects when the intent cannot be fetched, and stays resumable', async () => {
+    const { t, port } = setup();
+    t.storage.set('payment.intent.id', 'pi_5');
+    server.use(msw.get(`${BASE}/v1/payments/pi_5`, () => problem(500, 'INTERNAL_ERROR')));
+    const err = await rejection(port.resumeAfterRedirect());
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(500);
+    expect(t.store.get('payment.error')).toBe(err);
+    expect(t.storage.get('payment.intent.id')).toBe('pi_5');
+  });
+
+  it('honours timeoutMs while the intent is still pending', async () => {
+    const { t, port } = setup();
+    t.storage.set('payment.intent.id', 'pi_5');
+    server.use(msw.get(`${BASE}/v1/payments/pi_5`, () => HttpResponse.json({ data: stuck })));
+    const err = await rejection(port.resumeAfterRedirect({ timeoutMs: 30 }));
+    expect(err).toBeInstanceOf(TimeoutError);
+    expect(err.timeoutMs).toBe(30);
+    expect(port.status()).toBe('processing');
+    expect(types(t)).toEqual(['payment:processing']);
+  });
+
+  it('falls back to polling when the adapter cannot process the return URL', async () => {
+    const { entries, logger } = capture();
+    const adapter = fakeGateway({
+      handleAction: vi.fn(async () => {
+        throw new Error('no such session');
+      }),
+    });
+    const { port } = setup({ gateway: adapter, port: { pollIntervalMs: 5 }, deps: { logger } });
+    const intent = await port.createIntent(BOOKING, { method: 'netbanking' });
+    const pending = await port.confirm(intent.id, { bankCode: 'HDFC' });
+    let first = true;
+    server.use(
+      msw.get(`${BASE}/v1/payments/:id`, () => {
+        if (!first) return undefined;
+        first = false;
+        return HttpResponse.json({ data: pending });
+      })
+    );
+    const resumed = await port.resumeAfterRedirect({ url: `${RETURN_URL}?txn=T9` });
+    expect(resumed.intent.status).toBe('succeeded');
+    expect(adapter.handleAction).toHaveBeenCalledTimes(1);
+    expect(adapter.handleAction.mock.calls[0][0].params.returnParams).toEqual({ txn: 'T9' });
+    expect(entries.map((e) => [e.level, e.message])).toEqual([
+      ['warn', 'payments: the gateway adapter could not process the return URL'],
+    ]);
+  });
+});
+
+// ── stand-alone attachments ──────────────────────────────────────────────────────────────────────
+
+describe('stand-alone and bare attachments', () => {
+  it('polls with the global timers and resumes from its in-memory storage', async () => {
+    server.use(...createHandlers());
+    const t = makeContext({ guest: true });
+    const p = createPayments({
+      http: t.http,
+      store: t.store,
+      events: t.events,
+      pollIntervalMs: 5,
+      navigate: vi.fn(),
+    });
+    cleanup.push(p);
+    const paid = await p.pay(
+      BOOKING,
+      { method: 'upi', upiFlow: 'intent' },
+      { onRedirect: () => false }
+    );
+    expect(paid.intent.status).toBe('succeeded');
+    const intent = await p.createIntent('bkg_2002', { method: 'netbanking' });
+    await p.confirm(intent.id, { bankCode: 'HDFC' });
+    const resumed = await p.resumeAfterRedirect({ url: '' });
+    expect(resumed.intent).toMatchObject({ id: intent.id, status: 'succeeded' });
+    expect(resumed.state.payment.intent.id).toBe(intent.id);
+    expect(await p.resumeAfterRedirect({ url: '' })).toBeNull();
+  });
+
+  it('accepts a bare http client (envelopes intact) and ignores answers that arrive after destroy', async () => {
+    const t = makeContext();
+    const pending = [];
+    const http = {
+      get: vi.fn(async () => ({
+        data: { data: [{ id: 'pm_1', type: 'card', available: true }], meta: { total: 1 } },
+      })),
+      post: vi.fn(() => new Promise((resolve) => pending.push(resolve))),
+      delete: vi.fn(async () => ({ data: null })),
+    };
+    const p = createPayments();
+    cleanup.push(p);
+    p.attach({ http, store: t.store, events: t.events });
+    expect(await p.methods(BOOKING)).toEqual([{ id: 'pm_1', type: 'card', available: true }]);
+    expect(http.get).toHaveBeenCalledWith(
+      `/v1/bookings/${BOOKING}/payment-methods`,
+      expect.objectContaining({ tag: 'payments' })
+    );
+    const creating = p.createIntent(BOOKING, { method: 'card' });
+    await pause(2);
+    expect(http.post.mock.calls[0][0]).toBe(`/v1/bookings/${BOOKING}/payments`);
+    expect(http.post.mock.calls[0][2].idempotencyKey).toMatch(/^payment-intent-/);
+    // The client has no abort(): destroy() still completes.
+    expect(() => p.destroy()).not.toThrow();
+    pending[0]({
+      data: { data: { id: 'pi_late', bookingId: BOOKING, status: 'requires_confirmation' } },
+    });
+    expect((await creating).id).toBe('pi_late');
+    // Nothing was written or announced once the port was gone.
+    expect(t.store.get('payment.intent')).toBeNull();
+    expect(t.emitted('payment:*')).toEqual([]);
+  });
+
+  it('lets a poll in flight finish before timing out, and aborts one on destroy', async () => {
+    const { port } = setup({ backend: { delayMs: 60 }, port: { pollIntervalMs: 5 } });
+    const intent = await port.createIntent(BOOKING, { method: 'upi' });
+    await port.confirm(intent.id, { vpa: 'timeout@upi' });
+    const started = Date.now();
+    const err = await rejection(port.waitForResult(intent.id, { timeoutMs: 20 }));
+    expect(err).toBeInstanceOf(TimeoutError);
+    // The deadline (20 ms) passed while the first poll (60 ms) was in flight: its answer was awaited.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(55);
+    expect(port.status()).toBe('processing');
+
+    const waiting = rejection(port.waitForResult(intent.id));
+    await pause(10);
+    port.destroy();
+    const aborted = await waiting;
+    expect(aborted).toBeInstanceOf(AbortError);
+    expect(aborted.reason).toBe('destroyed');
   });
 });
 

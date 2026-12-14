@@ -94,6 +94,8 @@ import { cardBrand as detectCardBrand, schemas, validate } from '../utils/valida
  * @property {{ debug?: Function, info?: Function, warn?: Function, error?: Function }} [logger]
  * @property {Partial<PaymentsTimers>} [timers]  Injectable timers.
  * @property {() => number} [now]  Clock in epoch ms (default `Date.now`).
+ * @property {OnPaid} [onPaid]  Booking step the composition root wires in (used when neither
+ *   `ui.onPaid` nor `createPayments({ onPaid })` is given), e.g. a lazy `booking.waitForTicketing`.
  */
 
 /**
@@ -605,17 +607,13 @@ function detachNode(node) {
 
 /**
  * Endpoint resolver used when `attach()` receives no `endpoints`: the documented default paths.
- * @returns {{ has: (key: string) => boolean, set: (key: string, template: string|{ method?: string, path: string }) => void, get: (key: string, params?: Record<string, unknown>) => string }}
+ * @returns {{ has: (key: string) => boolean, get: (key: string, params?: Record<string, unknown>) => string }}
  */
 function fallbackEndpoints() {
   /** @type {Map<string, string>} */
   const table = new Map(Object.entries(PATHS).map(([key, entry]) => [key, entry[1]]));
   return {
     has: (key) => table.has(key),
-    set: (key, template) => {
-      const path = typeof template === 'string' ? template : template && template.path;
-      if (str(path)) table.set(key, /** @type {string} */ (path));
-    },
     get: (key, params = {}) => {
       const template = table.get(key);
       if (!template) throw new ConfigError(`Unknown endpoint key '${key}'`, { details: { key } });
@@ -746,7 +744,7 @@ export function createPayments(options = {}) {
    * (pollers, countdowns, DOM clean‑ups). `null` while detached.
    * @type {null | {
    *   http: any, store: any, events: any, config: any, endpoints: any, storage: any, access: any,
-   *   logger: any, timers: PaymentsTimers, now: () => number,
+   *   logger: any, timers: PaymentsTimers, now: () => number, onPaid: OnPaid|null,
    *   waits: Map<string, { promise: Promise<PaymentIntent>, stop: (error: unknown) => void }>,
    *   cleanups: Set<() => void>, creating: Map<string, Promise<PaymentIntent>>,
    *   guards: Map<string, Function>, offs: Array<() => void>,
@@ -1620,10 +1618,10 @@ export function createPayments(options = {}) {
     const element = p.element;
     if (isObjectLike(element) && body.token === undefined && body.gatewayPayload === undefined) {
       const current = stateOf(at).intent;
-      const intent =
-        isPlainObject(current) && current.id === id
-          ? current
-          : await fetchIntent(at, id, 'payments.waitForResult', opts);
+      /** @type {PaymentIntent|null} */
+      let intent = isPlainObject(current) && current.id === id ? current : null;
+      // The gateway needs the whole intent (client secret, gateway name): fetch one that is not current.
+      if (!intent) intent = await fetchIntent(at, id, 'payments.waitForResult', opts);
       const adapter = adapterFor(intent, element);
       if (isFn(adapter.confirm)) {
         let result;
@@ -2128,14 +2126,14 @@ export function createPayments(options = {}) {
 
   /**
    * The booking step after a successful payment: `ui.onPaid`, else the port's `onPaid`, else the
-   * current booking of the store when it is the one that was paid.
+   * attachment's, else the current booking of the store when it is the one that was paid.
    * @param {NonNullable<typeof a>} at
    * @param {PaymentIntent} intent
    * @param {unknown} hook
    * @returns {Promise<Booking|null>}
    */
   async function bookingAfter(at, intent, hook) {
-    const fn = isFn(hook) ? hook : isFn(o.onPaid) ? o.onPaid : null;
+    const fn = isFn(hook) ? hook : isFn(o.onPaid) ? o.onPaid : at.onPaid;
     if (fn) return (await fn(intent)) ?? null;
     const booking = safe(() => at.store.get('booking.current'));
     return isPlainObject(booking) && booking.id === intent.bookingId
@@ -2630,6 +2628,7 @@ export function createPayments(options = {}) {
       logger: isObjectLike(deps.logger) ? deps.logger : null,
       timers: timersOf(deps.timers),
       now: isFn(deps.now) ? deps.now : () => Date.now(),
+      onPaid: isFn(deps.onPaid) ? deps.onPaid : null,
       waits: new Map(),
       cleanups: new Set(),
       creating: new Map(),
