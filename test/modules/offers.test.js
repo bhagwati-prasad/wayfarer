@@ -219,6 +219,21 @@ describe('modules/offers', () => {
       expect(requests(t)).toHaveLength(1);
     });
 
+    it('caps the offers it keeps, never dropping a selected one', async () => {
+      const { offers, session, state, t } = setup({ search: false });
+      const filler = Object.fromEntries(
+        Array.from({ length: 200 }, (_, i) => [`x:${i}`, { ...session.offers[0], id: `x:${i}` }])
+      );
+      t.store.set('offers', (s) => ({ ...s, byId: filler }));
+      offers.select('x:0');
+      await offers.get('s9:5');
+      const kept = Object.keys(state().byId);
+      expect(kept).toHaveLength(200);
+      expect(kept).toContain('x:0');
+      expect(kept).not.toContain('x:1');
+      expect(kept[kept.length - 1]).toBe('s9:5');
+    });
+
     it('works without a search slice', async () => {
       const { t, offers, state } = setup({ search: false });
       const offer = await offers.get('s4:2');
@@ -407,7 +422,8 @@ describe('modules/offers', () => {
       const { t, offers } = setup();
       const expired = await rejection(offers.reprice('s1:2', scenario('expired')));
       expect(expired).toBeInstanceOf(OfferExpiredError);
-      expect(expired.offerId).toBe('2');
+      expect(expired.offerId).toBe('s1:2');
+      expect(expired.problem.offerId).toBe('2');
       expect(t.emitted('offer:expired')).toHaveLength(1);
 
       const fault = await rejection(offers.reprice('s1:2', scenario('error')));
@@ -462,6 +478,21 @@ describe('modules/offers', () => {
       expect(state().repriceById['s1:10+13']).toMatchObject({ offer: combined, changed: false });
       expect(t.emitted('offer:priceChanged')).toHaveLength(0);
       expect(await offers.get('s1:10+13')).toBe(combined);
+    });
+
+    it('describes and upsells a combined offer part by part', async () => {
+      const { offers, state } = setup();
+      const combined = await offers.combine(['s1:10', 's1:13']);
+      const details = await offers.details(combined.id);
+      expect(Object.keys(details.amenitiesBySegment)).toEqual(['s1:10:2', 's1:13:11']);
+      expect(details.fareRules.summary).toEqual(combined.conditions);
+      expect(details.fareRules.penalties).toHaveLength(4);
+
+      // Both slice offers travel in the upsell body; these one-way fares have no families.
+      const calls = capture('post', UPSELL);
+      expect(await offers.brandedFares(combined.id)).toEqual([]);
+      expect(calls[0].body.data.flightOffers.map((f) => f.id)).toEqual(['10', '13']);
+      expect(state().fareFamiliesById[combined.id]).toEqual([]);
     });
 
     it('reprices a combined offer under the same id', async () => {

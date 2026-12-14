@@ -715,7 +715,8 @@ export function createOffersModule(ctx) {
       );
     }
     if (error instanceof OfferUnavailableError || error instanceof OfferExpiredError) {
-      if (error.offerId === undefined) error.offerId = offerId;
+      // The backend can only name the wire id it was sent; callers know the offer by its SDK id.
+      error.offerId = offerId;
       return announce(error, offerId);
     }
     if (
@@ -1038,9 +1039,10 @@ export function createOffersModule(ctx) {
     }
     const ids = offers.map((offer) => offer.id);
     offers.forEach((offer, i) => {
+      const path = `sliceOfferIds[${sliceOfferIds.indexOf(offer.id)}]`;
       if (isCombined(offer)) {
         issues.push({
-          path: `sliceOfferIds[${i}]`,
+          path,
           code: 'already_combined',
           message: 'a combined offer cannot be combined again',
         });
@@ -1048,7 +1050,7 @@ export function createOffersModule(ctx) {
       for (let k = 0; k < i; k++) {
         if (!combinable(offers[k], offer)) {
           issues.push({
-            path: `sliceOfferIds[${i}]`,
+            path,
             code: 'not_combinable',
             message: `cannot be combined with ${ids[k]}`,
             params: { with: ids[k] },

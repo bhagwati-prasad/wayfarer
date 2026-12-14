@@ -8,13 +8,14 @@
  * handlers of one backend. Behaviour:
  *
  * - **pricing** prices what was sent and echoes its ids, as Amadeus does. One offer flying the trip
- *   and fare of `pricing.json` (AI 865 / AI 864, same party) gets that fixture; any other offer comes back
- *   as sent with generic `fareRules`, `included` and `bookingRequirements` built for its own
- *   segments and travelers; an offer whose id ends with `-changed` answers
- *   `pricing-price-changed.json` (or, for another trip, the same offer 598.50 dearer per traveler
- *   with a 37200 warning); several offers are priced side by side (a combined pricing). `included`
- *   is limited to the sub‑resources named in `?include=` when the parameter is present
- *   (`strictInclude: true` also drops it when the parameter is absent).
+ *   of `pricing.json` on its fare (AI 865 / AI 864, ECO VALUE, same party) gets that fixture; any
+ *   other offer comes back as sent with generic `fareRules`, `included` and `bookingRequirements`
+ *   built for its own segments and travelers; an offer whose id ends with `-changed` answers
+ *   `pricing-price-changed.json` (or, when the fixture does not describe it, the same offer 598.50
+ *   dearer per traveler with a 37200 warning); several offers are priced side by side (a combined
+ *   pricing; offers that overlap in time answer 2668). `included` is limited to the sub‑resources
+ *   named in `?include=` when the parameter is present (`strictInclude: true` also drops it when
+ *   the parameter is absent).
  * - **upselling** answers `upsell.json` for the offer it describes (matched by flights and party,
  *   `meta.oneWayUpselledCombinations[].flightOfferId` echoing the id sent) and `400` / 39397 for any
  *   other offer: it has no branded fares.
@@ -32,7 +33,8 @@
  * `not_combinable` (2668) · `invalid` / id `…-invalid` (4926) · `sold_out` / id `…-soldout` (34651) ·
  * `expired` / id `…-expired` (410 `OFFER_EXPIRED`) · `changed` / id `…-changed` · `error` (500);
  * upsell `none` / id `…-noupsell` (39397) · `error`; availability `closed` (every flight
- * `NOT_AVAILABLE`) · `empty` · `error`; lookup ids ending `-missing` (404) or `-expired` (410).
+ * `NOT_AVAILABLE`) · `empty` · `error`; lookup `missing` / id `…-missing` (404) · `expired` / id
+ * `…-expired` (410). A pricing or upselling body without offers answers `400` / 32171.
  * Successes answer the Amadeus envelopes (`{ data, meta?, dictionaries, warnings?, included? }`) or
  * `{ data }` for the OTA‑defined routes; failures answer RFC 9457 `application/problem+json`
  * `{ type, title, status, detail, code, requestId }` with the Amadeus `errors[]` extension where an
