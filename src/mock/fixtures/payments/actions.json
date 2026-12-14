@@ -1,0 +1,31 @@
+{
+  "iframe": {
+    "type": "iframe",
+    "url": "https://api.ota.com/mock/3ds/challenge",
+    "expiresAt": "2026-03-01T10:10:00Z",
+    "params": { "gateway": "fake", "challenge": "3ds2" }
+  },
+  "redirect": {
+    "type": "redirect",
+    "url": "https://bank.example/netbanking/authorize",
+    "expiresAt": "2026-03-01T10:15:00Z",
+    "params": { "gateway": "fake" }
+  },
+  "upi_collect": {
+    "type": "upi_collect",
+    "expiresAt": "2026-03-01T10:05:00Z",
+    "params": { "gateway": "fake" }
+  },
+  "upi_intent": {
+    "type": "upi_intent",
+    "deepLink": "upi://pay?pa=wayfarer@okbank&pn=Wayfarer&cu=INR",
+    "qr": "upi://pay?pa=wayfarer@okbank&pn=Wayfarer&cu=INR",
+    "expiresAt": "2026-03-01T10:05:00Z",
+    "params": { "gateway": "fake" }
+  },
+  "otp": {
+    "type": "otp",
+    "expiresAt": "2026-03-01T10:03:00Z",
+    "params": { "gateway": "fake", "length": 6 }
+  }
+}

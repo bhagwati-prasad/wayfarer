@@ -1,0 +1,19 @@
+[
+  {
+    "id": "rf_0001",
+    "bookingId": "bkg_refunded",
+    "amount": { "amount": "8200.00", "currency": "INR" },
+    "method": "original",
+    "status": "processing",
+    "eta": "2026-03-08T00:00:00Z",
+    "updatedAt": "2026-03-01T12:00:00Z"
+  },
+  {
+    "id": "rf_0002",
+    "bookingId": "bkg_refunded",
+    "amount": { "amount": "500.00", "currency": "INR" },
+    "method": "wallet",
+    "status": "completed",
+    "updatedAt": "2026-03-01T12:05:00Z"
+  }
+]

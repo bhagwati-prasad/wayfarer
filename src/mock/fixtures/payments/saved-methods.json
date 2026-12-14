@@ -1,0 +1,28 @@
+[
+  {
+    "id": "sm_visa_4242",
+    "type": "card",
+    "brand": "visa",
+    "last4": "4242",
+    "expiry": "12/29",
+    "label": "Visa ending 4242",
+    "isDefault": true,
+    "gatewayToken": "tok_saved_visa"
+  },
+  {
+    "id": "sm_mc_4444",
+    "type": "card",
+    "brand": "mastercard",
+    "last4": "4444",
+    "expiry": "08/28",
+    "label": "Mastercard ending 4444",
+    "isDefault": false,
+    "gatewayToken": "tok_saved_mc"
+  },
+  {
+    "id": "sm_upi_asha",
+    "type": "upi",
+    "label": "asha@okbank",
+    "isDefault": false
+  }
+]

@@ -1,0 +1,12 @@
+{
+  "id": "pi_0001",
+  "bookingId": "bkg_1001",
+  "status": "requires_confirmation",
+  "amount": { "amount": "12750.00", "currency": "INR" },
+  "method": { "type": "card", "gateway": "fake" },
+  "clientSecret": "cs_pi_0001",
+  "splits": [],
+  "returnUrl": "https://www.ota.com/checkout/return",
+  "createdAt": "2026-03-01T10:00:00Z",
+  "expiresAt": "2026-03-01T10:30:00Z"
+}

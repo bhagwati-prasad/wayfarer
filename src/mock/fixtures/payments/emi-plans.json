@@ -1,0 +1,26 @@
+[
+  {
+    "id": "emi_hdfc_3",
+    "bank": "HDFC",
+    "months": 3,
+    "interestPct": 12,
+    "monthly": { "amount": "4291.67", "currency": "INR" },
+    "total": { "amount": "12875.00", "currency": "INR" }
+  },
+  {
+    "id": "emi_hdfc_6",
+    "bank": "HDFC",
+    "months": 6,
+    "interestPct": 13,
+    "monthly": { "amount": "2218.75", "currency": "INR" },
+    "total": { "amount": "13312.50", "currency": "INR" }
+  },
+  {
+    "id": "emi_icic_6",
+    "bank": "ICIC",
+    "months": 6,
+    "interestPct": 14,
+    "monthly": { "amount": "2229.17", "currency": "INR" },
+    "total": { "amount": "13375.00", "currency": "INR" }
+  }
+]

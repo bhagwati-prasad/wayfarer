@@ -1,0 +1,6 @@
+{
+  "type": "receipt",
+  "label": "Payment receipt",
+  "url": "https://api.ota.com/v1/bookings/bkg_1001/documents/receipt",
+  "available": true
+}

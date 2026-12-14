@@ -1,0 +1,6 @@
+{
+  "payable": { "amount": "12750.00", "currency": "INR" },
+  "fees": { "amount": "250.00", "currency": "INR" },
+  "credits": [],
+  "expiresAt": "2026-03-01T10:15:00Z"
+}
