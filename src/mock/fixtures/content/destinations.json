@@ -1,0 +1,103 @@
+[
+  {
+    "code": "DXB",
+    "name": "Dubai",
+    "country": "United Arab Emirates",
+    "countryCode": "AE",
+    "summary": "Desert skyline, beaches and year-round shopping four hours from most of India.",
+    "html": "<p>Dubai mixes record-breaking architecture with old souks along the Creek. Winter is the season for beaches and desert safaris; summer is for malls and indoor attractions.</p>",
+    "imageUrl": "https://cdn.ota.com/destinations/dxb.jpg",
+    "gallery": ["https://cdn.ota.com/destinations/dxb-1.jpg", "https://cdn.ota.com/destinations/dxb-2.jpg"],
+    "bestTimeToVisit": "November to March",
+    "currency": "AED",
+    "languages": ["Arabic", "English"],
+    "tz": "Asia/Dubai",
+    "highlights": [
+      { "title": "Burj Khalifa", "description": "The view from level 148 at sunset.", "imageUrl": "https://cdn.ota.com/destinations/dxb-burj.jpg" },
+      { "title": "Old Dubai", "description": "Abra rides and the spice souk in Deira." },
+      { "title": "Desert safari", "description": "Dune drives and dinner under the stars." }
+    ],
+    "climate": [
+      { "month": 1, "highC": 24, "lowC": 14, "rainMm": 11 },
+      { "month": 4, "highC": 33, "lowC": 21, "rainMm": 7 },
+      { "month": 7, "highC": 41, "lowC": 30, "rainMm": 0 },
+      { "month": 10, "highC": 35, "lowC": 23, "rainMm": 1 }
+    ],
+    "airports": ["DXB", "DWC"],
+    "tips": ["The metro red line links both terminals of DXB with downtown.", "Friday brunch needs a reservation."],
+    "updatedAt": "2026-08-18T00:00:00Z",
+    "i18n": {
+      "hi": {
+        "name": "दुबई",
+        "country": "संयुक्त अरब अमीरात",
+        "summary": "रेगिस्तानी स्काईलाइन, समुद्र तट और साल भर ख़रीदारी, भारत से लगभग चार घंटे दूर।"
+      }
+    }
+  },
+  {
+    "code": "GOI",
+    "name": "Goa",
+    "country": "India",
+    "countryCode": "IN",
+    "summary": "Beaches, Portuguese-era churches and seafood on India's west coast.",
+    "html": "<p>North Goa is busy and social; the south is quieter with long empty beaches. The monsoon turns the countryside deep green and prices drop sharply.</p>",
+    "imageUrl": "https://cdn.ota.com/destinations/goi.jpg",
+    "bestTimeToVisit": "November to February",
+    "currency": "INR",
+    "languages": ["Konkani", "English", "Hindi"],
+    "tz": "Asia/Kolkata",
+    "highlights": [
+      { "title": "Palolem beach", "description": "A sheltered crescent of sand in the south." },
+      { "title": "Old Goa", "description": "The Basilica of Bom Jesus and Se Cathedral." }
+    ],
+    "climate": [
+      { "month": 1, "highC": 32, "lowC": 20, "rainMm": 0 },
+      { "month": 7, "highC": 29, "lowC": 24, "rainMm": 995 }
+    ],
+    "airports": ["GOI", "GOX"],
+    "tips": ["Scooters are the easiest way to get around; carry your licence."],
+    "updatedAt": "2026-06-02T00:00:00Z",
+    "i18n": {
+      "hi": {
+        "name": "गोवा",
+        "country": "भारत",
+        "summary": "भारत के पश्चिमी तट पर समुद्र तट, पुर्तगाली दौर के गिरजाघर और सी-फ़ूड।"
+      }
+    }
+  },
+  {
+    "code": "SIN",
+    "name": "Singapore",
+    "country": "Singapore",
+    "countryCode": "SG",
+    "summary": "A garden city of hawker food, harbour views and easy stopovers.",
+    "html": "<p>Compact and efficient, Singapore is easy to cover in three days: Marina Bay, the heritage districts and Sentosa are all a short train ride apart.</p>",
+    "imageUrl": "https://cdn.ota.com/destinations/sin.jpg",
+    "bestTimeToVisit": "February to April",
+    "currency": "SGD",
+    "languages": ["English", "Mandarin", "Malay", "Tamil"],
+    "tz": "Asia/Singapore",
+    "highlights": [
+      { "title": "Gardens by the Bay", "description": "The Supertree light show every evening." },
+      { "title": "Hawker centres", "description": "Michelin-listed meals for a few dollars." }
+    ],
+    "airports": ["SIN"],
+    "tips": ["Tap a contactless card on buses and trains; no ticket needed."],
+    "updatedAt": "2026-07-25T00:00:00Z"
+  },
+  {
+    "code": "LON",
+    "name": "London",
+    "country": "United Kingdom",
+    "countryCode": "GB",
+    "summary": "Free museums, royal parks and a theatre scene second to none.",
+    "imageUrl": "https://cdn.ota.com/destinations/lon.jpg",
+    "bestTimeToVisit": "May to September",
+    "currency": "GBP",
+    "languages": ["English"],
+    "tz": "Europe/London",
+    "airports": ["LHR", "LGW", "STN", "LTN", "LCY"],
+    "tips": ["The Elizabeth line reaches central London from Heathrow in about 30 minutes."],
+    "updatedAt": "2026-04-11T00:00:00Z"
+  }
+]

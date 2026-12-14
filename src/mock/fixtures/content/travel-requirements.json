@@ -1,0 +1,125 @@
+{
+  "disclaimer": "Entry rules change at short notice. Check with the embassy or the airline before you travel.",
+  "source": "Wayfarer travel desk",
+  "updatedAt": "2026-11-30T00:00:00Z",
+  "airports": {
+    "DEL": "IN", "BOM": "IN", "BLR": "IN", "MAA": "IN", "HYD": "IN", "CCU": "IN", "GOI": "IN", "COK": "IN",
+    "DXB": "AE", "AUH": "AE", "DOH": "QA", "SIN": "SG", "BKK": "TH", "KUL": "MY",
+    "LHR": "GB", "LGW": "GB", "LON": "GB", "CDG": "FR", "PAR": "FR", "FRA": "DE",
+    "JFK": "US", "EWR": "US", "NYC": "US", "SFO": "US"
+  },
+  "domestic": {
+    "summary": "Domestic flight: no visa or passport needed.",
+    "documents": [
+      { "type": "photo_id", "title": "Government photo ID", "required": true, "description": "Any government-issued photo identity card for every adult; a birth certificate for infants." }
+    ]
+  },
+  "citizen": {
+    "summary": "You are a citizen of the destination country: no visa needed.",
+    "documents": [
+      { "type": "passport", "title": "Passport", "required": true, "description": "A valid passport of the destination country." }
+    ]
+  },
+  "countries": {
+    "AE": {
+      "name": "United Arab Emirates",
+      "visa": {
+        "default": { "type": "visa_required", "description": "A tourist visa must be obtained before departure." },
+        "IN": { "type": "e_visa", "maxStayDays": 30, "description": "Apply online at least four working days before departure. Holders of a valid US visa or green card get a visa on arrival.", "applyUrl": "https://www.ota.com/visa/ae" },
+        "GB": { "type": "visa_on_arrival", "maxStayDays": 30, "description": "A free visa is stamped on arrival." },
+        "US": { "type": "visa_on_arrival", "maxStayDays": 30, "description": "A free visa is stamped on arrival." },
+        "SG": { "type": "visa_on_arrival", "maxStayDays": 30, "description": "A free visa is stamped on arrival." }
+      },
+      "transit": {
+        "default": { "visaRequired": false, "description": "No visa for airside transit of up to 24 hours." }
+      },
+      "health": [
+        { "type": "insurance", "title": "Travel medical insurance", "required": false, "description": "Recommended; mandatory for some visa types." }
+      ],
+      "documents": [
+        { "type": "passport", "title": "Passport", "required": true, "minValidityMonths": 6, "description": "Machine-readable, valid for six months from arrival." },
+        { "type": "return_ticket", "title": "Return or onward ticket", "required": true }
+      ]
+    },
+    "SG": {
+      "name": "Singapore",
+      "visa": {
+        "default": { "type": "visa_required", "description": "A visa must be obtained through an authorised agent before departure." },
+        "IN": { "type": "e_visa", "maxStayDays": 30, "description": "An e-visa is issued through authorised agents in three to five working days.", "applyUrl": "https://www.ota.com/visa/sg" },
+        "GB": { "type": "not_required", "maxStayDays": 90 },
+        "US": { "type": "not_required", "maxStayDays": 90 },
+        "AE": { "type": "not_required", "maxStayDays": 30 }
+      },
+      "transit": {
+        "default": { "visaRequired": false, "description": "No visa when you stay airside." },
+        "IN": { "visaRequired": false, "description": "A 96-hour visa-free transit facility applies when you hold a valid visa for a third country." }
+      },
+      "health": [
+        { "type": "vaccination", "title": "Yellow fever vaccination", "required": false, "description": "Required only when arriving from a country with risk of yellow fever." },
+        { "type": "form", "title": "SG Arrival Card", "required": true, "description": "Submit the electronic arrival card within three days before arrival." }
+      ],
+      "documents": [
+        { "type": "passport", "title": "Passport", "required": true, "minValidityMonths": 6 },
+        { "type": "return_ticket", "title": "Return or onward ticket", "required": true }
+      ]
+    },
+    "GB": {
+      "name": "United Kingdom",
+      "visa": {
+        "default": { "type": "visa_required", "description": "A Standard Visitor visa must be obtained before departure." },
+        "IN": { "type": "visa_required", "maxStayDays": 180, "description": "Apply for a Standard Visitor visa at least three weeks before departure.", "applyUrl": "https://www.gov.uk/standard-visitor" },
+        "US": { "type": "e_visa", "maxStayDays": 180, "description": "An Electronic Travel Authorisation (ETA) is required." },
+        "AE": { "type": "e_visa", "maxStayDays": 180, "description": "An Electronic Travel Authorisation (ETA) is required." },
+        "SG": { "type": "e_visa", "maxStayDays": 180, "description": "An Electronic Travel Authorisation (ETA) is required." }
+      },
+      "transit": {
+        "default": { "visaRequired": false },
+        "IN": { "visaRequired": true, "description": "A Direct Airside Transit visa is required unless you hold a valid US, Canadian, Australian or Schengen visa." }
+      },
+      "health": [],
+      "documents": [
+        { "type": "passport", "title": "Passport", "required": true, "description": "Valid for the whole stay." }
+      ]
+    },
+    "TH": {
+      "name": "Thailand",
+      "visa": {
+        "default": { "type": "visa_on_arrival", "maxStayDays": 15 },
+        "IN": { "type": "not_required", "maxStayDays": 60, "description": "Visa exemption for tourism." },
+        "GB": { "type": "not_required", "maxStayDays": 60 },
+        "US": { "type": "not_required", "maxStayDays": 60 }
+      },
+      "transit": { "default": { "visaRequired": false } },
+      "health": [
+        { "type": "form", "title": "Thailand Digital Arrival Card", "required": true, "description": "Complete online within three days before arrival." }
+      ],
+      "documents": [
+        { "type": "passport", "title": "Passport", "required": true, "minValidityMonths": 6 },
+        { "type": "proof_of_funds", "title": "Proof of funds", "required": false, "description": "Immigration may ask for 10,000 THB per person." }
+      ]
+    },
+    "IN": {
+      "name": "India",
+      "visa": {
+        "default": { "type": "e_visa", "maxStayDays": 30, "description": "Apply for an e-Tourist visa at least four days before arrival.", "applyUrl": "https://indianvisaonline.gov.in/evisa" },
+        "AE": { "type": "visa_on_arrival", "maxStayDays": 60, "description": "Available at six airports for UAE nationals who held an Indian visa before." }
+      },
+      "transit": { "default": { "visaRequired": false, "description": "No visa when you stay airside for less than 24 hours." } },
+      "health": [
+        { "type": "vaccination", "title": "Yellow fever vaccination", "required": false, "description": "Required only when arriving from a country with risk of yellow fever." }
+      ],
+      "documents": [
+        { "type": "passport", "title": "Passport", "required": true, "minValidityMonths": 6, "description": "With two blank pages." }
+      ]
+    },
+    "QA": {
+      "name": "Qatar",
+      "visa": { "default": { "type": "visa_on_arrival", "maxStayDays": 30 } },
+      "transit": { "default": { "visaRequired": false, "description": "No visa for transit of up to 24 hours." } },
+      "health": [],
+      "documents": [
+        { "type": "passport", "title": "Passport", "required": true, "minValidityMonths": 6 }
+      ]
+    }
+  }
+}

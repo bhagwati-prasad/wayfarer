@@ -1,0 +1,84 @@
+[
+  {
+    "id": "faq_booking_confirm",
+    "question": "How do I know my booking is confirmed?",
+    "answer": "<p>You receive a confirmation email with your booking reference and e-ticket numbers as soon as the airline issues the tickets. You can also find the trip under <strong>My trips</strong>.</p>",
+    "category": "booking",
+    "tags": ["confirmation", "e-ticket", "email"],
+    "updatedAt": "2026-09-12T08:00:00Z",
+    "i18n": {
+      "hi": {
+        "question": "मुझे कैसे पता चलेगा कि मेरी बुकिंग कन्फ़र्म हो गई है?",
+        "answer": "<p>एयरलाइन के टिकट जारी करते ही आपको बुकिंग रेफ़रेंस और ई-टिकट नंबर के साथ एक ईमेल मिलता है। आप अपनी यात्रा <strong>मेरी यात्राएँ</strong> में भी देख सकते हैं।</p>"
+      }
+    }
+  },
+  {
+    "id": "faq_booking_name",
+    "question": "Can I correct a spelling mistake in a passenger name?",
+    "answer": "<p>Minor corrections (up to three characters) are usually free before check-in opens. Open the trip, choose <strong>Requests</strong> and then <strong>Name correction</strong>.</p>",
+    "category": "booking",
+    "tags": ["name", "correction", "passenger"],
+    "updatedAt": "2026-08-03T10:30:00Z"
+  },
+  {
+    "id": "faq_baggage_allowance",
+    "question": "How much baggage can I take?",
+    "answer": "<p>The allowance depends on the airline, the route and the fare you chose. It is shown on every flight card and on your e-ticket. Extra bags are cheaper when added before you reach the airport.</p>",
+    "category": "baggage",
+    "tags": ["baggage", "allowance", "cabin bag", "checked bag"],
+    "updatedAt": "2026-10-01T09:00:00Z",
+    "i18n": {
+      "hi": {
+        "question": "मैं कितना सामान ले जा सकता हूँ?",
+        "answer": "<p>सामान की सीमा एयरलाइन, रूट और चुने गए किराये पर निर्भर करती है। यह हर फ़्लाइट कार्ड और आपके ई-टिकट पर दिखाई जाती है।</p>"
+      }
+    }
+  },
+  {
+    "id": "faq_baggage_extra",
+    "question": "How do I add extra baggage after booking?",
+    "answer": "<p>Open the trip, choose <strong>Add-ons</strong> and pick the bags you need for each flight. Payment is taken at once and the new allowance appears on your e-ticket.</p>",
+    "category": "baggage",
+    "tags": ["baggage", "add-ons", "extra bag"],
+    "updatedAt": "2026-10-01T09:00:00Z"
+  },
+  {
+    "id": "faq_cancel_refund_time",
+    "question": "How long does a refund take?",
+    "answer": "<p>Once the airline approves the cancellation, refunds to cards take 5–7 working days and refunds to the wallet are instant. You can follow the status under <strong>My trips → Refunds</strong>.</p>",
+    "category": "cancellation",
+    "tags": ["refund", "cancellation", "timeline"],
+    "updatedAt": "2026-11-20T12:00:00Z",
+    "i18n": {
+      "hi": {
+        "question": "रिफ़ंड में कितना समय लगता है?",
+        "answer": "<p>एयरलाइन के रद्दीकरण स्वीकार करने के बाद कार्ड पर रिफ़ंड में 5–7 कार्य दिवस लगते हैं और वॉलेट में रिफ़ंड तुरंत मिलता है।</p>"
+      }
+    }
+  },
+  {
+    "id": "faq_cancel_fee",
+    "question": "What does it cost to cancel a flight?",
+    "answer": "<p>The fee is the airline's cancellation charge plus our service fee. Both are shown before you confirm the cancellation, together with the amount you get back.</p>",
+    "category": "cancellation",
+    "tags": ["cancellation", "fee", "charges"],
+    "updatedAt": "2026-11-20T12:00:00Z"
+  },
+  {
+    "id": "faq_payment_failed",
+    "question": "My payment failed but money was debited. What now?",
+    "answer": "<p>The amount is returned automatically by your bank within 3–5 working days. If the booking shows as <em>pending payment</em> you can retry from the trip page without searching again.</p>",
+    "category": "payment",
+    "tags": ["payment", "failed", "debited", "refund"],
+    "updatedAt": "2026-07-15T15:45:00Z"
+  },
+  {
+    "id": "faq_checkin_online",
+    "question": "When does online check-in open?",
+    "answer": "<p>Most airlines open web check-in 48 hours before departure and close it 60 minutes before. The trip page links straight to the airline's check-in when it is open.</p>",
+    "category": "check-in",
+    "tags": ["check-in", "web check-in", "boarding pass"],
+    "updatedAt": "2026-06-30T07:20:00Z"
+  }
+]

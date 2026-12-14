@@ -1,0 +1,46 @@
+[
+  {
+    "slug": "about-us",
+    "title": "About us",
+    "html": "<p>We are a team of travelers building the simplest way to book a flight. Since 2019 more than four million trips have started here.</p>",
+    "seo": {
+      "title": "About us | Wayfarer",
+      "description": "Who we are and why we build a simpler way to book flights.",
+      "canonicalUrl": "https://www.ota.com/about-us",
+      "imageUrl": "https://cdn.ota.com/pages/about.jpg"
+    },
+    "i18n": {
+      "hi": {
+        "title": "हमारे बारे में",
+        "html": "<p>हम यात्रियों की एक टीम हैं जो फ़्लाइट बुक करने का सबसे आसान तरीका बना रही है।</p>",
+        "seo": { "title": "हमारे बारे में | Wayfarer" }
+      }
+    }
+  },
+  {
+    "slug": "contact",
+    "title": "Contact us",
+    "html": "<p>Chat with us around the clock from the Help section, or call +91 80 4000 1234 between 06:00 and 23:00 IST.</p>",
+    "seo": {
+      "title": "Contact us | Wayfarer",
+      "description": "Reach our support team by chat or phone.",
+      "canonicalUrl": "https://www.ota.com/contact"
+    }
+  },
+  {
+    "slug": "baggage-guide",
+    "title": "Baggage guide",
+    "html": "<h2>Cabin bags</h2><p>One bag of up to 7 kg on most economy fares.</p><h2>Checked bags</h2><p>Allowances vary by airline and fare; check the flight card before you book.</p>",
+    "seo": {
+      "title": "Baggage guide | Wayfarer",
+      "description": "Cabin and checked baggage allowances explained.",
+      "canonicalUrl": "https://www.ota.com/baggage-guide"
+    }
+  },
+  {
+    "slug": "internal-preview",
+    "title": "Preview",
+    "html": "<p>Work in progress.</p>",
+    "seo": { "noindex": true }
+  }
+]

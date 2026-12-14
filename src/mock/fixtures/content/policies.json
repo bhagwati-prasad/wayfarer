@@ -1,0 +1,49 @@
+[
+  {
+    "key": "terms",
+    "version": "2026-09-01",
+    "title": "Terms of use",
+    "html": "<h2>1. Our service</h2><p>We act as an agent for the airlines whose flights you book through us. The contract of carriage is between you and the airline.</p><h2>2. Bookings</h2><p>A booking is confirmed once payment is received and the airline has issued the tickets.</p><h2>3. Liability</h2><p>We are liable for our own service, not for the operation of the flights.</p>",
+    "updatedAt": "2026-09-01T00:00:00Z",
+    "i18n": {
+      "hi": {
+        "title": "उपयोग की शर्तें",
+        "html": "<h2>1. हमारी सेवा</h2><p>हम उन एयरलाइनों के एजेंट के रूप में काम करते हैं जिनकी उड़ानें आप हमारे माध्यम से बुक करते हैं।</p><h2>2. बुकिंग</h2><p>भुगतान मिलने और एयरलाइन के टिकट जारी करने के बाद बुकिंग कन्फ़र्म होती है।</p>"
+      }
+    }
+  },
+  {
+    "key": "privacy",
+    "version": "2026-05-20",
+    "title": "Privacy policy",
+    "html": "<h2>What we collect</h2><p>Contact details, traveler details required by airlines and authorities, and payment references. Card numbers never reach our servers.</p><h2>Your rights</h2><p>You can export or delete your data at any time from your account.</p>",
+    "updatedAt": "2026-05-20T00:00:00Z",
+    "i18n": {
+      "hi": {
+        "title": "गोपनीयता नीति",
+        "html": "<h2>हम क्या एकत्र करते हैं</h2><p>संपर्क विवरण, एयरलाइनों और अधिकारियों द्वारा आवश्यक यात्री विवरण और भुगतान संदर्भ।</p>"
+      }
+    }
+  },
+  {
+    "key": "cancellation",
+    "version": "2026-03-10",
+    "title": "Cancellation policy",
+    "html": "<p>Cancellations follow the fare rules of the airline. Our service fee per passenger is shown before you confirm. Bookings cancelled within 24 hours of purchase are refunded in full when the departure is at least 7 days away.</p>",
+    "updatedAt": "2026-03-10T00:00:00Z"
+  },
+  {
+    "key": "refund",
+    "version": "2026-03-10",
+    "title": "Refund policy",
+    "html": "<p>Refunds are returned to the original payment method within 5–7 working days after the airline approves them, or instantly to your wallet when you choose so.</p>",
+    "updatedAt": "2026-03-10T00:00:00Z"
+  },
+  {
+    "key": "cookie",
+    "version": "2025-11-02",
+    "title": "Cookie policy",
+    "html": "<p>We use strictly necessary cookies to keep you signed in and, with your consent, analytics cookies to improve the site.</p>",
+    "updatedAt": "2025-11-02T00:00:00Z"
+  }
+]

@@ -1,0 +1,73 @@
+[
+  {
+    "id": "ofr_hdfc_cards",
+    "title": "10% off with HDFC Bank credit cards",
+    "description": "Instant discount on flights paid in full with an HDFC Bank credit card.",
+    "type": "bank",
+    "code": "HDFCFLY",
+    "issuer": "HDFC Bank",
+    "paymentMethods": ["card", "emi"],
+    "pages": ["home", "results", "checkout"],
+    "discount": { "percent": 10, "max": { "amount": "1500.00", "currency": "INR" } },
+    "minSpend": { "amount": "5000.00", "currency": "INR" },
+    "validUntil": "2099-12-31T23:59:59+05:30",
+    "terms": [
+      "Valid once per card per calendar month.",
+      "Applies to the base fare and taxes; ancillaries are excluded.",
+      "Not combinable with other bank offers."
+    ],
+    "termsUrl": "https://www.ota.com/offers/hdfc-cards",
+    "imageUrl": "https://cdn.ota.com/offers/hdfc.png",
+    "markets": ["IN"]
+  },
+  {
+    "id": "ofr_upi_cashback",
+    "title": "Flat ₹300 off on UPI payments",
+    "description": "Pay with any UPI app and save on domestic flights.",
+    "type": "bank",
+    "code": "UPI300",
+    "paymentMethods": ["upi"],
+    "pages": ["results", "checkout"],
+    "discount": { "amount": { "amount": "300.00", "currency": "INR" } },
+    "minSpend": { "amount": "3500.00", "currency": "INR" },
+    "terms": ["Valid on domestic one-way and return flights.", "One redemption per booking."],
+    "imageUrl": "https://cdn.ota.com/offers/upi.png",
+    "markets": ["IN"]
+  },
+  {
+    "id": "ofr_first_flight",
+    "title": "New here? 12% off your first flight",
+    "description": "Enter the code at checkout when you book while signed in.",
+    "type": "coupon",
+    "code": "FLYFIRST",
+    "pages": ["home"],
+    "discount": { "percent": 12, "max": { "amount": "1200.00", "currency": "INR" } },
+    "terms": ["For customers who have not booked before.", "Valid on the first booking only."],
+    "termsUrl": "https://www.ota.com/offers/flyfirst"
+  },
+  {
+    "id": "ofr_wallet_topup",
+    "title": "Pay with your wallet, earn double points",
+    "description": "Loyalty points are doubled on every booking paid from the wallet balance.",
+    "type": "wallet",
+    "issuer": "Wayfarer Wallet",
+    "paymentMethods": ["wallet"],
+    "pages": ["checkout"],
+    "terms": ["Points are credited after the trip is completed."]
+  },
+  {
+    "id": "ofr_axis_2026",
+    "title": "Axis Bank spring offer",
+    "description": "8% off international flights with Axis Bank debit cards.",
+    "type": "bank",
+    "code": "AXISSPRING",
+    "issuer": "Axis Bank",
+    "paymentMethods": ["card"],
+    "pages": ["home", "checkout"],
+    "discount": { "percent": 8, "max": { "amount": "2000.00", "currency": "INR" } },
+    "validFrom": "2026-02-01T00:00:00+05:30",
+    "validUntil": "2026-03-31T23:59:59+05:30",
+    "terms": ["Valid on international itineraries only."],
+    "markets": ["IN"]
+  }
+]

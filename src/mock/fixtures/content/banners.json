@@ -1,0 +1,104 @@
+[
+  {
+    "id": "bnr_home_monsoon",
+    "slot": "home_hero",
+    "title": "Monsoon getaways from ₹2,999",
+    "subtitle": "Book by Sunday and fly until the end of September",
+    "imageUrl": "https://cdn.ota.com/banners/home-monsoon.jpg",
+    "imageAlt": "Backwaters under a cloudy sky",
+    "cta": { "label": "See deals", "url": "/deals?theme=monsoon" },
+    "theme": "dark",
+    "priority": 1,
+    "markets": ["IN"],
+    "i18n": {
+      "hi": {
+        "title": "मानसून की छुट्टियाँ ₹2,999 से",
+        "subtitle": "रविवार तक बुक करें और सितंबर के अंत तक उड़ान भरें",
+        "imageAlt": "बादलों से घिरे आसमान के नीचे बैकवाटर",
+        "cta": { "label": "ऑफ़र देखें" }
+      }
+    }
+  },
+  {
+    "id": "bnr_home_app",
+    "slot": "home_hero",
+    "title": "Get the app, save 5% on your first booking",
+    "subtitle": "Boarding passes, live flight status and offline trips",
+    "imageUrl": "https://cdn.ota.com/banners/home-app.jpg",
+    "imageAlt": "A phone showing a boarding pass",
+    "cta": { "label": "Download", "url": "/app" },
+    "theme": "light",
+    "priority": 2,
+    "i18n": {
+      "hi": {
+        "title": "ऐप डाउनलोड करें, पहली बुकिंग पर 5% बचाएँ",
+        "subtitle": "बोर्डिंग पास, लाइव फ़्लाइट स्टेटस और ऑफ़लाइन यात्राएँ",
+        "cta": { "label": "डाउनलोड करें" }
+      }
+    }
+  },
+  {
+    "id": "bnr_home_gulf",
+    "slot": "home_hero",
+    "title": "Weekend in Muscat from AED 399",
+    "subtitle": "Non-stop flights every day",
+    "imageUrl": "https://cdn.ota.com/banners/home-muscat.jpg",
+    "imageAlt": "The Muscat corniche at sunset",
+    "cta": { "label": "Explore", "url": "/deals?to=MCT" },
+    "theme": "dark",
+    "priority": 1,
+    "markets": ["AE"]
+  },
+  {
+    "id": "bnr_home_summer_2026",
+    "slot": "home_hero",
+    "title": "Summer sale: up to 20% off international fares",
+    "imageUrl": "https://cdn.ota.com/banners/home-summer-2026.jpg",
+    "imageAlt": "A beach umbrella",
+    "cta": { "label": "Shop the sale", "url": "/deals?theme=sale" },
+    "theme": "light",
+    "priority": 0,
+    "startsAt": "2026-04-01T00:00:00Z",
+    "endsAt": "2026-06-30T23:59:59Z"
+  },
+  {
+    "id": "bnr_results_alerts",
+    "slot": "results_sidebar",
+    "title": "Not ready to book?",
+    "subtitle": "Track this route and we will tell you when the price drops",
+    "cta": { "label": "Create a price alert", "url": "#price-alert" },
+    "theme": "light",
+    "priority": 1,
+    "i18n": {
+      "hi": {
+        "title": "अभी बुक नहीं करना चाहते?",
+        "subtitle": "इस रूट को ट्रैक करें, कीमत घटते ही हम आपको बताएँगे",
+        "cta": { "label": "प्राइस अलर्ट बनाएँ" }
+      }
+    }
+  },
+  {
+    "id": "bnr_results_flex",
+    "slot": "results_sidebar",
+    "title": "Flexible dates can save up to 30%",
+    "cta": { "label": "Open the fare calendar", "url": "#calendar" },
+    "theme": "light",
+    "priority": 2
+  },
+  {
+    "id": "bnr_checkout_protect",
+    "slot": "checkout",
+    "title": "Free cancellation within 24 hours",
+    "subtitle": "Change of plans? Cancel for a full refund until tomorrow",
+    "imageUrl": "https://cdn.ota.com/banners/checkout-protect.png",
+    "imageAlt": "A shield icon",
+    "theme": "light",
+    "priority": 1,
+    "i18n": {
+      "hi": {
+        "title": "24 घंटे के भीतर मुफ़्त रद्दीकरण",
+        "subtitle": "योजना बदल गई? कल तक रद्द करें और पूरा रिफ़ंड पाएँ"
+      }
+    }
+  }
+]

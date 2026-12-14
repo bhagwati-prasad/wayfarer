@@ -1,0 +1,55 @@
+[
+  {
+    "code": "DEL",
+    "terminals": [
+      { "code": "T1", "name": "Terminal 1", "airlines": ["6E", "SG"], "facilities": ["Food court", "Prayer room", "Baby care room"] },
+      { "code": "T2", "name": "Terminal 2", "airlines": ["6E"], "facilities": ["Food court", "ATM"] },
+      { "code": "T3", "name": "Terminal 3", "airlines": ["AI", "UK", "EK", "BA", "SQ"], "facilities": ["Sleeping pods", "Spa", "Showers", "Duty free", "Transit hotel"] }
+    ],
+    "transfers": [
+      { "type": "metro", "name": "Airport Express Line", "description": "From Terminal 3 to New Delhi station every 10 minutes.", "durationMinutes": 21, "price": { "amount": "60.00", "currency": "INR" }, "url": "https://www.delhimetrorail.com" },
+      { "type": "shuttle", "name": "Inter-terminal shuttle", "description": "Free coach between T1, T2 and T3 every 20 minutes; keep your boarding pass ready.", "durationMinutes": 20, "price": { "amount": "0.00", "currency": "INR" } },
+      { "type": "taxi", "name": "Prepaid taxi", "description": "Booths in the arrivals hall of every terminal.", "durationMinutes": 45, "price": { "amount": "550.00", "currency": "INR" } }
+    ],
+    "lounges": [
+      { "name": "Encalm Lounge", "terminal": "T3", "location": "International departures, level 4", "access": ["Priority Pass", "Eligible credit cards", "Paid entry"], "hours": "24 hours", "amenities": ["Showers", "Buffet", "Bar", "Wi-Fi"] },
+      { "name": "Encalm Lounge", "terminal": "T1", "location": "Domestic departures, after security", "access": ["Eligible credit cards", "Paid entry"], "hours": "04:00–23:00", "amenities": ["Buffet", "Wi-Fi"] }
+    ],
+    "tips": [
+      "Allow 90 minutes to change between Terminal 1 and Terminal 3.",
+      "DigiYatra gates are usually the fastest way through security on domestic flights."
+    ]
+  },
+  {
+    "code": "BOM",
+    "terminals": [
+      { "code": "T1", "name": "Terminal 1", "airlines": ["6E", "SG"], "facilities": ["Food court", "ATM"] },
+      { "code": "T2", "name": "Terminal 2", "airlines": ["AI", "UK", "EK", "SQ", "BA"], "facilities": ["Museum walk", "Day hotel", "Showers", "Duty free"] }
+    ],
+    "transfers": [
+      { "type": "metro", "name": "Metro Line 3 (Aqua)", "description": "Stations at both terminals.", "durationMinutes": 35, "price": { "amount": "50.00", "currency": "INR" } },
+      { "type": "taxi", "name": "Prepaid taxi", "durationMinutes": 60, "price": { "amount": "700.00", "currency": "INR" } }
+    ],
+    "lounges": [
+      { "name": "Adani Lounge", "terminal": "T2", "location": "International departures, level 3", "access": ["Priority Pass", "Paid entry"], "hours": "24 hours", "amenities": ["Showers", "Buffet", "Wi-Fi"] }
+    ],
+    "tips": ["The terminals are 4 km apart by road; there is no airside connection."]
+  },
+  {
+    "code": "DXB",
+    "terminals": [
+      { "code": "T1", "name": "Terminal 1", "airlines": ["AI", "BA", "SQ"], "facilities": ["Duty free", "Prayer rooms", "Sleep lounges"] },
+      { "code": "T2", "name": "Terminal 2", "airlines": ["FZ", "6E"], "facilities": ["Duty free", "Food court"] },
+      { "code": "T3", "name": "Terminal 3", "airlines": ["EK"], "facilities": ["Zen gardens", "Pool and gym", "Duty free", "Transit hotel"] }
+    ],
+    "transfers": [
+      { "type": "metro", "name": "Dubai Metro Red Line", "description": "Stations at Terminals 1 and 3; no service after midnight on weekdays.", "durationMinutes": 25, "price": { "amount": "8.00", "currency": "AED" }, "url": "https://www.rta.ae" },
+      { "type": "taxi", "name": "Airport taxi", "description": "Metered, with a 25 AED airport flag fall.", "durationMinutes": 20, "price": { "amount": "60.00", "currency": "AED" } }
+    ],
+    "lounges": [
+      { "name": "Marhaba Lounge", "terminal": "T3", "location": "Concourse B, near gate B26", "access": ["Priority Pass", "Paid entry"], "hours": "24 hours", "amenities": ["Showers", "Buffet", "Wi-Fi"] },
+      { "name": "Ahlan Business Class Lounge", "terminal": "T1", "location": "Concourse D", "access": ["Priority Pass", "Paid entry"], "hours": "24 hours", "amenities": ["Buffet", "Bar", "Wi-Fi"] }
+    ],
+    "tips": ["Terminal 2 is on the other side of the airfield: allow two hours to connect from Terminal 3."]
+  }
+]

@@ -1,0 +1,92 @@
+[
+  {
+    "code": "AI",
+    "baggage": {
+      "summary": "Economy: 7 kg cabin bag and 15–25 kg checked on domestic flights; 2 pieces of 23 kg on most international fares.",
+      "html": "<ul><li>Cabin: one bag up to 7 kg (55 × 35 × 25 cm) plus a personal item.</li><li>Domestic checked: 15 kg (Value), 20 kg (Classic), 25 kg (Flex).</li><li>International checked: piece concept on flights to North America, weight concept elsewhere.</li></ul>",
+      "url": "https://www.airindia.com/in/en/travel-information/baggage-guidelines.html"
+    },
+    "checkIn": {
+      "summary": "Web check-in opens 48 hours and closes 2 hours before departure; counters close 60 minutes before (75 on international flights).",
+      "url": "https://www.airindia.com/in/en/manage/web-checkin.html"
+    },
+    "infants": {
+      "summary": "One infant under 2 years per adult, on the lap; 10 kg checked allowance and one collapsible stroller."
+    },
+    "pets": {
+      "summary": "Small dogs and cats up to 10 kg (with carrier) in the cabin on domestic flights; others travel as checked baggage or cargo.",
+      "url": "https://www.airindia.com/in/en/travel-information/carriage-of-pets.html"
+    },
+    "specialAssistance": {
+      "summary": "Wheelchairs and assistance are free; request at least 48 hours before departure.",
+      "html": "<p>Request wheelchair, meet-and-assist or medical clearance through the trip page or the airline's call centre.</p>"
+    },
+    "contact": {
+      "phone": "+91 116 932 9333",
+      "email": "contactus@airindia.com",
+      "url": "https://www.airindia.com/in/en/contact-us.html",
+      "hours": "24 hours"
+    },
+    "i18n": {
+      "hi": {
+        "infants": { "summary": "प्रति वयस्क 2 वर्ष से कम आयु का एक शिशु, गोद में; 10 किलो चेक-इन सामान और एक फ़ोल्ड होने वाली स्ट्रोलर।" }
+      }
+    }
+  },
+  {
+    "code": "6E",
+    "baggage": {
+      "summary": "One 7 kg cabin bag and 15 kg checked on domestic flights; 20–30 kg on international routes.",
+      "url": "https://www.goindigo.in/baggage.html"
+    },
+    "checkIn": {
+      "summary": "Web check-in opens 48 hours and closes 60 minutes before departure; counters close 60 minutes before (75 international)."
+    },
+    "infants": {
+      "summary": "Infants from 7 days to 2 years travel on the lap for a fixed fee; no checked allowance, 7 kg cabin bag."
+    },
+    "pets": { "summary": "Pets are not accepted, except service dogs." },
+    "specialAssistance": {
+      "summary": "Free wheelchair assistance when requested 48 hours before departure."
+    },
+    "contact": {
+      "phone": "+91 124 617 3838",
+      "url": "https://www.goindigo.in/contact-us.html",
+      "hours": "24 hours"
+    }
+  },
+  {
+    "code": "EK",
+    "baggage": {
+      "summary": "Economy: 7 kg cabin bag; 20–35 kg checked depending on the fare (Special to Flex Plus). Two pieces to the Americas.",
+      "url": "https://www.emirates.com/in/english/before-you-fly/baggage/"
+    },
+    "checkIn": {
+      "summary": "Online check-in opens 48 hours and closes 90 minutes before departure; counters close 60 minutes before."
+    },
+    "infants": {
+      "summary": "10 kg checked allowance, a carry-cot or stroller, and bassinets on request for infants up to 11 kg."
+    },
+    "pets": { "summary": "Animals travel as checked baggage or cargo; falcons are allowed in the cabin on some routes." },
+    "specialAssistance": {
+      "summary": "Request assistance at least 48 hours before departure; medical forms may be required."
+    },
+    "contact": {
+      "phone": "+971 600 555 555",
+      "url": "https://www.emirates.com/in/english/help/",
+      "hours": "24 hours"
+    }
+  },
+  {
+    "code": "SQ",
+    "baggage": {
+      "summary": "Economy: 7 kg cabin bag; 25–35 kg checked depending on the fare (Lite to Flexi).",
+      "url": "https://www.singaporeair.com/en_UK/in/travel-info/baggage/"
+    },
+    "checkIn": {
+      "summary": "Online check-in opens 48 hours and closes 90 minutes before departure."
+    },
+    "infants": { "summary": "10 kg checked allowance and a stroller; bassinets for infants up to 14 kg." },
+    "contact": { "phone": "+91 22 6272 3333", "url": "https://www.singaporeair.com/en_UK/in/contact-us/" }
+  }
+]

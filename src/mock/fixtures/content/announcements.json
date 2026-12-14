@@ -1,0 +1,51 @@
+[
+  {
+    "id": "ann_del_fog",
+    "severity": "warning",
+    "category": "weather",
+    "title": "Fog delays in Delhi",
+    "message": "Dense morning fog is delaying departures from Delhi. Check your flight status before leaving for the airport.",
+    "url": "https://www.ota.com/help/flight-status",
+    "airports": ["DEL"],
+    "dismissible": true,
+    "markets": ["IN"],
+    "i18n": {
+      "hi": {
+        "title": "दिल्ली में कोहरे से देरी",
+        "message": "सुबह के घने कोहरे के कारण दिल्ली से उड़ानों में देरी हो रही है। हवाई अड्डे के लिए निकलने से पहले अपनी फ़्लाइट का स्टेटस जाँच लें।"
+      }
+    }
+  },
+  {
+    "id": "ann_fr_strike",
+    "severity": "critical",
+    "category": "strike",
+    "title": "Air traffic control strike in France",
+    "message": "Flights to, from and over France may be cancelled on the strike days. Affected bookings can be changed free of charge.",
+    "airports": ["CDG", "ORY"],
+    "airlines": ["AF"],
+    "dismissible": false,
+    "startsAt": "2026-01-01T00:00:00Z",
+    "endsAt": "2099-12-31T23:59:59Z"
+  },
+  {
+    "id": "ann_maintenance",
+    "severity": "info",
+    "category": "maintenance",
+    "title": "Scheduled maintenance",
+    "message": "Payments by net banking are unavailable on Sunday between 02:00 and 04:00 IST.",
+    "dismissible": true,
+    "markets": ["IN"]
+  },
+  {
+    "id": "ann_cyclone_2026",
+    "severity": "warning",
+    "category": "weather",
+    "title": "Cyclone warning on the east coast",
+    "message": "Flights to Chennai and Kolkata may be disrupted.",
+    "airports": ["MAA", "CCU"],
+    "startsAt": "2026-05-20T00:00:00Z",
+    "endsAt": "2026-05-24T23:59:59Z",
+    "markets": ["IN"]
+  }
+]
