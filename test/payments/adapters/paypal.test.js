@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { paypalAdapter } from '../../../src/payments/adapters/paypal.js';
 import {
   ConfigError,
+  ConflictError,
   NetworkError,
   PaymentError,
   UnsupportedError,
@@ -64,6 +65,7 @@ afterEach(() => {
   container.remove();
   for (const el of scripts()) el.remove();
   delete globalThis.paypal;
+  delete globalThis.paypal_GBP;
 });
 
 describe('payments/adapters/paypal.js factory', () => {
@@ -119,16 +121,113 @@ describe('payments/adapters/paypal.js load', () => {
     expect(scripts()).toHaveLength(1);
   });
 
-  it('sends only client-id and currency by default', async () => {
+  it('by default sends client-id and currency, and enables Pay Later and Venmo for eligible payers', async () => {
     const adapter = paypalAdapter({ clientId: 'cid_123', currency: 'USD' });
+    const loading = adapter.load();
+    expect(scripts()[0].getAttribute('src')).toBe(
+      'https://www.paypal.com/sdk/js?client-id=cid_123&currency=USD&enable-funding=paylater,venmo'
+    );
+    expect(scripts()[0].hasAttribute('data-csp-nonce')).toBe(false);
+    expect(scripts()[0].hasAttribute('data-namespace')).toBe(false);
+    globalThis.paypal = fakePaypal().paypal;
+    scripts()[0].dispatchEvent(new Event('load'));
+    await loading;
+  });
+
+  it('enables nothing extra when the host asks for the PayPal button only', async () => {
+    const adapter = paypalAdapter({
+      clientId: 'cid_123',
+      currency: 'USD',
+      fundingSources: 'paypal',
+    });
     const loading = adapter.load();
     expect(scripts()[0].getAttribute('src')).toBe(
       'https://www.paypal.com/sdk/js?client-id=cid_123&currency=USD'
     );
-    expect(scripts()[0].hasAttribute('data-csp-nonce')).toBe(false);
     globalThis.paypal = fakePaypal().paypal;
     scripts()[0].dispatchEvent(new Event('load'));
     await loading;
+  });
+
+  it('loads the SDK for the currency of the charge, not for the display currency hint', async () => {
+    // What payments.mount / load pass: the intent plus the customer's display currency.
+    const adapter = paypalAdapter({ clientId: 'cid_123', fundingSources: ['paypal'] });
+    const loading = adapter.load({
+      intent: intentOf({ amount: { amount: '10.00', currency: 'eur' } }),
+      currency: 'INR',
+    });
+    expect(scripts()[0].getAttribute('src')).toBe(
+      'https://www.paypal.com/sdk/js?client-id=cid_123&currency=EUR'
+    );
+    globalThis.paypal = fakePaypal().paypal;
+    scripts()[0].dispatchEvent(new Event('load'));
+    await loading;
+
+    // The adapter's own currency beats both; the hint only counts when nothing else is known.
+    delete globalThis.paypal;
+    for (const el of scripts()) el.remove();
+    const configured = paypalAdapter({
+      clientId: 'c2',
+      currency: 'usd',
+      fundingSources: ['paypal'],
+    });
+    const second = configured.load({ intent: intentOf(), currency: 'INR' }).catch((e) => e);
+    expect(scripts()[0].getAttribute('src')).toBe(
+      'https://www.paypal.com/sdk/js?client-id=c2&currency=USD'
+    );
+    scripts()[0].dispatchEvent(new Event('error'));
+    expect(await second).toBeInstanceOf(NetworkError);
+
+    const hinted = paypalAdapter({ clientId: 'c3', fundingSources: ['paypal'] });
+    const third = hinted.load({ currency: 'aud' }).catch((e) => e);
+    expect(scripts()[0].getAttribute('src')).toBe(
+      'https://www.paypal.com/sdk/js?client-id=c3&currency=AUD'
+    );
+    scripts()[0].dispatchEvent(new Event('error'));
+    expect(await third).toBeInstanceOf(NetworkError);
+  });
+
+  it('loads a second SDK under its own namespace for an intent in another currency', async () => {
+    const eur = fakePaypal();
+    const gbp = fakePaypal();
+    const adapter = paypalAdapter({
+      clientId: 'cid_123',
+      fundingSources: ['paypal'],
+      nonce: 'n-2',
+    });
+    const first = adapter.mount(container, { intent: intentOf() });
+    await tick();
+    expect(scripts()).toHaveLength(1);
+    globalThis.paypal = eur.paypal;
+    scripts()[0].dispatchEvent(new Event('load'));
+    await first;
+    expect(eur.paypal.Buttons).toHaveBeenCalledTimes(1);
+
+    // An SDK only accepts orders in the currency it was loaded for.
+    const second = adapter.mount(container, {
+      intent: intentOf({ id: 'int_2', amount: { amount: '80.00', currency: 'GBP' } }),
+    });
+    await tick();
+    expect(scripts()).toHaveLength(2);
+    expect(scripts()[1].getAttribute('src')).toBe(
+      'https://www.paypal.com/sdk/js?client-id=cid_123&currency=GBP'
+    );
+    expect(scripts()[1].getAttribute('data-namespace')).toBe('paypal_GBP');
+    expect(scripts()[1].getAttribute('data-csp-nonce')).toBe('n-2');
+    globalThis.paypal_GBP = gbp.paypal;
+    scripts()[1].dispatchEvent(new Event('load'));
+    await second;
+    expect(gbp.paypal.Buttons).toHaveBeenCalledTimes(1);
+    expect(eur.paypal.Buttons).toHaveBeenCalledTimes(1);
+
+    // Each currency is loaded once.
+    await adapter.mount(container, { intent: intentOf() });
+    await adapter.mount(container, {
+      intent: intentOf({ id: 'int_3', amount: { amount: '5.00', currency: 'gbp' } }),
+    });
+    expect(scripts()).toHaveLength(2);
+    expect(eur.paypal.Buttons).toHaveBeenCalledTimes(2);
+    expect(gbp.paypal.Buttons).toHaveBeenCalledTimes(2);
   });
 
   it('takes the currency from the intent being mounted when none is configured', async () => {
@@ -139,7 +238,7 @@ describe('payments/adapters/paypal.js load', () => {
     });
     await tick();
     expect(scripts()[0].getAttribute('src')).toBe(
-      'https://www.paypal.com/sdk/js?client-id=cid_123&currency=GBP'
+      'https://www.paypal.com/sdk/js?client-id=cid_123&currency=GBP&enable-funding=paylater,venmo'
     );
     globalThis.paypal = paypal;
     scripts()[0].dispatchEvent(new Event('load'));
@@ -155,7 +254,7 @@ describe('payments/adapters/paypal.js load', () => {
     });
     const first = custom.load().catch((e) => e);
     expect(scripts()[0].getAttribute('src')).toBe(
-      'https://www.sandbox.paypal.com/sdk/js?debug=true&client-id=cid_123&currency=USD'
+      'https://www.sandbox.paypal.com/sdk/js?debug=true&client-id=cid_123&currency=USD&enable-funding=paylater,venmo'
     );
     scripts()[0].dispatchEvent(new Event('error'));
     expect(await first).toBeInstanceOf(NetworkError);
@@ -166,6 +265,19 @@ describe('payments/adapters/paypal.js load', () => {
     expect(scripts()[0].getAttribute('src')).toBe(complete);
     scripts()[0].dispatchEvent(new Event('error'));
     expect(await second).toBeInstanceOf(NetworkError);
+
+    // A complete url is the one SDK there is, whatever currency an intent names.
+    const { paypal } = fakePaypal();
+    const loading = verbatim.load({ intent: intentOf() });
+    globalThis.paypal = paypal;
+    scripts()[0].dispatchEvent(new Event('load'));
+    await loading;
+    await verbatim.mount(container, {
+      intent: intentOf({ amount: { amount: '1.00', currency: 'GBP' } }),
+    });
+    expect(scripts()).toHaveLength(1);
+    expect(scripts()[0].getAttribute('src')).toBe(complete);
+    expect(paypal.Buttons).toHaveBeenCalledTimes(1);
   });
 
   it('retries after a failed load and never loads when the SDK is injected', async () => {
@@ -387,6 +499,25 @@ describe('payments/adapters/paypal.js createOrder', () => {
     await expect(options.createOrder({}, {})).resolves.toBe('ORDER-9');
   });
 
+  it('falls back to intent.clientSecret, the gateway handle a typed PaymentIntent carries', async () => {
+    // A PaymentIntent exactly as src/types.js types it: no gatewayOrderId, no action yet.
+    const intent = intentOf({ gatewayOrderId: undefined, clientSecret: 'ORDER-FROM-SECRET' });
+    const { options } = await callbacksOf({}, { intent });
+    await expect(options.createOrder({}, {})).resolves.toBe('ORDER-FROM-SECRET');
+
+    // Anything more explicit wins: the action (also snake_case), then the host's callback.
+    const explicit = intentOf({
+      gatewayOrderId: undefined,
+      clientSecret: 'cs_1',
+      action: { type: 'native_sdk', params: { order_id: 'ORDER-SNAKE' } },
+    });
+    const viaAction = await callbacksOf({}, { intent: explicit });
+    await expect(viaAction.options.createOrder({}, {})).resolves.toBe('ORDER-SNAKE');
+    const createOrder = vi.fn(async () => 'ORDER-CALLBACK');
+    const viaCallback = await callbacksOf({ createOrder }, { intent });
+    await expect(viaCallback.options.createOrder({}, {})).resolves.toBe('ORDER-CALLBACK');
+  });
+
   it('throws PaymentError{gateway} when no order id can be produced', async () => {
     const intent = intentOf({ gatewayOrderId: undefined });
     const { options } = await callbacksOf({ createOrder: async () => undefined }, { intent });
@@ -485,8 +616,71 @@ describe('payments/adapters/paypal.js confirm', () => {
 
   it('resolves a bare cancelled when PayPal gives no order id', async () => {
     const { adapter, el, options } = await mounted();
+    const pending = adapter.confirm(intentOf(), el);
     options.onCancel();
-    await expect(adapter.confirm(intentOf(), el)).resolves.toEqual({ status: 'cancelled' });
+    await expect(pending).resolves.toEqual({ status: 'cancelled' });
+  });
+
+  it('does not hand a cancel or an error nobody was waiting for to a later confirm', async () => {
+    const { adapter, el, options } = await mounted();
+    const onChange = vi.fn();
+    const onError = vi.fn();
+    el.on('change', onChange);
+    el.on('error', onError);
+    // The payer opened and closed the popup, then PayPal reported an error, before the host asked.
+    options.onCancel({ orderID: 'ORDER-1' });
+    options.onError(new Error('popup blocked'));
+    await tick();
+    expect(onChange).toHaveBeenCalledWith({ complete: false, cancelled: true });
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0]).toBeInstanceOf(PaymentError);
+
+    // The confirm that comes now is about the payer's next attempt, not about that stale outcome
+    // (which would make the port close a payment nobody gave up on).
+    const pending = adapter.confirm(intentOf(), el);
+    const settled = vi.fn();
+    pending.then(settled, settled);
+    await tick();
+    expect(settled).not.toHaveBeenCalled();
+
+    await options.createOrder({}, {});
+    await options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    await expect(pending).resolves.toEqual({
+      status: 'processing',
+      payload: { orderID: 'ORDER-1', payerID: 'PAYER-1' },
+    });
+  });
+
+  it('gives every waiting confirm the same outcome', async () => {
+    const { adapter, el, options } = await mounted();
+    const first = adapter.confirm(intentOf(), el);
+    const second = adapter.confirm(intentOf(), el);
+    options.onCancel({});
+    await expect(first).resolves.toEqual({ status: 'cancelled' });
+    await expect(second).resolves.toEqual({ status: 'cancelled' });
+  });
+
+  it('keeps an approval for the intent it was given for', async () => {
+    const { adapter, el, options } = await mounted();
+    await options.createOrder({}, {});
+    await options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    expect(el.isComplete()).toBe(true);
+
+    // Another intent on the same buttons needs an approval of its own order.
+    const other = intentOf({ id: 'int_2', gatewayOrderId: 'ORDER-2' });
+    const pending = adapter.confirm(other, el);
+    const settled = vi.fn();
+    pending.then(settled, settled);
+    await tick();
+    expect(settled).not.toHaveBeenCalled();
+    expect(el.isComplete()).toBe(false);
+
+    await expect(options.createOrder({}, {})).resolves.toBe('ORDER-2');
+    await options.onApprove({ orderID: 'ORDER-2', payerID: 'PAYER-1' });
+    await expect(pending).resolves.toEqual({
+      status: 'processing',
+      payload: { orderID: 'ORDER-2', payerID: 'PAYER-1' },
+    });
   });
 
   it('a new click supersedes a cancel nobody asked about', async () => {
@@ -529,25 +723,24 @@ describe('payments/adapters/paypal.js confirm', () => {
     });
   });
 
-  it('keeps an error PayPal reported before anyone waited, and passes SDK errors through', async () => {
-    // Nobody is waiting: the rejection is stored, not left unhandled.
-    const { adapter, el, options } = await mounted();
+  it('passes an SDK error PayPal hands back through unchanged', async () => {
+    // PayPal hands the error createOrder threw to onError: it reaches confirm() as it is.
+    const { adapter, el, options } = await mounted({ createOrder: async () => undefined });
+    const noOrder = intentOf({ gatewayOrderId: undefined });
+    const pending = adapter.confirm(noOrder, el);
+    const thrown = await options.createOrder({}, {}).catch((e) => e);
+    options.onError(thrown);
+    await expect(pending).rejects.toBe(thrown);
+    expect(thrown).toBeInstanceOf(PaymentError);
+
+    // Without an Error object the fallback message is used and the value kept as cause.
+    const next = adapter.confirm(noOrder, el);
     options.onError('popup blocked');
-    await tick();
-    const error = await adapter.confirm(intentOf(), el).catch((e) => e);
+    const error = await next.catch((e) => e);
     expect(error).toBeInstanceOf(PaymentError);
     expect(error.reason).toBe('gateway');
     expect(error.message).toBe('PayPal reported an error');
     expect(error.cause).toBe('popup blocked');
-
-    // PayPal hands the error createOrder threw to onError: it reaches confirm() unchanged.
-    const second = await mounted({ createOrder: async () => undefined });
-    const noOrder = intentOf({ gatewayOrderId: undefined });
-    const pending = second.adapter.confirm(noOrder, second.el);
-    const thrown = await second.options.createOrder({}, {}).catch((e) => e);
-    second.options.onError(thrown);
-    await expect(pending).rejects.toBe(thrown);
-    expect(thrown).toBeInstanceOf(PaymentError);
   });
 
   it('isolates a throwing listener and reports it to the error listeners', async () => {
@@ -578,6 +771,270 @@ describe('payments/adapters/paypal.js confirm', () => {
       expect(error).toBeInstanceOf(ValidationError);
       expect(error.issues[0].path).toBe('element');
     }
+  });
+});
+
+describe('payments/adapters/paypal.js onApprove → payments.confirm', () => {
+  /** The part of the payments port the adapter calls back; `confirm` settles when the test says so. */
+  function fakePort() {
+    const calls = [];
+    const payments = {
+      confirm: vi.fn(
+        (intentId, params) =>
+          new Promise((resolve, reject) => {
+            calls.push({ intentId, params, resolve, reject });
+          })
+      ),
+    };
+    return { payments, calls };
+  }
+
+  async function mountedWith(mountOptions = {}, adapterOptions = {}) {
+    const fake = fakePaypal();
+    const adapter = paypalAdapter({ clientId: 'cid', paypal: fake.paypal, ...adapterOptions });
+    const el = await adapter.mount(container, { intent: intentOf(), ...mountOptions });
+    return { ...fake, adapter, el, options: fake.paypal.Buttons.mock.calls[0][0] };
+  }
+
+  it('submits an approval nobody is waiting for through payments.confirm, exactly once', async () => {
+    const { payments, calls } = fakePort();
+    const { adapter, el, options } = await mountedWith({ payments });
+    const onChange = vi.fn();
+    const onError = vi.fn();
+    el.on('change', onChange);
+    el.on('error', onError);
+
+    // The payer clicks a button the host merely mounted.
+    await options.createOrder({}, {});
+    const approving = options.onApprove({
+      orderID: 'ORDER-1',
+      payerID: 'PAYER-1',
+      facilitatorAccessToken: 'A21AA-secret',
+    });
+    expect(payments.confirm).toHaveBeenCalledTimes(1);
+    expect(payments.confirm).toHaveBeenCalledWith('int_1', {
+      gatewayPayload: { orderID: 'ORDER-1', payerID: 'PAYER-1' },
+    });
+    expect(JSON.stringify(payments.confirm.mock.calls)).not.toContain('A21AA');
+    expect(el.isComplete()).toBe(true);
+    expect(onChange.mock.calls).toEqual([[{ complete: true }]]);
+
+    // PayPal keeps its button busy until the backend answered.
+    const done = vi.fn();
+    approving.then(done);
+    await tick();
+    expect(done).not.toHaveBeenCalled();
+
+    // While it is on its way, and once it went through, nothing may post it a second time.
+    const early = await adapter.confirm(intentOf(), el).catch((e) => e);
+    expect(early).toBeInstanceOf(ConflictError);
+    expect(early.code).toBe('PAYMENT_IN_PROGRESS');
+    expect(early.details).toEqual({
+      gateway: 'paypal',
+      intentId: 'int_1',
+      orderID: 'ORDER-1',
+      payerID: 'PAYER-1',
+    });
+    await options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+
+    calls[0].resolve({ id: 'int_1', status: 'succeeded' });
+    await expect(approving).resolves.toBeUndefined();
+    expect(onChange.mock.calls).toEqual([
+      [{ complete: true }],
+      [{ complete: true, submitted: true, status: 'succeeded' }],
+    ]);
+    await expect(adapter.confirm(intentOf(), el)).rejects.toBeInstanceOf(ConflictError);
+    await options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    expect(payments.confirm).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('leaves the approval to the payments.confirm that is waiting in confirm()', async () => {
+    const { payments } = fakePort();
+    const { adapter, el, options } = await mountedWith({ payments });
+    // payments.confirm(id, { element }) / payments.pay: the port posts what confirm() resolves with.
+    const pending = adapter.confirm(intentOf(), el);
+    await options.createOrder({}, {});
+    await options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    await expect(pending).resolves.toEqual({
+      status: 'processing',
+      payload: { orderID: 'ORDER-1', payerID: 'PAYER-1' },
+    });
+    expect(payments.confirm).not.toHaveBeenCalled();
+
+    // A retry of the port's own post gets the same approval; the payer approving the same order
+    // again changes nothing.
+    await options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    await expect(adapter.confirm(intentOf(), el)).resolves.toMatchObject({ status: 'processing' });
+    expect(payments.confirm).not.toHaveBeenCalled();
+  });
+
+  it('emits the error and keeps the approval confirmable when payments.confirm rejects', async () => {
+    const { payments, calls } = fakePort();
+    const { adapter, el, options } = await mountedWith({ payments });
+    const onError = vi.fn();
+    const onChange = vi.fn();
+    el.on('error', onError);
+    el.on('change', onChange);
+    const approving = options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    const offline = new NetworkError('Failed to fetch');
+    calls[0].reject(offline);
+    // onApprove itself never rejects (PayPal would report that as its own error).
+    await expect(approving).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(offline);
+    expect(onChange.mock.calls).toEqual([[{ complete: true }]]);
+
+    // Not submitted after all: the host can hand it to the port, which posts it.
+    await expect(adapter.confirm(intentOf(), el)).resolves.toEqual({
+      status: 'processing',
+      payload: { orderID: 'ORDER-1', payerID: 'PAYER-1' },
+    });
+    expect(payments.confirm).toHaveBeenCalledTimes(1);
+
+    // Whatever a port throws reaches the listeners as an SdkError.
+    const second = fakePort();
+    const other = await mountedWith({ payments: second.payments });
+    const errors = vi.fn();
+    other.el.on('error', errors);
+    const again = other.options.onApprove({ orderID: 'ORDER-1' });
+    second.calls[0].reject(new Error('boom'));
+    await again;
+    expect(errors.mock.calls[0][0]).toBeInstanceOf(PaymentError);
+    expect(errors.mock.calls[0][0].message).toBe('boom');
+  });
+
+  it('does not submit on its own with autoConfirm false, without a port or without an intent id', async () => {
+    const expected = { status: 'processing', payload: { orderID: 'ORDER-1', payerID: 'PAYER-1' } };
+    const approval = { orderID: 'ORDER-1', payerID: 'PAYER-1' };
+
+    const perMount = fakePort();
+    const a = await mountedWith({ payments: perMount.payments, autoConfirm: false });
+    await a.options.onApprove(approval);
+    expect(perMount.payments.confirm).not.toHaveBeenCalled();
+    await expect(a.adapter.confirm(intentOf(), a.el)).resolves.toEqual(expected);
+
+    const perAdapter = fakePort();
+    const b = await mountedWith({ payments: perAdapter.payments }, { autoConfirm: false });
+    await b.options.onApprove(approval);
+    expect(perAdapter.payments.confirm).not.toHaveBeenCalled();
+    // The mount option overrides the adapter's.
+    const c = await mountedWith(
+      { payments: perAdapter.payments, autoConfirm: true },
+      { autoConfirm: false }
+    );
+    c.options.onApprove(approval);
+    expect(perAdapter.payments.confirm).toHaveBeenCalledTimes(1);
+
+    // Used without the payments package: the approval waits for confirm().
+    const d = await mountedWith({ payments: { confirm: 'not a function' } });
+    await d.options.onApprove(approval);
+    await expect(d.adapter.confirm(intentOf(), d.el)).resolves.toEqual(expected);
+
+    const noId = fakePort();
+    const e = await mountedWith({ payments: noId.payments, intent: intentOf({ id: undefined }) });
+    await e.options.onApprove(approval);
+    expect(noId.payments.confirm).not.toHaveBeenCalled();
+  });
+
+  it('does not submit on its own for an intent the port is no longer working on', async () => {
+    const { payments } = fakePort();
+    let current = intentOf({ id: 'int_other' });
+    payments.intent = vi.fn(() => current);
+    const { adapter, el, options } = await mountedWith({ payments });
+    const onChange = vi.fn();
+    el.on('change', onChange);
+    // Buttons left over from int_1 while the host is paying another intent.
+    await options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    expect(payments.confirm).not.toHaveBeenCalled();
+    expect(onChange.mock.calls).toEqual([[{ complete: true }]]);
+    // The host can still decide to confirm it.
+    await expect(adapter.confirm(intentOf(), el)).resolves.toMatchObject({ status: 'processing' });
+
+    // The port's own intent, or a port without one, is submitted.
+    for (const now of [intentOf(), null]) {
+      current = now;
+      const fresh = await mountedWith({ payments });
+      fresh.options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    }
+    expect(payments.confirm).toHaveBeenCalledTimes(2);
+    payments.intent = () => {
+      throw new Error('detached');
+    };
+    const detached = await mountedWith({ payments });
+    detached.options.onApprove({ orderID: 'ORDER-1' });
+    expect(payments.confirm).toHaveBeenCalledTimes(3);
+  });
+
+  it('uses the port handed to load when mount gets none', async () => {
+    const { payments, calls } = fakePort();
+    const { paypal } = fakePaypal();
+    const adapter = paypalAdapter({ clientId: 'cid', paypal });
+    await adapter.load({ payments, intent: intentOf() });
+    const el = await adapter.mount(container, { intent: intentOf() });
+    const options = paypal.Buttons.mock.calls[0][0];
+    await options.createOrder({}, {});
+    const approving = options.onApprove({ orderID: 'ORDER-1' });
+    expect(payments.confirm).toHaveBeenCalledTimes(1);
+    expect(payments.confirm).toHaveBeenCalledWith('int_1', {
+      gatewayPayload: { orderID: 'ORDER-1' },
+    });
+    calls[0].resolve({ id: 'int_1', status: 'processing' });
+    await approving;
+    expect(el.isComplete()).toBe(true);
+  });
+
+  it('drops the approval of an order the host has moved on from', async () => {
+    const { payments } = fakePort();
+    const { adapter, el, options } = await mountedWith({ payments });
+    const onChange = vi.fn();
+    el.on('change', onChange);
+    // The popup is open for the order of int_1 …
+    await expect(options.createOrder({}, {})).resolves.toBe('ORDER-1');
+    // … when the host starts confirming another intent with the same buttons.
+    const pending = adapter.confirm(intentOf({ id: 'int_2', gatewayOrderId: 'ORDER-2' }), el);
+    const settled = vi.fn();
+    pending.then(settled, settled);
+    await options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    await tick();
+    // Neither handed to the confirm of int_2 nor submitted for int_1.
+    expect(settled).not.toHaveBeenCalled();
+    expect(payments.confirm).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(el.isComplete()).toBe(false);
+
+    await expect(options.createOrder({}, {})).resolves.toBe('ORDER-2');
+    await options.onApprove({ orderID: 'ORDER-2', payerID: 'PAYER-1' });
+    await expect(pending).resolves.toEqual({
+      status: 'processing',
+      payload: { orderID: 'ORDER-2', payerID: 'PAYER-1' },
+    });
+    expect(payments.confirm).not.toHaveBeenCalled();
+  });
+
+  it('submits nothing once the buttons were unmounted', async () => {
+    const { payments, calls } = fakePort();
+    const { adapter, el, options } = await mountedWith({ payments });
+    const onChange = vi.fn();
+    el.on('change', onChange);
+    adapter.unmount(el);
+    await options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' });
+    options.onError(new Error('late'));
+    expect(payments.confirm).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(el.isComplete()).toBe(false);
+
+    // Unmounted while the adapter's own submission is in flight: its outcome is not announced.
+    const second = await mountedWith({ payments });
+    const events = vi.fn();
+    second.el.on('change', events);
+    second.el.on('error', events);
+    const approving = second.options.onApprove({ orderID: 'ORDER-1' });
+    expect(events.mock.calls).toEqual([[{ complete: true }]]);
+    second.adapter.unmount(second.el);
+    calls[0].resolve({ id: 'int_1', status: 'succeeded' });
+    await approving;
+    expect(events).toHaveBeenCalledTimes(1);
   });
 });
 

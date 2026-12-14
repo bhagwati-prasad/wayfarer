@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { razorpayAdapter } from '../../../src/payments/adapters/razorpay.js';
 import {
   ConfigError,
+  ConflictError,
   NetworkError,
   PaymentError,
   UnsupportedError,
@@ -406,13 +407,20 @@ describe('payments/adapters/razorpay.js confirm', () => {
     const result = await pending;
     expect(Object.keys(result)).toEqual(['status', 'payload']);
     expect(Object.keys(result.payload).sort()).toEqual([
+      'code',
       'error',
+      'message',
       'razorpay_order_id',
       'razorpay_payment_id',
+      'reason',
     ]);
     expect(result.status).toBe('failed');
     expect(result.payload.razorpay_payment_id).toBe('pay_1');
     expect(result.payload.razorpay_order_id).toBe('order_9');
+    // What the payments port reads off a failed payload (it maps the code back to the reason).
+    expect(result.payload.code).toBe('PAYMENT_DECLINED');
+    expect(result.payload.reason).toBe('declined');
+    expect(result.payload.message).toBe('Your payment was declined by the bank.');
     const { error } = result.payload;
     expect(error).toBe(onError.mock.calls[0][0]);
     expect(error).toBeInstanceOf(PaymentError);
@@ -461,10 +469,17 @@ describe('payments/adapters/razorpay.js confirm', () => {
       instances[0].handlers['payment.failed'](failureOf(failure));
       instances[0].options.modal.ondismiss();
       const result = await pending;
-      expect(result.status).toBe('failed');
+      // An attempt the payer cancelled is a cancellation for the port, everything else a failure.
+      expect(result.status, JSON.stringify(failure)).toBe(
+        reason === 'cancelled' ? 'cancelled' : 'failed'
+      );
       expect(result.payload.error).toBeInstanceOf(PaymentError);
       expect(result.payload.error.reason, JSON.stringify(failure)).toBe(reason);
       expect(result.payload.error.retryable).toBe(reason !== 'fraud');
+      expect(result.payload.reason).toBe(reason);
+      expect(result.payload.code).toBe(result.payload.error.code);
+      expect(result.payload.code).toMatch(/^PAYMENT_/);
+      expect(result.payload.message).toBe(result.payload.error.message);
     }
   });
 
@@ -475,7 +490,7 @@ describe('payments/adapters/razorpay.js confirm', () => {
     instances[0].handlers['payment.failed'](undefined);
     instances[0].options.modal.ondismiss();
     const result = await pending;
-    expect(Object.keys(result.payload)).toEqual(['error']);
+    expect(Object.keys(result.payload)).toEqual(['error', 'code', 'reason', 'message']);
     expect(result.payload.error.reason).toBe('declined');
     expect(result.payload.error.message).toBe('Payment failed');
     expect(result.payload.error.details).toEqual({ gateway: 'razorpay' });
@@ -518,6 +533,158 @@ describe('payments/adapters/razorpay.js confirm', () => {
     expect(result.payload.error.reason).toBe('gateway');
     expect(result.payload.razorpay_payment_id).toBe('pay_1');
     expect(instances[0].close).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes the order id from intent.clientSecret when the intent has no other gateway handle', async () => {
+    // A PaymentIntent exactly as src/types.js types it: no gatewayOrderId, no action yet.
+    const { adapter, instances } = adapterWith();
+    const pending = adapter.confirm({
+      id: 'pi_0001',
+      bookingId: 'bkg_1001',
+      status: 'requires_confirmation',
+      amount: { amount: '12750.00', currency: 'INR' },
+      method: { type: 'card', gateway: 'razorpay' },
+      clientSecret: 'order_from_secret',
+      createdAt: '2026-03-01T10:00:00Z',
+    });
+    await tick();
+    expect(instances[0].options.order_id).toBe('order_from_secret');
+    expect(instances[0].options.amount).toBe(1275000);
+    instances[0].options.modal.ondismiss();
+    await pending;
+
+    // An explicit order id still wins, also the snake_case spelling on the action.
+    for (const [extra, orderId] of [
+      [{ clientSecret: 'cs_x' }, 'order_9'],
+      [
+        {
+          gatewayOrderId: undefined,
+          clientSecret: 'cs_x',
+          action: { type: 'native_sdk', params: { order_id: 'order_snake' } },
+        },
+        'order_snake',
+      ],
+    ]) {
+      const fresh = adapterWith();
+      const waiting = fresh.adapter.confirm(intentOf(extra));
+      await tick();
+      expect(fresh.instances[0].options.order_id).toBe(orderId);
+      fresh.instances[0].options.modal.ondismiss();
+      await waiting;
+    }
+  });
+
+  it('refuses an amount the currency cannot express instead of rounding it', async () => {
+    const { adapter, Razorpay } = adapterWith();
+    const cases = [
+      { amount: '100.999', currency: 'INR' },
+      { amount: '100.005', currency: 'INR' },
+      { amount: '799.5', currency: 'JPY' },
+      { amount: '1.2345', currency: 'KWD' },
+      { amount: 10.001, currency: 'USD' },
+    ];
+    for (const amount of cases) {
+      const error = await adapter.confirm(intentOf({ amount })).catch((e) => e);
+      expect(error, JSON.stringify(amount)).toBeInstanceOf(ValidationError);
+      expect(error.issues).toEqual([
+        {
+          path: 'intent.amount',
+          code: 'precision',
+          message: `the intent amount has more decimals than ${amount.currency} allows`,
+        },
+      ]);
+    }
+    expect(Razorpay).not.toHaveBeenCalled();
+
+    // Extra zeros are not extra precision.
+    const exact = [
+      [{ amount: '100.5000', currency: 'INR' }, 10050],
+      [{ amount: '0100.50', currency: 'INR' }, 10050],
+      [{ amount: '799.00', currency: 'JPY' }, 799],
+      [{ amount: 12.5, currency: 'USD' }, 1250],
+      [{ amount: '90071992547409.91', currency: 'INR' }, 9007199254740991],
+    ];
+    for (const [amount, minor] of exact) {
+      const fresh = adapterWith();
+      const pending = fresh.adapter.confirm(intentOf({ amount }));
+      await tick();
+      expect(fresh.instances[0].options.amount, JSON.stringify(amount)).toBe(minor);
+      fresh.instances[0].options.modal.ondismiss();
+      await pending;
+    }
+
+    // Beyond what a JS number holds exactly: refused, never truncated.
+    const huge = await adapter
+      .confirm(intentOf({ amount: { amount: '90071992547409.92', currency: 'INR' } }))
+      .catch((e) => e);
+    expect(huge).toBeInstanceOf(ValidationError);
+    expect(huge.issues[0].path).toBe('intent.amount');
+  });
+
+  it('hands on only the proof of the payment, with the order it was opened for', async () => {
+    const { adapter, instances } = adapterWith();
+    const pending = adapter.confirm(intentOf());
+    await tick();
+    instances[0].options.handler({
+      razorpay_payment_id: 'pay_7',
+      razorpay_signature: 'sig_7',
+      // Nothing else Checkout may hand back travels on.
+      card: { last4: '1111' },
+      token: 'token_abc',
+    });
+    const result = await pending;
+    expect(result).toEqual({
+      status: 'processing',
+      payload: {
+        razorpay_payment_id: 'pay_7',
+        razorpay_order_id: 'order_9',
+        razorpay_signature: 'sig_7',
+      },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/1111|token_abc/);
+
+    // A success Checkout reports without ids is still a success for the server to verify:
+    // reporting it as failed would invite a second payment.
+    const bare = adapterWith();
+    const waiting = bare.adapter.confirm(intentOf());
+    await tick();
+    bare.instances[0].options.handler(undefined);
+    await expect(waiting).resolves.toEqual({
+      status: 'processing',
+      payload: { razorpay_order_id: 'order_9' },
+    });
+  });
+
+  it('never opens a second checkout: another intent is refused while one is open', async () => {
+    const { adapter, Razorpay, instances } = adapterWith();
+    const first = adapter.confirm(intentOf());
+    await tick();
+    const other = intentOf({ id: 'int_2', gatewayOrderId: 'order_10' });
+    const refused = await adapter.confirm(other).catch((e) => e);
+    expect(refused).toBeInstanceOf(ConflictError);
+    expect(refused.code).toBe('PAYMENT_IN_PROGRESS');
+    expect(refused.retryable).toBe(true);
+    expect(refused.details).toEqual({ gateway: 'razorpay', intentId: 'int_2', open: 'int_1' });
+    expect(Razorpay).toHaveBeenCalledTimes(1);
+
+    // The open checkout is untouched and still delivers its own proof.
+    instances[0].options.handler({
+      razorpay_payment_id: 'pay_1',
+      razorpay_order_id: 'order_9',
+      razorpay_signature: 'sig_1',
+    });
+    await expect(first).resolves.toMatchObject({
+      status: 'processing',
+      payload: { razorpay_order_id: 'order_9' },
+    });
+
+    // Once it closed, the other intent gets its own checkout.
+    const second = adapter.confirm(other);
+    await tick();
+    expect(Razorpay).toHaveBeenCalledTimes(2);
+    expect(instances[1].options.order_id).toBe('order_10');
+    instances[1].options.modal.ondismiss();
+    await expect(second).resolves.toEqual({ status: 'cancelled' });
   });
 
   it('opens one modal at a time: concurrent confirms share the outcome', async () => {

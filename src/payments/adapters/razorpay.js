@@ -4,23 +4,26 @@
  * loads Checkout.js at call time (never bundled) and, on `confirm(intent)`, opens Razorpay Checkout
  * (cards / UPI / net‑banking / wallets / EMI, narrowed to `intent.method.type`) for the order the
  * backend created for the intent. The checkout `handler` resolves `confirm()` with `{
- * razorpay_payment_id, razorpay_order_id, razorpay_signature }` for the server to verify, closing
- * the modal resolves it as `cancelled`, and `payment.failed` is mapped to a `PaymentError`. Razorpay
- * renders its own modal, so `mount` only returns a lightweight `GatewayElement`. This script must
- * not call the OTA backend, must not verify signatures or capture payments (server‑side work), must
- * not see card / UPI / bank data (the Razorpay iframe owns it), must not touch `window` / `document`
- * at import time, must not log, and must never let a vendor exception escape as anything but an
- * `SdkError` subclass.
+ * razorpay_payment_id, razorpay_order_id, razorpay_signature }` — the `gatewayPayload` the waiting
+ * `payments.confirm` posts for the server to verify — closing the modal resolves it as `cancelled`
+ * (which the payments port turns into a cancelled payment), and `payment.failed` is mapped to a
+ * `PaymentError`. Razorpay renders its own modal, so `mount` only returns a lightweight
+ * `GatewayElement`. This script must not call the OTA backend, must not verify signatures or capture
+ * payments (server‑side work), must not open two checkouts at once or round the amount it shows,
+ * must not see card / UPI / bank data (the Razorpay iframe owns it), must not touch `window` /
+ * `document` at import time, must not log, and must never let a vendor exception escape as anything
+ * but an `SdkError` subclass.
  */
 
 import {
   ConfigError,
+  ConflictError,
   PaymentError,
   ValidationError,
   isSdkError,
   wrap,
 } from '../../errors/index.js';
-import { toMinor } from '../../utils/money.js';
+import { fromMinor, toMinor } from '../../utils/money.js';
 import { loadScript } from './loader.js';
 
 /** @typedef {import('../../types.js').GatewayAdapter} GatewayAdapter */
@@ -51,14 +54,18 @@ import { loadScript } from './loader.js';
  */
 
 /**
+ * What `confirm` resolves with. A `failed` payload (and a `cancelled` one after a cancelled attempt)
+ * carries the mapped `PaymentError` as `error` plus its `code` (`PAYMENT_…`), `reason` and `message`
+ * as plain strings, which is what the payments port reads.
  * @typedef {Object} RazorpayResult
  * @property {'processing'|'cancelled'|'failed'} status
- * @property {{ razorpay_payment_id?: string, razorpay_order_id?: string, razorpay_signature?: string, error?: PaymentError }} [payload]
+ * @property {{ razorpay_payment_id?: string, razorpay_order_id?: string, razorpay_signature?: string, error?: PaymentError, code?: string, reason?: PaymentReason, message?: string }} [payload]
  */
 
 /**
  * One `confirm()` in flight.
  * @typedef {Object} CheckoutSession
+ * @property {string} key                       the intent (else the order) it was opened for
  * @property {Promise<RazorpayResult>} promise  what every `confirm()` call made meanwhile returns
  * @property {object} [el]                      the element it was opened for
  * @property {boolean} cancelled                set by `unmount` (before or after the modal opened)
@@ -244,7 +251,40 @@ function toPaymentError(response) {
 }
 
 /**
- * Amount of the intent in the currency's minor units, as Checkout expects it.
+ * Id of the Razorpay order the backend created for the intent: `intent.gatewayOrderId`, else
+ * `intent.action.params.orderId` (`order_id`), else `intent.clientSecret` (the gateway handle a
+ * `PaymentIntent` carries).
+ * @param {any} intent
+ * @returns {string|undefined}
+ */
+function orderIdOf(intent) {
+  const params = isObject(intent?.action?.params) ? intent.action.params : {};
+  return (
+    str(intent?.gatewayOrderId) ||
+    str(params.orderId) ||
+    str(params.order_id) ||
+    str(intent?.clientSecret)
+  );
+}
+
+/**
+ * Canonical form of a plain decimal (`"012.50"` → `"12.5"`), `undefined` for anything else.
+ * @param {unknown} value
+ * @returns {string|undefined}
+ */
+function plainDecimal(value) {
+  const text = typeof value === 'number' ? String(value) : typeof value === 'string' ? value : '';
+  const m = /^\+?(\d*)(?:\.(\d*))?$/.exec(text.trim());
+  if (!m || (!m[1] && !m[2])) return undefined;
+  const int = m[1].replace(/^0+(?=\d)/, '') || '0';
+  const frac = (m[2] || '').replace(/0+$/, '');
+  return frac ? `${int}.${frac}` : int;
+}
+
+/**
+ * Amount of the intent in the currency's minor units, as Checkout expects it. The conversion is
+ * exact: an amount with more decimals than the currency has (which `toMinor` would round) is
+ * refused, so the checkout never shows a figure that differs from the intent.
  * @param {PaymentIntent} intent
  * @returns {{ amount: number, currency: string }}
  * @throws {ValidationError} when the intent has no valid amount
@@ -256,7 +296,16 @@ function amountOf(intent) {
   if (!Number.isSafeInteger(amount) || amount <= 0) {
     throw invalid('intent.amount', 'the intent amount must be a positive amount', 'invalid');
   }
-  return { amount, currency: String(intent.amount.currency).toUpperCase() };
+  const currency = String(intent.amount.currency).trim().toUpperCase();
+  const given = plainDecimal(intent.amount.amount);
+  if (given !== undefined && given !== plainDecimal(fromMinor(minor, currency).amount)) {
+    throw invalid(
+      'intent.amount',
+      `the intent amount has more decimals than ${currency} allows`,
+      'precision'
+    );
+  }
+  return { amount, currency };
 }
 
 /**
@@ -269,14 +318,19 @@ function amountOf(intent) {
  *   `on('error')` for every failed attempt inside the modal).
  * - `confirm(intent, el?)` — `new Razorpay({ key, order_id, amount, currency, name, prefill, theme,
  *   method, handler, modal: { ondismiss } }).open()`, with `order_id` from `intent.gatewayOrderId`
- *   (else `intent.action.params.orderId`), `amount` in minor units and, when `intent.method.type`
- *   is `card | upi | netbanking | wallet | emi`, only that method enabled and preselected. Resolves
- *   `{ status: 'processing', payload: { razorpay_payment_id, razorpay_order_id, razorpay_signature } }`
- *   from the handler, `{ status: 'cancelled' }` when the payer dismisses the modal, and `{ status:
- *   'failed', payload: { razorpay_payment_id?, razorpay_order_id?, error } }` (`error` = mapped
- *   `PaymentError`) when the payer dismisses it after a failed attempt — or at once when in‑modal
- *   retry is switched off (`checkout.retry.enabled === false`). While a checkout is open, further
- *   `confirm` calls return the same promise.
+ *   (else `intent.action.params.orderId`, else `intent.clientSecret`), `amount` in exact minor
+ *   units and, when `intent.method.type` is `card | upi | netbanking | wallet | emi`, only that
+ *   method enabled and preselected. Resolves `{ status: 'processing', payload: {
+ *   razorpay_payment_id, razorpay_order_id, razorpay_signature } }` from the handler (the proof
+ *   `payments.confirm` posts as `gatewayPayload`), `{ status: 'cancelled' }` when the payer
+ *   dismisses the modal, and `{ status: 'failed', payload: { razorpay_payment_id?,
+ *   razorpay_order_id?, error, code, reason, message } }` (`error` = mapped `PaymentError`, the
+ *   rest repeats it as plain strings; `cancelled` when the last attempt was cancelled) when the
+ *   payer dismisses it after a failed attempt — or at once when in‑modal retry is switched off
+ *   (`checkout.retry.enabled === false`). One checkout at a time: while one is open, further
+ *   `confirm` calls for the same intent return the same promise and a call for another intent
+ *   rejects with `ConflictError{code:'PAYMENT_IN_PROGRESS'}`. The checkout is never reopened or
+ *   retried by this script.
  * - `unmount(el)` — closes a checkout opened for the element; its `confirm` resolves as `cancelled`.
  *
  * Effects: dom (Razorpay's modal iframe) · gateway script load · gateway network calls (not through
@@ -354,10 +408,7 @@ export function razorpayAdapter(options) {
    * @throws {ValidationError} when the intent has no Razorpay order id or no valid amount
    */
   function checkoutOptions(intent, record) {
-    const orderId =
-      str(/** @type {any} */ (intent)?.gatewayOrderId) ||
-      str(intent?.action?.params?.orderId) ||
-      str(intent?.action?.params?.order_id);
+    const orderId = orderIdOf(intent);
     if (!orderId) {
       throw invalid('intent.gatewayOrderId', 'the intent carries no Razorpay order id');
     }
@@ -428,7 +479,17 @@ export function razorpayAdapter(options) {
       };
       /** @param {{ error: PaymentError, ids: Record<string, any> }} last */
       const fail = (last) =>
-        finish({ status: 'failed', payload: { ...last.ids, error: last.error } });
+        finish({
+          // An attempt the payer cancelled is a cancellation, not a decline.
+          status: last.error.reason === 'cancelled' ? 'cancelled' : 'failed',
+          payload: {
+            ...last.ids,
+            error: last.error,
+            code: last.error.code,
+            reason: last.error.reason,
+            message: last.error.message,
+          },
+        });
       const close = () => {
         try {
           if (typeof instance?.close === 'function') instance.close();
@@ -445,15 +506,17 @@ export function razorpayAdapter(options) {
       try {
         instance = new Razorpay({
           ...base,
+          // Razorpay only calls this for a payment it accepted: always handed on as `processing`
+          // (never as a failure, which would invite a second payment); the server verifies it.
           /** @param {any} response */
           handler: (response) =>
             finish({
               status: 'processing',
-              payload: {
-                razorpay_payment_id: response?.razorpay_payment_id,
-                razorpay_order_id: response?.razorpay_order_id,
-                razorpay_signature: response?.razorpay_signature,
-              },
+              payload: defined({
+                razorpay_payment_id: str(response?.razorpay_payment_id),
+                razorpay_order_id: str(response?.razorpay_order_id) || base.order_id,
+                razorpay_signature: str(response?.razorpay_signature),
+              }),
             }),
           modal: {
             ...(isObject(extra.modal) ? extra.modal : {}),
@@ -492,9 +555,21 @@ export function razorpayAdapter(options) {
    * @returns {Promise<RazorpayResult>}
    */
   function confirm(intent, el) {
-    if (active) return active.promise;
+    const key = str(intent?.id) || orderIdOf(intent) || '';
+    if (active) {
+      // A double submit shares the checkout on screen; another payment has to wait for it.
+      if (active.key === key) return active.promise;
+      return Promise.reject(
+        new ConflictError('Another Razorpay checkout is still open', {
+          code: 'PAYMENT_IN_PROGRESS',
+          retryable: true,
+          details: defined({ gateway: NAME, intentId: str(intent?.id), open: active.key }),
+        })
+      );
+    }
     /** @type {CheckoutSession} */
     const session = {
+      key,
       promise: /** @type {any} */ (null),
       el,
       cancelled: false,

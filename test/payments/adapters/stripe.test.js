@@ -58,6 +58,11 @@ function stripeScripts() {
   return Array.from(document.getElementsByTagName('script'));
 }
 
+/** Let pending microtasks (the awaits before a vendor call) run. */
+async function tick() {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+}
+
 let container;
 
 beforeEach(() => {
@@ -442,6 +447,18 @@ describe('payments/adapters/stripe.js mount', () => {
     expect(stripe.elements).not.toHaveBeenCalled();
   });
 
+  it('destroys a half-created element when mounting it fails', async () => {
+    const { Stripe, element } = fakeStripe();
+    element.mount.mockImplementation(() => {
+      throw new Error(`The selector did not match; secret ${SECRET}`);
+    });
+    const adapter = stripeAdapter({ publishableKey: 'pk_test_1', stripe: Stripe });
+    const error = await adapter.mount(container, { intent: intentOf() }).catch((e) => e);
+    expect(error).toBeInstanceOf(PaymentError);
+    expect(error.message).toBe('The selector did not match; secret [redacted]');
+    expect(element.destroy).toHaveBeenCalledTimes(1);
+  });
+
   it('wraps a vendor exception while mounting into PaymentError{gateway}', async () => {
     const { Stripe, stripe } = fakeStripe();
     const boom = new Error('Invalid value for elements(): clientSecret');
@@ -527,9 +544,19 @@ describe('payments/adapters/stripe.js confirm', () => {
     });
     const result = await adapter.confirm(intentOf(), el);
     expect(Object.keys(result)).toEqual(['status', 'payload']);
-    expect(Object.keys(result.payload).sort()).toEqual(['error', 'paymentIntentId']);
+    expect(Object.keys(result.payload).sort()).toEqual([
+      'code',
+      'error',
+      'message',
+      'paymentIntentId',
+      'reason',
+    ]);
     expect(result.status).toBe('failed');
     expect(result.payload.paymentIntentId).toBe('pi_123');
+    // What the payments port reads off a failed payload (it maps the code back to the reason).
+    expect(result.payload.code).toBe('PAYMENT_DECLINED');
+    expect(result.payload.reason).toBe('declined');
+    expect(result.payload.message).toBe('Your card was declined.');
     const { error } = result.payload;
     expect(error).toBeInstanceOf(PaymentError);
     expect(error.reason).toBe('declined');
@@ -577,9 +604,8 @@ describe('payments/adapters/stripe.js confirm', () => {
         { type: 'invalid_request_error', code: 'payment_method_not_available' },
         'method_unavailable',
       ],
-      [{ type: 'api_connection_error' }, 'gateway'],
-      [{ type: 'api_error', code: 'constructor' }, 'gateway'],
-      [{ type: 'rate_limit_error' }, 'gateway'],
+      [{ type: 'invalid_request_error', code: 'parameter_missing' }, 'gateway'],
+      [{ type: 'idempotency_error' }, 'gateway'],
     ];
     for (const [stripeError, reason] of cases) {
       stripe.confirmPayment.mockResolvedValueOnce({ error: stripeError });
@@ -588,10 +614,236 @@ describe('payments/adapters/stripe.js confirm', () => {
       expect(result.payload.error).toBeInstanceOf(PaymentError);
       expect(result.payload.error.reason, JSON.stringify(stripeError)).toBe(reason);
       expect(result.payload.error.retryable).toBe(reason !== 'fraud');
+      // The plain strings the port reads agree with the error.
+      expect(result.payload.reason).toBe(reason);
+      expect(result.payload.code).toBe(result.payload.error.code);
+      expect(result.payload.code).toMatch(/^PAYMENT_/);
+      expect(result.payload.message).toBe('Payment failed');
       // No intent on the error: the id is read from the client secret.
       expect(result.payload.paymentIntentId).toBe('pi_123');
       expect(result.payload.error.message).toBe('Payment failed');
     }
+    // A determinate error never triggers a lookup.
+    expect(stripe.retrievePaymentIntent).not.toHaveBeenCalled();
+  });
+
+  it('reports an error that comes with an already paid intent by that intent, not as a failure', async () => {
+    const { adapter, el, stripe } = await mounted();
+    const cases = [
+      ['succeeded', 'succeeded'],
+      ['processing', 'processing'],
+      ['requires_capture', 'processing'],
+      ['requires_action', 'requires_action'],
+    ];
+    for (const [stripeStatus, status] of cases) {
+      // A second confirmation of an intent the first one already moved.
+      stripe.confirmPayment.mockResolvedValueOnce({
+        error: {
+          type: 'invalid_request_error',
+          code: 'payment_intent_unexpected_state',
+          message: 'This PaymentIntent has already been confirmed.',
+          payment_intent: { id: 'pi_123', status: stripeStatus, client_secret: SECRET },
+        },
+      });
+      await expect(adapter.confirm(intentOf(), el), stripeStatus).resolves.toEqual({
+        status,
+        payload: { paymentIntentId: 'pi_123' },
+      });
+    }
+
+    stripe.confirmPayment.mockResolvedValueOnce({
+      error: {
+        type: 'invalid_request_error',
+        code: 'payment_intent_unexpected_state',
+        payment_intent: { id: 'pi_123', status: 'canceled' },
+      },
+    });
+    const cancelled = await adapter.confirm(intentOf(), el);
+    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.payload.reason).toBe('cancelled');
+
+    // Still unpaid: the error stands.
+    stripe.confirmPayment.mockResolvedValueOnce({
+      error: {
+        type: 'card_error',
+        code: 'card_declined',
+        payment_intent: { id: 'pi_123', status: 'requires_payment_method' },
+      },
+    });
+    const declined = await adapter.confirm(intentOf(), el);
+    expect(declined.status).toBe('failed');
+    expect(declined.payload.reason).toBe('declined');
+    expect(stripe.retrievePaymentIntent).not.toHaveBeenCalled();
+  });
+
+  it('looks the intent up after a connection / API error instead of guessing that it failed', async () => {
+    const { adapter, el, stripe } = await mounted();
+    for (const type of ['api_connection_error', 'api_error', 'rate_limit_error']) {
+      // The answer got lost, the confirmation did not: Stripe has the intent as paid.
+      stripe.confirmPayment.mockResolvedValueOnce({ error: { type, message: 'Network error' } });
+      stripe.retrievePaymentIntent.mockResolvedValueOnce({
+        paymentIntent: { id: 'pi_123', status: 'succeeded' },
+      });
+      await expect(adapter.confirm(intentOf(), el), type).resolves.toEqual({
+        status: 'succeeded',
+        payload: { paymentIntentId: 'pi_123' },
+      });
+      expect(stripe.retrievePaymentIntent).toHaveBeenLastCalledWith(SECRET);
+    }
+    expect(stripe.retrievePaymentIntent).toHaveBeenCalledTimes(3);
+    // One confirmation per call: nothing was retried.
+    expect(stripe.confirmPayment).toHaveBeenCalledTimes(3);
+
+    stripe.confirmPayment.mockResolvedValueOnce({ error: { type: 'api_connection_error' } });
+    stripe.retrievePaymentIntent.mockResolvedValueOnce({
+      paymentIntent: { id: 'pi_123', status: 'requires_action' },
+    });
+    await expect(adapter.confirm(intentOf(), el)).resolves.toEqual({
+      status: 'requires_action',
+      payload: { paymentIntentId: 'pi_123' },
+    });
+  });
+
+  it('rejects with a retryable NetworkError when the outcome of a confirmation stays unknown', async () => {
+    const { adapter, el, stripe } = await mounted();
+    const untouched = { paymentIntent: { id: 'pi_123', status: 'requires_payment_method' } };
+
+    // Connection lost and the intent did not move: nothing was charged, the payment stays open.
+    stripe.confirmPayment.mockResolvedValueOnce({
+      error: { type: 'api_connection_error', message: `Failed to fetch ${SECRET}` },
+    });
+    stripe.retrievePaymentIntent.mockResolvedValueOnce(untouched);
+    const offline = await adapter.confirm(intentOf(), el).catch((e) => e);
+    expect(offline).toBeInstanceOf(NetworkError);
+    expect(offline).not.toBeInstanceOf(PaymentError);
+    expect(offline.retryable).toBe(true);
+    expect(offline.message).toBe('Failed to fetch [redacted]');
+    expect(offline.details).toEqual({
+      gateway: 'stripe',
+      type: 'api_connection_error',
+      paymentIntentId: 'pi_123',
+    });
+
+    // The lookup fails too (throwing or answering with an error): still unknown, never `failed`.
+    for (const type of ['api_connection_error', 'api_error', 'rate_limit_error']) {
+      stripe.confirmPayment.mockResolvedValueOnce({ error: { type } });
+      stripe.retrievePaymentIntent.mockRejectedValueOnce(new Error('offline'));
+      const thrown = await adapter.confirm(intentOf(), el).catch((e) => e);
+      expect(thrown, type).toBeInstanceOf(NetworkError);
+      expect(thrown.message).toBe('The payment gateway could not be reached');
+
+      stripe.confirmPayment.mockResolvedValueOnce({ error: { type } });
+      stripe.retrievePaymentIntent.mockResolvedValueOnce({ error: { type } });
+      await expect(adapter.confirm(intentOf(), el)).rejects.toBeInstanceOf(NetworkError);
+    }
+
+    // Stripe answered with a server error and the intent did not move: a gateway failure.
+    for (const type of ['api_error', 'rate_limit_error']) {
+      stripe.confirmPayment.mockResolvedValueOnce({ error: { type, code: 'constructor' } });
+      stripe.retrievePaymentIntent.mockResolvedValueOnce(untouched);
+      const result = await adapter.confirm(intentOf(), el);
+      expect(result.status).toBe('failed');
+      expect(result.payload.reason).toBe('gateway');
+      expect(result.payload.code).toBe('PAYMENT_GATEWAY_ERROR');
+    }
+  });
+
+  it('shares one stripe.confirmPayment between concurrent confirms of the same intent', async () => {
+    const { adapter, el, stripe } = await mounted();
+    let answer;
+    stripe.confirmPayment.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        })
+    );
+    const first = adapter.confirm(intentOf(), el);
+    const second = adapter.confirm(intentOf(), el);
+    const withoutElement = adapter.confirm(intentOf());
+    await tick();
+    expect(stripe.confirmPayment).toHaveBeenCalledTimes(1);
+    answer({ paymentIntent: { id: 'pi_123', status: 'succeeded' } });
+    const expected = { status: 'succeeded', payload: { paymentIntentId: 'pi_123' } };
+    await expect(first).resolves.toEqual(expected);
+    await expect(second).resolves.toEqual(expected);
+    await expect(withoutElement).resolves.toEqual(expected);
+    expect(stripe.confirmPayment).toHaveBeenCalledTimes(1);
+
+    // Once it settled, a new call is a new confirmation (the host decided to try again).
+    await adapter.confirm(intentOf(), el);
+    expect(stripe.confirmPayment).toHaveBeenCalledTimes(2);
+
+    // A rejected confirmation is shared too, and does not block the next one.
+    stripe.confirmPayment.mockRejectedValueOnce(new Error('boom'));
+    const [a, b] = await Promise.all([
+      adapter.confirm(intentOf(), el).catch((e) => e),
+      adapter.confirm(intentOf(), el).catch((e) => e),
+    ]);
+    expect(a).toBeInstanceOf(PaymentError);
+    expect(b).toBe(a);
+    expect(stripe.confirmPayment).toHaveBeenCalledTimes(3);
+    await expect(adapter.confirm(intentOf(), el)).resolves.toEqual(expected);
+  });
+
+  it('refuses to confirm an intent with an element mounted for another one', async () => {
+    const { adapter, el, stripe } = await mounted();
+    const error = await adapter
+      .confirm(intentOf({ id: 'int_2', clientSecret: 'pi_999_secret_zzz' }), el)
+      .catch((e) => e);
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error.issues).toEqual([
+      {
+        path: 'element',
+        code: 'intent_mismatch',
+        message: 'the element was mounted for another payment intent; mount it again for this one',
+      },
+    ]);
+    expect(stripe.confirmPayment).not.toHaveBeenCalled();
+  });
+
+  it('keeps the client secret out of error messages', async () => {
+    const { adapter, el, stripe } = await mounted();
+    stripe.confirmPayment.mockRejectedValueOnce(
+      new Error(`IntegrationError: invalid clientSecret. You specified: ${SECRET}.`)
+    );
+    const thrown = await adapter.confirm(intentOf(), el).catch((e) => e);
+    expect(thrown).toBeInstanceOf(PaymentError);
+    expect(thrown.message).toBe(
+      'IntegrationError: invalid clientSecret. You specified: [redacted].'
+    );
+    expect(JSON.stringify(thrown)).not.toContain('secret_abc');
+
+    stripe.confirmPayment.mockResolvedValueOnce({
+      error: {
+        type: 'invalid_request_error',
+        code: 'resource_missing',
+        message: 'No such payment_intent: pi_777_secret_other',
+      },
+    });
+    const failed = await adapter.confirm(intentOf(), el);
+    expect(failed.payload.message).toBe('No such payment_intent: [redacted]');
+    expect(JSON.stringify(failed)).not.toContain('_secret_');
+
+    // A secret that does not look like Stripe's is redacted as well when it is the one in use.
+    const { Stripe, stripe: other } = fakeStripe();
+    const odd = stripeAdapter({ publishableKey: 'pk_test_1', stripe: Stripe });
+    other.confirmPayment.mockRejectedValueOnce(new Error('bad secret cs_pi_0001'));
+    const oddError = await odd.confirm(intentOf({ clientSecret: 'cs_pi_0001' })).catch((e) => e);
+    expect(oddError.message).toBe('bad secret [redacted]');
+  });
+
+  it('uses the return url of the mount context when the intent names none, made absolute', async () => {
+    const { adapter, el, stripe } = await mounted({}, { returnUrl: '/checkout/return?step=pay' });
+    await adapter.confirm(intentOf({ returnUrl: undefined }), el);
+    expect(stripe.confirmPayment.mock.calls[0][0].confirmParams).toEqual({
+      return_url: new URL('/checkout/return?step=pay', window.location.href).href,
+    });
+
+    // The intent's own return url wins.
+    await adapter.confirm(intentOf(), el);
+    expect(stripe.confirmPayment.mock.calls[1][0].confirmParams).toEqual({
+      return_url: 'https://ota.example/pay/return',
+    });
   });
 
   it('rejects with ValidationError when Stripe reports incomplete payment details', async () => {
@@ -775,10 +1027,123 @@ describe('payments/adapters/stripe.js handleAction', () => {
       paymentIntent: { id: 'pi_123', status: 'canceled' },
     });
     const cancelled = await adapter.handleAction(action);
-    expect(cancelled.status).toBe('failed');
+    // A cancelled intent is a cancellation for the port, not a failed authentication.
+    expect(cancelled.status).toBe('cancelled');
     expect(cancelled.payload.paymentIntentId).toBe('pi_123');
     expect(cancelled.payload.error).toBeInstanceOf(PaymentError);
     expect(cancelled.payload.error.reason).toBe('cancelled');
+    expect(cancelled.payload.code).toBe('PAYMENT_CANCELLED');
+    expect(cancelled.payload.reason).toBe('cancelled');
+  });
+
+  it('reads the client secret from the return parameters payments.resumeAfterRedirect hands over', async () => {
+    const { adapter, stripe } = adapterWith();
+    // The page URL says something else: what the port read from the return URL wins.
+    window.history.replaceState({}, '', '/elsewhere?payment_intent_client_secret=pi_0_secret_page');
+    const result = await adapter.handleAction(
+      {
+        type: 'iframe',
+        url: 'https://hooks.stripe.com/3ds',
+        params: {
+          returnParams: {
+            payment_intent: 'pi_6',
+            payment_intent_client_secret: 'pi_6_secret_s',
+            redirect_status: 'succeeded',
+          },
+        },
+      },
+      null
+    );
+    expect(stripe.retrievePaymentIntent).toHaveBeenCalledTimes(1);
+    expect(stripe.retrievePaymentIntent).toHaveBeenCalledWith('pi_6_secret_s');
+    // A return is read, never driven again.
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+    expect(result.status).toBe('succeeded');
+
+    // The secret the backend put on the action beats whatever a URL carries.
+    await adapter.handleAction({
+      type: 'redirect',
+      params: {
+        clientSecret: SECRET,
+        returnParams: { payment_intent_client_secret: 'pi_6_secret_s' },
+      },
+    });
+    expect(stripe.retrievePaymentIntent).toHaveBeenLastCalledWith(SECRET);
+  });
+
+  it('drives any non-redirect action that carries a client secret with stripe.handleNextAction', async () => {
+    const { adapter, stripe } = adapterWith();
+    stripe.handleNextAction.mockResolvedValueOnce({
+      paymentIntent: { id: 'pi_123', status: 'succeeded' },
+    });
+    const result = await adapter.handleAction(
+      { type: 'iframe', url: 'https://ota.example/3ds', params: { clientSecret: SECRET } },
+      container
+    );
+    expect(stripe.handleNextAction).toHaveBeenCalledTimes(1);
+    expect(stripe.handleNextAction).toHaveBeenCalledWith({ clientSecret: SECRET });
+    expect(stripe.retrievePaymentIntent).not.toHaveBeenCalled();
+    expect(result).toEqual({ status: 'succeeded', payload: { paymentIntentId: 'pi_123' } });
+
+    // The challenge failed: a mapped failure with the strings the port reads.
+    stripe.handleNextAction.mockResolvedValueOnce({
+      error: {
+        type: 'invalid_request_error',
+        code: 'payment_intent_authentication_failure',
+        message: 'We are unable to authenticate your payment method.',
+        payment_intent: { id: 'pi_123', status: 'requires_payment_method' },
+      },
+    });
+    const failed = await adapter.handleAction({
+      type: 'native_sdk',
+      params: { clientSecret: SECRET },
+    });
+    expect(failed.status).toBe('failed');
+    expect(failed.payload.reason).toBe('authentication_failed');
+    expect(failed.payload.code).toBe('PAYMENT_AUTHENTICATION_FAILED');
+
+    // Nothing left to do on an intent that is already paid.
+    stripe.handleNextAction.mockResolvedValueOnce({
+      error: {
+        type: 'invalid_request_error',
+        code: 'payment_intent_unexpected_state',
+        payment_intent: { id: 'pi_123', status: 'succeeded' },
+      },
+    });
+    await expect(
+      adapter.handleAction({ type: 'native_sdk', params: { clientSecret: SECRET } })
+    ).resolves.toEqual({ status: 'succeeded', payload: { paymentIntentId: 'pi_123' } });
+  });
+
+  it('shows one challenge at a time and looks the intent up when its answer gets lost', async () => {
+    const { adapter, stripe } = adapterWith();
+    let answer;
+    stripe.handleNextAction.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        })
+    );
+    const action = { type: 'native_sdk', params: { clientSecret: SECRET } };
+    const first = adapter.handleAction(action);
+    const second = adapter.handleAction(action);
+    await tick();
+    expect(stripe.handleNextAction).toHaveBeenCalledTimes(1);
+    answer({ error: { type: 'api_connection_error' } });
+    stripe.retrievePaymentIntent.mockResolvedValueOnce({
+      paymentIntent: { id: 'pi_123', status: 'processing' },
+    });
+    const expected = { status: 'processing', payload: { paymentIntentId: 'pi_123' } };
+    await expect(first).resolves.toEqual(expected);
+    await expect(second).resolves.toEqual(expected);
+    expect(stripe.retrievePaymentIntent).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to retrievePaymentIntent when Stripe.js has no handleNextAction', async () => {
+    const { adapter, stripe } = adapterWith();
+    delete stripe.handleNextAction;
+    await adapter.handleAction({ type: 'native_sdk', params: { clientSecret: SECRET } });
+    expect(stripe.retrievePaymentIntent).toHaveBeenCalledWith(SECRET);
   });
 
   it('drives a native_sdk action with stripe.handleNextAction', async () => {

@@ -8,8 +8,9 @@
  * global already exists nothing is injected at all. A failed or timed‑out load removes the injected
  * tag, so the next call starts afresh. This script must not know anything about a particular
  * gateway, must not touch `document` / `window` at import time (it rejects with `UnsupportedError`
- * when called without a DOM), must not keep module‑level mutable state, must not log, and only ever
- * rejects with `ValidationError`, `UnsupportedError`, `NetworkError` or `TimeoutError`.
+ * when called without a DOM), must not keep module‑level mutable state, must not log, never throws
+ * synchronously, and only ever rejects with `ValidationError`, `UnsupportedError`, `NetworkError` or
+ * `TimeoutError`.
  */
 
 import {
@@ -25,7 +26,8 @@ import {
  *   such as `'google.payments'` is followed). The promise resolves with its value; when it already
  *   exists nothing is loaded.
  * @property {string} [nonce]       CSP nonce set on the injected `<script>`.
- * @property {number} [timeoutMs]   Time budget of the load (default 30000; `0` / `Infinity` disable it).
+ * @property {number} [timeoutMs]   Time budget of the load (default 30000; `0` / `Infinity` disable
+ *   it; anything that is not a non‑negative number falls back to the default).
  * @property {Record<string, string|number|boolean|null|undefined>} [attributes]  Extra attributes of
  *   the injected tag (`crossorigin`, `integrity`, `data-*` …); `true` writes an empty attribute,
  *   `false` / `null` / `undefined` skip it, `src` is ignored.
@@ -90,11 +92,14 @@ function findScript(doc, url, adoptForeign) {
  * Promise of the `load` of one `<script>`: resolves on `load`, rejects with `NetworkError` on
  * `error` and with `TimeoutError` after `timeoutMs`. A failure forgets the element (an injected tag
  * is removed, a host tag is marked as failed) so the next `loadScript` call does a fresh load.
+ * `attach` (putting the tag into the document) runs once the listeners are in place and before the
+ * timer is armed; when it throws, the load fails with `UnsupportedError` and nothing stays behind.
  * @param {HTMLScriptElement} el
  * @param {{ url: string, timeoutMs: number, owned: boolean, globalName?: string }} spec
+ * @param {() => void} [attach]
  * @returns {Promise<void>}
  */
-function watch(el, { url, timeoutMs, owned, globalName }) {
+function watch(el, { url, timeoutMs, owned, globalName }, attach) {
   return new Promise((resolve, reject) => {
     /** @type {ReturnType<typeof setTimeout>|undefined} */
     let timer;
@@ -123,6 +128,20 @@ function watch(el, { url, timeoutMs, owned, globalName }) {
     }
     el.addEventListener('load', onLoad);
     el.addEventListener('error', onError);
+    if (attach) {
+      try {
+        attach();
+      } catch (e) {
+        fail(
+          new UnsupportedError(`Cannot load ${url}: the document did not accept the script tag`, {
+            feature: 'script-loader',
+            details: { url },
+            cause: e,
+          })
+        );
+        return;
+      }
+    }
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       timer = setTimeout(() => {
         timer = undefined;
@@ -173,9 +192,9 @@ function inject(doc, url, { nonce, timeoutMs, attributes }) {
   }
   el.src = url;
   // Listeners are attached before the tag enters the document, so no event can be missed.
-  const loaded = watch(el, { url, timeoutMs, owned: true });
-  /** @type {any} */ (el)[STATE] = loaded;
-  parent.appendChild(el);
+  const loaded = watch(el, { url, timeoutMs, owned: true }, () => parent.appendChild(el));
+  // Remembered only while the tag is in the document (a refused tag was already dropped).
+  if (el.parentNode) /** @type {any} */ (el)[STATE] = loaded;
   return loaded;
 }
 
@@ -197,7 +216,8 @@ function inject(doc, url, { nonce, timeoutMs, attributes }) {
  * @param {LoadScriptOptions} [options]
  * @returns {Promise<any>}
  * @throws {ValidationError} (rejection) when `url` is not a non‑empty string
- * @throws {UnsupportedError} (rejection, `feature: 'script-loader'`) when there is no `document` (SSR)
+ * @throws {UnsupportedError} (rejection, `feature: 'script-loader'`) when there is no `document`
+ *   (SSR) or the document does not accept the tag (e.g. a Trusted Types policy)
  * @throws {NetworkError} (rejection) when the script fails to load, or loads without defining
  *   `globalName` (then `retryable: false`)
  * @throws {TimeoutError} (rejection) when the load takes longer than `timeoutMs`
@@ -225,17 +245,34 @@ export function loadScript(url, options = {}) {
     );
   }
 
-  const timeoutMs = o.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : Number(o.timeoutMs);
+  // A misconfigured budget (`null`, `'30s'`, `-1`) must not silently switch the timeout off.
+  const given = /** @type {unknown} */ (o.timeoutMs);
+  const budget =
+    typeof given === 'number' || (typeof given === 'string' && given.trim() !== '')
+      ? Number(given)
+      : NaN;
+  const timeoutMs = Number.isNaN(budget) || budget < 0 ? DEFAULT_TIMEOUT_MS : budget;
   /** @type {Promise<void>} */
   let loaded;
-  const el = findScript(doc, url, globalName !== undefined);
-  if (el && /** @type {any} */ (el)[STATE]) {
-    loaded = /** @type {any} */ (el)[STATE];
-  } else if (el) {
-    loaded = watch(el, { url, timeoutMs, owned: false, globalName });
-    /** @type {any} */ (el)[STATE] = loaded;
-  } else {
-    loaded = inject(doc, url, { nonce: o.nonce, timeoutMs, attributes: o.attributes });
+  try {
+    const el = findScript(doc, url, globalName !== undefined);
+    if (el && /** @type {any} */ (el)[STATE]) {
+      loaded = /** @type {any} */ (el)[STATE];
+    } else if (el) {
+      loaded = watch(el, { url, timeoutMs, owned: false, globalName });
+      /** @type {any} */ (el)[STATE] = loaded;
+    } else {
+      loaded = inject(doc, url, { nonce: o.nonce, timeoutMs, attributes: o.attributes });
+    }
+  } catch (e) {
+    // The document refused the tag (Trusted Types policy, an invalid attribute name, a frozen DOM).
+    return Promise.reject(
+      new UnsupportedError(`Cannot load ${url}: the document did not accept the script tag`, {
+        feature: 'script-loader',
+        details: { url },
+        cause: e,
+      })
+    );
   }
 
   return loaded.then(() => {
