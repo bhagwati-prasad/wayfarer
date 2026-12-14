@@ -123,7 +123,7 @@ const COMPUTED_TAGS = Object.freeze(['cheapest', 'fastest', 'best', 'earliest'])
 /** Departures between 06:00 and 22:00 (minutes of day) carry no sanity penalty. */
 const SANE_FROM = 6 * 60;
 const SANE_TO = 22 * 60;
-/** Minutes outside the sane window after which the penalty is 1 (02:00 is the worst departure). */
+/** Minutes outside those hours after which the penalty is 1 (02:00 is the worst departure). */
 const SANE_SPAN = 4 * 60;
 const DAY_MINUTES = 24 * 60;
 
