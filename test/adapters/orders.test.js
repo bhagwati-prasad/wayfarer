@@ -407,6 +407,15 @@ describe('toFlightOrderRequest', () => {
     expect(data.travelers[2].contact).toBeUndefined();
   });
 
+  it('unfolds a combined offer of split mode into the priced one-way offers', () => {
+    const outbound = { ...PRICED, id: '1', itineraries: [PRICED.itineraries[0]] };
+    const inbound = { ...PRICED, id: '2', itineraries: [PRICED.itineraries[1]] };
+    const combined = { ...OFFER, id: 's1:1+2', raw: [outbound, inbound] };
+    const { data } = toFlightOrderRequest({ offers: [combined] }, { travelers: TRAVELERS });
+    expect(data.flightOffers).toEqual([outbound, inbound]);
+    expect(data.travelers.map((t) => t.id)).toEqual(['1', '2', '3', '4']);
+  });
+
   it('accepts raw offers and Amadeus-shaped travelers as given', () => {
     const wireTravelers = createdFx.data.travelers;
     const { data } = toFlightOrderRequest([PRICED], { travelers: wireTravelers });
@@ -444,6 +453,82 @@ describe('toFlightOrderRequest', () => {
     }
   );
 
+  it('translates the offer ids a caller remark names, even when they collide with the new ids', () => {
+    // wire ids 2 and 3 with the same segment ids: renumbered to 1 and 2
+    const { data } = toFlightOrderRequest(
+      [
+        { ...PRICED, id: '2' },
+        { ...PRICED, id: '3' },
+      ],
+      {
+        travelers: TRAVELERS,
+        contact: CONTACT,
+        remarks: [
+          { text: 'RETURN LEG ONLY', flightOfferIds: ['3'] },
+          { text: 'BOTH LEGS', subType: 'ITINERARY', category: 'Z', flightOfferIds: ['2', '3'] },
+        ],
+      }
+    );
+    expect(data.flightOffers.map((fo) => fo.id)).toEqual(['1', '2']);
+    expect(data.remarks.general).toEqual([
+      {
+        subType: 'INVOICE',
+        text: 'GSTIN 29ABCDE1234F1Z5 ACME TRAVELS PVT LTD',
+        flightOfferIds: ['1', '2'],
+      },
+      { subType: 'GENERAL_MISCELLANEOUS', text: 'RETURN LEG ONLY', flightOfferIds: ['2'] },
+      { subType: 'ITINERARY', category: 'Z', text: 'BOTH LEGS', flightOfferIds: ['1', '2'] },
+    ]);
+  });
+
+  it('folds a selection the priced offer reflects only in part', () => {
+    const fdbs = (ancillaries, travelerId) =>
+      build({}, itineraryOf({ ancillaries }))
+        .data.flightOffers[0].travelerPricings.find((tp) => tp.travelerId === travelerId)
+        .fareDetailsBySegment.map((d) => d.additionalServices);
+    const bag = { id: 'a', serviceId: '1', type: 'baggage', passengerId: '1', quantity: 1 };
+    // same bag, same traveler: the priced object stays (weight details and all)
+    expect(fdbs([bag], '1')[0]).toEqual({
+      chargeableCheckedBags: { id: '1', weight: 10, weightUnit: 'KG' },
+    });
+    // another bag product, a bag for the infant, an extra service: the selection is folded in
+    expect(fdbs([{ ...bag, serviceId: '7' }], '1')[0]).toEqual({
+      chargeableCheckedBags: { id: '7', quantity: 1 },
+    });
+    expect(fdbs([{ ...bag, passengerId: '4' }], '4')[1]).toEqual({
+      chargeableCheckedBags: { id: '1', quantity: 1 },
+    });
+    const boarding = { id: 'b', serviceId: 'pb', type: 'priority_boarding', passengerId: '2' };
+    expect(fdbs([bag, boarding], '2')[0]).toEqual({ otherServices: ['PRIORITY_BOARDING'] });
+    // a selection scoped under another offer of the itinerary is not this offer's business
+    const foreign = { ...bag, serviceId: '7', segmentId: 's9:4:2' };
+    const other = fromFlightOffer({ ...PRICED, id: '4' }, { sessionId: 's9' });
+    const two = toFlightOrderRequest(
+      { offers: [OFFER, other], ancillaries: [foreign] },
+      { travelers: TRAVELERS }
+    ).data.flightOffers;
+    expect(two[0].travelerPricings[0].fareDetailsBySegment[0].additionalServices).toEqual({
+      chargeableCheckedBags: { id: '1', weight: 10, weightUnit: 'KG' },
+    });
+    expect(two[1].travelerPricings[0].fareDetailsBySegment[0].additionalServices).toEqual({
+      chargeableCheckedBags: { id: '7', quantity: 1 },
+    });
+  });
+
+  it('drops an associatedAdultId that names nobody in the order', () => {
+    const travelers = [...TRAVELERS.slice(0, 3), { ...TRAVELERS[3], associatedAdultId: 'ghost' }];
+    const { data } = build({ travelers });
+    expect(data.travelers[3]).toEqual({
+      id: '4',
+      dateOfBirth: '2025-06-06',
+      gender: 'MALE',
+      name: { firstName: 'Vir', lastName: 'Sharma' },
+    });
+    // a wire id is kept as it is
+    const wired = [...TRAVELERS.slice(0, 3), { ...TRAVELERS[3], associatedAdultId: '1' }];
+    expect(build({ travelers: wired }).data.travelers[3].associatedAdultId).toBe('1');
+  });
+
   it('refuses requests that cannot be built with a ValidationError', () => {
     const issueOf = (fn) => {
       try {
@@ -474,6 +559,18 @@ describe('toFlightOrderRequest', () => {
       path: 'travelers',
       code: 'count_mismatch',
       params: { expected: 4, actual: 2 },
+    });
+    // an Offer that lost its wire payload cannot be booked (C-3)
+    const bare = { ...OFFER };
+    delete bare.raw;
+    expect(
+      issueOf(() => toFlightOrderRequest({ offers: [bare] }, { travelers: TRAVELERS }))
+    ).toMatchObject({ path: 'offers[0].raw', code: 'missing_raw' });
+    const crowd = new Array(19).fill(TRAVELERS[0]);
+    expect(issueOf(() => toFlightOrderRequest(itineraryOf(), { travelers: crowd }))).toMatchObject({
+      path: 'travelers',
+      code: 'too_many',
+      params: { max: 18, actual: 19 },
     });
     // card data never leaves through the SDK (C-29)
     const card = { creditCard: { brand: 'VISA', number: '4111111111111111', securityCode: '737' } };
@@ -824,6 +921,52 @@ describe('toPatchRequest', () => {
       });
     }
   );
+
+  it('accepts the order, its envelope or { offers, travelers } as context and addresses whole slices', () => {
+    const bag = {
+      passengerId: '3',
+      sliceId: `${ORDER_ID}:1:1`,
+      quantity: 1,
+      serviceId: '1',
+      type: 'cabin_baggage',
+    };
+    const expected = [
+      {
+        type: 'flight-offer',
+        id: '1',
+        travelerPricings: [
+          {
+            travelerId: '3',
+            fareOption: 'STANDARD',
+            travelerType: 'CHILD',
+            fareDetailsBySegment: [
+              {
+                segmentId: '11',
+                additionalServices: { chargeableCabinBags: { id: '1', quantity: 1 } },
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    expect(toPatchRequest({ bags: [bag] }, ticketedFx).data.flightOffers).toEqual(expected);
+    expect(toPatchRequest({ bags: [bag] }, ticketedFx.data).data.flightOffers).toEqual(expected);
+    const loose = { offers: booking.itinerary.offers, travelers: ticketedFx.data.travelers };
+    expect(toPatchRequest({ bags: bag }, loose).data.flightOffers).toEqual(expected);
+    // an undisclosed gender travels as UNDISCLOSED
+    const name = {
+      passengerId: '2',
+      fields: { gender: 'X', genderDetail: 'undisclosed', dob: '1990-07-24' },
+    };
+    expect(toPatchRequest({ name }, loose).data.travelers).toEqual([
+      {
+        id: '2',
+        dateOfBirth: '1990-07-24',
+        gender: 'UNDISCLOSED',
+        name: { firstName: 'PRIYA', lastName: 'SHARMA' },
+      },
+    ]);
+  });
 
   it('returns the bare envelope for nothing and refuses entries it cannot locate', () => {
     expect(toPatchRequest({})).toEqual({ data: { type: 'flight-order' } });
@@ -1311,6 +1454,132 @@ describe('fromFlightOrder — order-ticketed.json', () => {
     expect(snapshot(order)).toBe(before);
     // an order without card data is kept by reference
     expect(booking.raw).toBe(ticketedFx.data);
+  });
+});
+
+describe('fromFlightOrder — split booking (two one-way offers)', () => {
+  /** The ticketed round trip re-cut as two one-way offers with a record each. */
+  function splitOrder() {
+    const order = copy(ticketedFx.data);
+    const [offer] = order.flightOffers;
+    const part = (id, itinerary, segmentId, grandTotal) => ({
+      ...copy(offer),
+      id,
+      itineraries: [offer.itineraries[itinerary]],
+      price: { ...offer.price, total: grandTotal, grandTotal },
+      travelerPricings: offer.travelerPricings.map((tp) => ({
+        ...tp,
+        fareDetailsBySegment: tp.fareDetailsBySegment.filter((d) => d.segmentId === segmentId),
+      })),
+    });
+    order.flightOffers = [part('1', 0, '2', '16000.00'), part('2', 1, '11', '16017.54')];
+    order.associatedRecords = [
+      {
+        reference: 'AAA111',
+        originSystemCode: 'GDS',
+        flightOfferId: '1',
+        creationDate: '2026-10-18T14:42:00.000',
+      },
+      {
+        reference: 'BBB222',
+        originSystemCode: 'GDS',
+        flightOfferId: '2',
+        creationDate: '2026-10-18T14:43:00.000',
+      },
+      { reference: 'H7K2PQ', originSystemCode: 'AI', flightOfferId: '2' },
+    ];
+    order.formOfPayments = [
+      { other: { method: 'CASH', flightOfferIds: ['1'] } },
+      { other: { method: 'ACCOUNT', flightOfferIds: ['2'] } },
+    ];
+    return order;
+  }
+
+  it('keeps one record per offer, sums the offers and scopes segments under their own offer', () => {
+    const booking = fromFlightOrder({ data: splitOrder(), dictionaries: ticketedFx.dictionaries });
+    expect(booking.status).toBe('ticketed');
+    expect(booking.pnr).toBe('AAA111');
+    expect(booking.airlineLocators).toEqual([{ airline: 'AI', locator: 'H7K2PQ' }]);
+    expect(booking.records.map((r) => [r.reference, r.system, r.offerId])).toEqual([
+      ['AAA111', 'GDS', `${ORDER_ID}:1`],
+      ['BBB222', 'GDS', `${ORDER_ID}:2`],
+      ['H7K2PQ', 'AI', `${ORDER_ID}:2`],
+    ]);
+    expect(booking.createdAt).toBe('2026-10-18T14:42:00.000');
+    expect(booking.itinerary.offers.map((o) => o.id)).toEqual([`${ORDER_ID}:1`, `${ORDER_ID}:2`]);
+    expect(booking.itinerary.price.total).toEqual(TOTAL);
+    expect(booking.itinerary.passengers).toEqual({ adults: 2, children: 1, infants: 1 });
+    expect(booking.tickets[0].segmentIds).toEqual([`${ORDER_ID}:1:2`, `${ORDER_ID}:2:11`]);
+    expect(booking.payment.total).toEqual(TOTAL);
+    expect(booking.payment.methods).toEqual([
+      { type: 'cash', amount: INR('16000.00') },
+      { type: 'account', amount: INR('16017.54') },
+    ]);
+    // bags are listed per offer; each one-way offer is one segment
+    expect(booking.itinerary.ancillaries.map((a) => [a.passengerId, a.segmentId])).toEqual([
+      ['1', `${ORDER_ID}:1:2`],
+      ['2', `${ORDER_ID}:1:2`],
+      ['3', `${ORDER_ID}:1:2`],
+      ['1', `${ORDER_ID}:2:11`],
+      ['2', `${ORDER_ID}:2:11`],
+      ['3', `${ORDER_ID}:2:11`],
+    ]);
+  });
+
+  it('counts the other passenger types and prefers the billed total', () => {
+    const order = splitOrder();
+    const types = ['SENIOR', 'YOUNG', 'SEATED_INFANT', 'HELD_INFANT'];
+    for (const offer of order.flightOffers) {
+      offer.travelerPricings.forEach((tp, i) => (tp.travelerType = types[i]));
+      offer.price.billingCurrency = 'USD';
+    }
+    order.flightOffers[0].billedPrice = { currency: 'USD', grandTotal: '190.10' };
+    order.flightOffers[1].billedPrice = { grandTotal: '191' };
+    delete order.tickets;
+    const booking = fromFlightOrder({ data: order });
+    expect(booking.itinerary.passengers).toEqual({
+      adults: 0,
+      children: 0,
+      infants: 1,
+      seniors: 1,
+      youth: 1,
+      infantsSeated: 1,
+    });
+    expect(booking.travelers.map((t) => t.type)).toEqual(['SRC', 'YTH', 'INS', 'INF']);
+    expect(booking.payment.total).toEqual({ amount: '381.10', currency: 'USD' });
+    expect(booking.payment.due).toEqual({ amount: '381.10', currency: 'USD' });
+    expect(booking.payment.paid).toEqual({ amount: '0.00', currency: 'USD' });
+  });
+
+  it('prices bags that are bookable by itinerary once per slice', () => {
+    const order = copy(heldFx.data);
+    const included = { bags: { 1: { ...heldFx.included.bags['1'], bookableByItinerary: true } } };
+    order.flightOffers[0].travelerPricings[0].fareDetailsBySegment[0].additionalServices = {
+      chargeableCheckedBags: { id: '1', quantity: 2 },
+    };
+    const { ancillaries } = fromFlightOrder({ data: order, included }).itinerary;
+    expect(ancillaries.filter((a) => a.passengerId === '1')).toEqual([
+      {
+        id: `${HELD_ID}:1:baggage:1:1:0`,
+        serviceId: '1',
+        type: 'baggage',
+        quantity: 2,
+        price: INR('3000.00'),
+        passengerId: '1',
+        detail: '2 bags',
+        segmentId: `${HELD_ID}:1:2`,
+      },
+      {
+        id: `${HELD_ID}:1:baggage:1:1:1`,
+        serviceId: '1',
+        type: 'baggage',
+        quantity: 1,
+        price: INR('1500.00'),
+        passengerId: '1',
+        detail: '10 KG',
+        segmentId: `${HELD_ID}:1:11`,
+      },
+    ]);
   });
 });
 
@@ -2018,6 +2287,28 @@ describe('fromRefundPreview', () => {
     expect(fromRefundPreview(order)).toBeUndefined();
     expect(fromRefundPreview(createdFx)).toBeUndefined();
     expect(fromRefundPreview(undefined)).toBeUndefined();
+  });
+
+  it('never carries the card of a refund preview along (C-29)', () => {
+    const order = copy(ticketedFx.data);
+    order.flightOffers[0].fareRules.rules[0].refundingPreview.paymentDetails = [
+      { creditCard: { brand: 'VISA', number: '4111111111111111', securityCode: '8642' } },
+    ];
+    const before = snapshot(order);
+    for (const input of [
+      { data: order },
+      order,
+      order.flightOffers,
+      order.flightOffers[0].fareRules,
+    ]) {
+      const quote = fromRefundPreview(input);
+      expect(quote.refundMethods).toEqual(['original']);
+      const serialised = JSON.stringify([quote, fromRebookRules(input)]);
+      expect(serialised).not.toContain('4111111111111111');
+      expect(serialised).not.toContain('8642');
+      expect(serialised).toContain('XXXXXXXXXXXX1111');
+    }
+    expect(snapshot(order)).toBe(before);
   });
 
   it('refuses previews in different currencies', () => {

@@ -501,6 +501,32 @@ function redactOrder(order) {
 }
 
 /**
+ * `redactOrder` for whatever the fare‑rule readers accept (a `FareRules` object, an offer, an order, an
+ * envelope, a list of those): the same value when it holds no card data, else a copy without it.
+ */
+function redactAny(node) {
+  if (Array.isArray(node)) {
+    let changed = false;
+    const out = node.map((entry) => {
+      const next = redactAny(entry);
+      if (next !== entry) changed = true;
+      return next;
+    });
+    return changed ? out : node;
+  }
+  if (!isObject(node)) return node;
+  if (Array.isArray(node.rules)) return redactOffer({ fareRules: node }).fareRules;
+  let out = redactOffer(redactOrder(node));
+  for (const key of ['data', 'raw']) {
+    const inner = out[key];
+    if (typeof inner !== 'object' || inner === null) continue;
+    const next = redactAny(inner);
+    if (next !== inner) out = { ...out, [key]: next };
+  }
+  return out;
+}
+
+/**
  * SDK / wire forms of payment → `FormOfPayment[]` for Create Orders and issuance (§2.7, C‑29): a method
  * name (`'cash'`, `'account'`, `'check'`, `'nonrefundable'`, `'pyton'`; unknown names upper‑cased for
  * the backend to judge), `{ method, flightOfferIds? }`, a wire `{ other: { method } }` or a `b2bWallet`
@@ -1449,6 +1475,34 @@ function offerToBook(raw, selections) {
   return reflected ? clone(raw) : folded;
 }
 
+/**
+ * The offers of an itinerary as bookable inputs: `Offer`s with their priced `FlightOffer` on `raw`, or
+ * raw `FlightOffer`s. A combined offer of split mode (`raw` = the array of priced one‑way offers) is
+ * unfolded into its parts, since Amadeus books them side by side. An `Offer` without its wire payload
+ * cannot be booked (C‑3: requests are rebuilt from `raw`).
+ * @throws {ValidationError}
+ */
+function bookableOffers(list) {
+  /** @type {Record<string, any>[]} */
+  const out = [];
+  objects(list).forEach((offer, index) => {
+    if (Array.isArray(offer.raw)) {
+      out.push(...objects(offer.raw));
+      return;
+    }
+    const raw = rawOf(offer);
+    if (Array.isArray(raw.slices) && !Array.isArray(raw.itineraries)) {
+      throw invalid(
+        'The offer carries no priced FlightOffer (raw) to book',
+        `offers[${index}].raw`,
+        'missing_raw'
+      );
+    }
+    out.push(offer);
+  });
+  return out;
+}
+
 /** True when offer ids and segment ids are unique across the offers. */
 function idsUnique(offers) {
   const offerIds = new Set();
@@ -1543,7 +1597,7 @@ function wireSlots(itinerarySlots, flightOffers) {
 export function toFlightOrderRequest(itinerary, options = {}) {
   const o = isObject(options) ? options : {};
   const it = Array.isArray(itinerary) ? { offers: itinerary } : isObject(itinerary) ? itinerary : {};
-  const inputs = objects(it.offers).filter((offer) => isObject(rawOf(offer)));
+  const inputs = bookableOffers(it.offers);
   if (inputs.length === 0) {
     throw invalid('At least one priced flight offer is required to create an order', 'offers', 'empty');
   }
@@ -1634,10 +1688,14 @@ export function toFlightOrderRequest(itinerary, options = {}) {
   const remarks = { general: metadataRemarks(o.metadata), airline: [] };
   const invoiceRemark = gstRemark(contact?.gst, offerIds);
   if (invoiceRemark) remarks.general.push(invoiceRemark);
-  collectRemarks(o.remarks, remarks);
-  for (const remark of [...remarks.general, ...remarks.airline]) {
-    if (Array.isArray(remark.flightOfferIds)) {
-      remark.flightOfferIds = translateOfferIds(remark.flightOfferIds);
+  const extra = collectRemarks(o.remarks, { general: [], airline: [] });
+  for (const kind of ['general', 'airline']) {
+    for (const remark of extra[kind]) {
+      // the caller names offers by the ids it holds; the body may have renumbered them
+      if (Array.isArray(remark.flightOfferIds)) {
+        remark.flightOfferIds = translateOfferIds(remark.flightOfferIds);
+      }
+      remarks[kind].push(remark);
     }
   }
   put(data, 'remarks', finishRemarks(remarks));
@@ -2396,14 +2454,16 @@ function descriptionsOf(rule) {
  * of the offers with whether a permitting rule names them (`applicability.travelerIds`); `notes` are the
  * rule descriptions. The input may be a `FareRules` object (pass its offer as `ctx.offers`), a
  * `FlightOffer` / `Offer`, a list of those, a wire order / envelope or a `Booking`; slice ids are scoped
- * like `fromFlightOrder` does (`ctx.sessionId`, else the order id). The input stays on `raw`.
+ * like `fromFlightOrder` does (`ctx.sessionId`, else the order id). The input stays on `raw` (card
+ * data in refund previews masked, as on `Booking.raw`).
  * @param {unknown} fareRules
  * @param {{ sessionId?: string, bookingId?: string, offers?: (Record<string, unknown>|Offer)[], offer?: Record<string, unknown>|Offer }} [ctx]
  * @returns {ChangeOptions & { raw: unknown }}
  */
 export function fromRebookRules(fareRules, ctx = {}) {
   const c = isObject(ctx) ? ctx : {};
-  const { sets, orderId } = ruleSets(fareRules, c);
+  const input = redactAny(fareRules);
+  const { sets, orderId } = ruleSets(input, c);
   const scope = str(c.sessionId) ?? str(c.bookingId) ?? orderId;
   /** @type {ChangeOptions['slices']} */
   const slices = [];
@@ -2475,7 +2535,7 @@ export function fromRebookRules(fareRules, ctx = {}) {
     slices,
     passengers: [...passengers].map(([passengerId, changeable]) => ({ passengerId, changeable })),
     notes: uniq(notes),
-    raw: fareRules,
+    raw: input,
   };
 }
 
@@ -2501,7 +2561,8 @@ const REFUND_FIELDS = Object.freeze([
  * refund with the order total as `nonRefundable`; refund rules without any preview — or no refund rule
  * at all — give `undefined` (nothing to quote from). `id` ← `ctx.id` (else `<bookingId>:cancel`),
  * `bookingId` ← `ctx.bookingId` or the order id, `scope: {}`, `voidEligible: false`, `expiresAt` ←
- * `ctx.expiresAt` (else `''`); the input stays on `raw`. Inputs as for `fromRebookRules`.
+ * `ctx.expiresAt` (else `''`); the input stays on `raw`, with any card data of `paymentDetails` masked
+ * (C‑29). Inputs as for `fromRebookRules`.
  * @param {unknown} fareRules
  * @param {{ id?: string, bookingId?: string, expiresAt?: DateTime, offers?: (Record<string, unknown>|Offer)[], offer?: Record<string, unknown>|Offer }} [ctx]
  * @returns {(CancelQuote & { raw: unknown })|undefined}
@@ -2509,7 +2570,8 @@ const REFUND_FIELDS = Object.freeze([
  */
 export function fromRefundPreview(fareRules, ctx = {}) {
   const c = isObject(ctx) ? ctx : {};
-  const { sets, orderId } = ruleSets(fareRules, c);
+  const input = redactAny(fareRules);
+  const { sets, orderId } = ruleSets(input, c);
   const rules = sets.flatMap(({ fareRules: rulesObject }) =>
     rulesIn(rulesObject, REFUND_CATEGORIES).map((rule) => ({
       rule,
@@ -2577,7 +2639,7 @@ export function fromRefundPreview(fareRules, ctx = {}) {
       : [],
     voidEligible: false,
     expiresAt: str(c.expiresAt) ?? '',
-    raw: fareRules,
+    raw: input,
   };
   if (previews.length) {
     quote.breakdown = {
