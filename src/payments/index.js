@@ -125,13 +125,6 @@ import { cardBrand as detectCardBrand, schemas, validate } from '../utils/valida
  */
 
 /**
- * One caller of `waitForResult` on the shared poller of an intent: its promise, its own deadline
- * and the clean‑up of its abort listener.
- * @typedef {{ resolve: (intent: PaymentIntent) => void, reject: (error: unknown) => void,
- *   timeoutMs: number, deadline: unknown, overdue: boolean, detach: () => void }} Waiter
- */
-
-/**
  * UI hooks of `pay` / `retry` / `handleAction` (`PaymentUiOptions` plus the booking step).
  * @typedef {PaymentUiOptions & { onPaid?: OnPaid }} PaymentsUi
  */
@@ -341,7 +334,10 @@ const FAILURE_REASONS = Object.freeze({
   AUTHENTICATION_REQUIRED: 'requires_action',
 });
 
-/** Statuses a gateway adapter may report → the SDK's vocabulary. */
+/**
+ * Statuses a gateway adapter may report → the SDK's vocabulary. Anything else is `processing`: the
+ * backend, which hears of it next, decides.
+ */
 const GATEWAY_STATUSES = Object.freeze({
   succeeded: 'succeeded',
   success: 'succeeded',
@@ -352,13 +348,37 @@ const GATEWAY_STATUSES = Object.freeze({
   completed: 'succeeded',
   processing: 'processing',
   pending: 'processing',
+  approved: 'processing',
+  created: 'processing',
+  requires_capture: 'processing',
   requires_action: 'requires_action',
+  payer_action_required: 'requires_action',
   failed: 'failed',
   error: 'failed',
   declined: 'failed',
+  rejected: 'failed',
+  denied: 'failed',
+  refused: 'failed',
+  expired: 'failed',
+  timeout: 'failed',
+  timed_out: 'failed',
+  requires_payment_method: 'failed',
   cancelled: 'cancelled',
   canceled: 'cancelled',
   dismissed: 'cancelled',
+  abandoned: 'cancelled',
+  voided: 'cancelled',
+});
+
+/** Failed statuses that say why by themselves → the failure code used when the payload names none. */
+const GATEWAY_STATUS_CODES = Object.freeze({
+  declined: 'DECLINED',
+  rejected: 'DECLINED',
+  denied: 'DECLINED',
+  refused: 'DECLINED',
+  expired: 'EXPIRED',
+  timeout: 'EXPIRED',
+  timed_out: 'EXPIRED',
 });
 
 // ── pure helpers ─────────────────────────────────────────────────────────────────────────────────
@@ -528,8 +548,9 @@ function abortErrorOf(signal) {
  * What a gateway adapter's `confirm` / `handleAction` resolved with, in the SDK's vocabulary: the
  * status, the proof to hand to the backend (the adapter's `error` object never travels) and, for
  * `failed` / `cancelled`, the error to reject with — the adapter's own `PaymentError` when it sent
- * one in `payload.error` (Stripe, Razorpay), else one built from `payload.code` / `payload.message`.
- * An error whose reason is `cancelled` makes the outcome `cancelled`, whatever the status said.
+ * one in `payload.error` (Stripe, Razorpay), else one built from `payload.code` / `payload.message`
+ * (or from a status that says why, such as `expired`). An error whose reason is `cancelled` makes
+ * the outcome `cancelled`, whatever the status said.
  * @param {unknown} result
  * @param {{ intent: { id?: string, bookingId?: string }, gateway: string, code: string, message: string }} fallback
  *   `code` / `message`: what a failure without details is reported as
@@ -555,8 +576,11 @@ function gatewayOutcome(result, fallback) {
       error = cancelledError(fallback.intent);
     } else {
       const source = isObjectLike(given) ? given : raw || {};
+      const said = isObjectLike(result) ? String(result.status ?? '').toLowerCase() : '';
       error = new PaymentError(str(source.message) || fallback.message, {
-        reason: reasonOf(source.code || source.reason || fallback.code),
+        reason: reasonOf(
+          source.code || source.reason || GATEWAY_STATUS_CODES[said] || fallback.code
+        ),
         details: { intentId: fallback.intent.id, gateway: fallback.gateway },
       });
     }
@@ -869,7 +893,7 @@ export function createPayments(options = {}) {
    *   resuming: Promise<(PaymentResult & { state?: object }) | null> | null,
    *   guards: Map<string, Function>, offs: Array<() => void>,
    *   announced: Map<string, string>, unsettled: Set<string>, saving: Set<string>,
-   *   ended: 'cleared'|'destroyed'|null,
+   *   pricing: Promise<unknown>, ended: 'cleared'|'destroyed'|null,
    *   methodsFor: string|null, quoteFor: { bookingId: string, method: string|null }|null,
    * }}
    */
@@ -1539,7 +1563,26 @@ export function createPayments(options = {}) {
   }
 
   /**
-   * Payable total after surcharges, credits and FX for the chosen method. Effects: net
+   * Run a request that prices the booking (`quote`, `credits.apply`, `credits.remove`) after the
+   * ones issued before it. The quote in the slice is what the next intent is keyed to, so it must
+   * be the answer to the last request made — never an older answer that happened to arrive later.
+   * @template T
+   * @param {NonNullable<typeof a>} at
+   * @param {() => Promise<T>} task
+   * @returns {Promise<T>}
+   */
+  function priced(at, task) {
+    const run = at.pricing.then(task, task);
+    at.pricing = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  /**
+   * Payable total after surcharges, credits and FX for the chosen method. Requests that price a
+   * booking are answered in the order they were made. Effects: net
    * `POST /bookings/{id}/payment-quote` · state `payment.quote`, `payment.credits`.
    * @param {string|undefined} bookingId
    * @param {PaymentQuoteParams} params
@@ -1551,17 +1594,19 @@ export function createPayments(options = {}) {
     const at = need('quote');
     const id = bookingIdOf(bookingId, 'quote');
     const p = methodParams(params, 'quote');
-    const res = await at.http.post(
-      at.endpoints.get('payments.quote', { id }),
-      pickDefined(p, QUOTE_KEYS),
-      requestOpts(opts)
-    );
-    const quote = asQuote(unwrap(res));
-    if (live(at)) {
-      at.quoteFor = { bookingId: id, method: p.method };
-      commit(at, { quote, credits: Array.isArray(quote.credits) ? quote.credits : [] }, 'quote');
-    }
-    return quote;
+    return priced(at, async () => {
+      const res = await at.http.post(
+        at.endpoints.get('payments.quote', { id }),
+        pickDefined(p, QUOTE_KEYS),
+        requestOpts(opts)
+      );
+      const quote = asQuote(unwrap(res));
+      if (live(at)) {
+        at.quoteFor = { bookingId: id, method: p.method };
+        commit(at, { quote, credits: Array.isArray(quote.credits) ? quote.credits : [] }, 'quote');
+      }
+      return quote;
+    });
   }
 
   /**
@@ -1639,17 +1684,20 @@ export function createPayments(options = {}) {
         'one of wallet, points, giftCardCode or voucherId is required'
       );
     }
-    if (at.quoteFor && at.quoteFor.bookingId === id && at.quoteFor.method) {
-      body.method = at.quoteFor.method;
-    }
-    const res = await at.http.post(
-      at.endpoints.get('payments.credits.apply', { id }),
-      body,
-      requestOpts(opts)
-    );
-    const quote = asQuote(unwrap(res));
-    creditsChanged(at, id, quote, 'credits/apply');
-    return quote;
+    return priced(at, async () => {
+      // The method the booking was last quoted for travels along, so the surcharge stays right.
+      if (at.quoteFor && at.quoteFor.bookingId === id && at.quoteFor.method) {
+        body.method = at.quoteFor.method;
+      }
+      const res = await at.http.post(
+        at.endpoints.get('payments.credits.apply', { id }),
+        body,
+        requestOpts(opts)
+      );
+      const quote = asQuote(unwrap(res));
+      creditsChanged(at, id, quote, 'credits/apply');
+      return quote;
+    });
   }
 
   /**
@@ -1665,13 +1713,15 @@ export function createPayments(options = {}) {
     const at = need('credits.remove');
     const id = bookingIdOf(bookingId, 'credits.remove');
     if (!str(type)) throw invalid('credits.remove', 'type', 'required', 'type is required');
-    const res = await at.http.delete(
-      at.endpoints.get('payments.credits.remove', { id }),
-      requestOpts(opts, { query: { type: str(type) } })
-    );
-    const quote = asQuote(unwrap(res));
-    creditsChanged(at, id, quote, 'credits/remove');
-    return quote;
+    return priced(at, async () => {
+      const res = await at.http.delete(
+        at.endpoints.get('payments.credits.remove', { id }),
+        requestOpts(opts, { query: { type: str(type) } })
+      );
+      const quote = asQuote(unwrap(res));
+      creditsChanged(at, id, quote, 'credits/remove');
+      return quote;
+    });
   }
 
   /** @type {PaymentsPort['credits']['applied']} */
@@ -2010,6 +2060,12 @@ export function createPayments(options = {}) {
   function watch(at, id, intervalMs, opts) {
     const running = at.waits.get(id);
     if (running) return running;
+    /**
+     * One caller of `waitForResult` on this poller: its promise, its own deadline and the clean‑up
+     * of its abort listener.
+     * @typedef {{ resolve: (intent: PaymentIntent) => void, reject: (error: unknown) => void,
+     *   timeoutMs: number, deadline: unknown, overdue: boolean, detach: () => void }} Waiter
+     */
     /** @type {Set<Waiter>} */
     const waiters = new Set();
     /** @type {unknown} */
@@ -3147,6 +3203,7 @@ export function createPayments(options = {}) {
       announced: new Map(),
       unsettled: new Set(),
       saving: new Set(),
+      pricing: Promise.resolve(),
       ended: null,
       methodsFor: null,
       quoteFor: null,
@@ -3194,6 +3251,7 @@ export function createPayments(options = {}) {
       announced: new Map(),
       unsettled: new Set(),
       saving: new Set(),
+      pricing: Promise.resolve(),
       ended: null,
       methodsFor: null,
       quoteFor: null,

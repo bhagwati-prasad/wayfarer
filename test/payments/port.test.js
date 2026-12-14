@@ -4,6 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { createNullPaymentsPort, isPaymentsPort } from '../../src/payments/port.js';
 import { createPayments } from '../../src/payments/index.js';
 import { defineConfig } from '../../src/core/config.js';
+import { createTestClient } from '../helpers/ctx.js';
 import { SdkError, UnsupportedError } from '../../src/errors/index.js';
 
 describe('createNullPaymentsPort', () => {
@@ -125,6 +126,48 @@ describe('createNullPaymentsPort', () => {
     const real = createPayments();
     for (const name of Object.keys(p).filter((k) => k !== 'isNull')) {
       expect(typeof real[name], name).toBe(typeof p[name]);
+    }
+  });
+});
+
+describe('the null port a client runs on', () => {
+  /** Dotted paths of every function of a port (`credits.apply`, `gateways.list`, …). */
+  function surface(port, prefix = '') {
+    return Object.keys(port).flatMap((key) => {
+      const value = port[key];
+      if (typeof value === 'function') return [`${prefix}${key}`];
+      return value && typeof value === 'object' ? surface(value, `${prefix}${key}.`) : [];
+    });
+  }
+
+  it('is, member for member, the port of this script (createClient without config.payments)', async () => {
+    const client = createTestClient({ isolate: true });
+    try {
+      const installed = client.payments;
+      const reference = createNullPaymentsPort();
+      expect(installed.isNull).toBe(true);
+      expect(isPaymentsPort(installed)).toBe(true);
+      // Everything the client's own null port offers, this one offers too (plus `destroy`).
+      const offered = surface(reference);
+      for (const path of surface(installed)) expect(offered, path).toContain(path);
+      expect(surface(installed).length).toBeGreaterThanOrEqual(offered.length - 1);
+      // Same answers: the same rejection for an operation, the same empty reads.
+      const [mine, theirs] = await Promise.all([
+        reference.pay('bkg_1', { method: 'card' }).catch((e) => e),
+        installed.pay('bkg_1', { method: 'card' }).catch((e) => e),
+      ]);
+      expect(theirs).toBeInstanceOf(UnsupportedError);
+      expect([theirs.feature, theirs.code, theirs.message]).toEqual([
+        mine.feature,
+        mine.code,
+        mine.message,
+      ]);
+      expect(installed.intent()).toBe(reference.intent());
+      expect(installed.credits.applied()).toEqual(reference.credits.applied());
+      expect(installed.gateways.list()).toEqual(reference.gateways.list());
+      expect(() => installed.gateways.get('stripe')).toThrow(UnsupportedError);
+    } finally {
+      client.destroy();
     }
   });
 });

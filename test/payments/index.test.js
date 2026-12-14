@@ -3045,6 +3045,45 @@ describe('money safety — idempotent creation, a single confirm', () => {
     expect(types(t, 'payment:succeeded')).toHaveLength(1);
   });
 
+  it('prices a booking in the order asked, so the quote an intent is keyed to is never an older one', async () => {
+    const { port } = setup();
+    const order = [];
+    server.use(
+      msw.post(`${BASE}/v1/bookings/:id/payment-quote`, () => {
+        order.push('quote');
+      }),
+      msw.post(`${BASE}/v1/bookings/:id/credits`, () => {
+        order.push('credits');
+      })
+    );
+    const slow = gate('post', '/v1/bookings/:id/payment-quote');
+    const quoting = port.quote(BOOKING, { method: 'card' });
+    await slow.reached();
+    // Asked while the quote is still on its way: it waits its turn instead of racing it.
+    const applying = port.credits.apply(BOOKING, { wallet: 'max' });
+    const removing = port.credits.remove(BOOKING, 'ota_wallet');
+    const again = port.credits.apply(BOOKING, { voucherId: 'vch_100' });
+    await pause(10);
+    expect(order).toEqual([]);
+    slow.open();
+    const [first, second, third, last] = await Promise.all([quoting, applying, removing, again]);
+    expect(order).toEqual(['quote', 'credits', 'credits']);
+    expect(first.payable.amount).toBe('12750.00');
+    expect(second.payable.amount).toBe('11220.00');
+    expect(third.payable.amount).toBe('12750.00');
+    // 12500 - 100 voucher = 12400; + 2 % card surcharge = 12648
+    expect(last.payable.amount).toBe('12648.00');
+    expect(port.quoteState()).toBe(last);
+    expect(port.credits.applied().map((c) => c.type)).toEqual(['voucher']);
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    expect(intent.amount.amount).toBe('12648.00');
+    // A request that fails does not hold up the ones behind it.
+    const failing = rejection(port.credits.apply(BOOKING, { giftCardCode: 'NOPE' }));
+    const after = port.quote(BOOKING, { method: 'upi' });
+    expect((await failing).code).toBe('GIFT_CARD_INVALID');
+    expect((await after).payable.amount).toBe('12400.00');
+  });
+
   it('validates a wallet credit before the network: a Money above zero, or max', async () => {
     const { port } = setup();
     const posts = spy('post', '/v1/bookings/:id/credits');
@@ -3115,6 +3154,69 @@ describe('gateway outcomes', () => {
     expect(paid.status).toBe('succeeded');
     expect(confirms.map((c) => c.body)).toEqual([{ gatewayPayload: { paymentIntentId: 'gw_1' } }]);
     expect(t.store.get('payment.error')).toBeNull();
+  });
+
+  it('maps every status a gateway may report', async () => {
+    let next = { status: 'succeeded' };
+    const adapter = fakeGateway({ tokenize: undefined, confirm: vi.fn(async () => next) });
+    const { port } = setup({ gateway: adapter });
+    const confirms = spy('post', '/v1/payments/:id/confirm');
+    const cancels = spy('post', '/v1/payments/:id/cancel');
+    const cases = [
+      // [what the adapter says, what the backend is told | the reason the caller gets]
+      ['succeeded', { posted: 'succeeded' }],
+      ['SUCCESS', { posted: 'succeeded' }],
+      ['paid', { posted: 'succeeded' }],
+      ['captured', { posted: 'succeeded' }],
+      ['authorized', { posted: 'succeeded' }],
+      ['completed', { posted: 'succeeded' }],
+      ['processing', { posted: 'processing' }],
+      ['pending', { posted: 'processing' }],
+      ['approved', { posted: 'processing' }],
+      ['requires_capture', { posted: 'processing' }],
+      ['requires_action', { posted: 'requires_action' }],
+      ['something-new', { posted: 'processing' }],
+      [undefined, { posted: 'processing' }],
+      ['failed', { reason: 'declined' }],
+      ['error', { reason: 'declined' }],
+      ['declined', { reason: 'declined' }],
+      ['rejected', { reason: 'declined' }],
+      ['requires_payment_method', { reason: 'declined' }],
+      ['expired', { reason: 'expired' }],
+      ['timeout', { reason: 'expired' }],
+      ['cancelled', { reason: 'cancelled' }],
+      ['canceled', { reason: 'cancelled' }],
+      ['dismissed', { reason: 'cancelled' }],
+      ['voided', { reason: 'cancelled' }],
+    ];
+    for (const [index, [status, expected]] of cases.entries()) {
+      const intent = await port.createIntent(`bkg_status_${index}`, { method: 'card' });
+      next = status === undefined ? {} : { status };
+      const before = [confirms.length, cancels.length];
+      const outcome = await port.confirm(intent.id, { element }).then(
+        () => ({}),
+        (error) => ({ error })
+      );
+      if (expected.posted) {
+        expect(outcome.error, String(status)).toBeUndefined();
+        expect(confirms.at(-1).body, String(status)).toEqual({
+          gatewayPayload: { status: expected.posted },
+        });
+        expect(cancels.length, String(status)).toBe(before[1]);
+      } else {
+        expect(outcome.error, String(status)).toBeInstanceOf(PaymentError);
+        expect(outcome.error.reason, String(status)).toBe(expected.reason);
+        // Nothing that failed or was abandoned is ever reported to the backend as a confirm…
+        expect(confirms.length, String(status)).toBe(before[0]);
+        // …and only a customer who backed out cancels the intent there.
+        expect(cancels.length - before[1], String(status)).toBe(
+          expected.reason === 'cancelled' ? 1 : 0
+        );
+        expect(port.status(), String(status)).toBe(
+          expected.reason === 'cancelled' ? 'cancelled' : 'failed'
+        );
+      }
+    }
   });
 
   it('treats a gateway error that says cancelled as a dismissal: the intent is cancelled on the backend', async () => {
