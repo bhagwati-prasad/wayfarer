@@ -10,10 +10,11 @@
  * clock of the first / last segment (never converted to the host zone) and money is compared through
  * `utils/money.js`. `createFiltersModule(ctx)` exposes the same functions as `client.filters`.
  * It must not perform I/O, read or write the store, emit events, start timers, log, keep
- * module-level mutable state or mutate its inputs; the only error it throws is `ValidationError`.
+ * module-level mutable state or mutate its inputs; the only errors it throws are `ValidationError`
+ * (a bad sort, weight, bin count or slice index) and `ConfigError` (a context without `access`).
  */
 
-import { ValidationError } from '../errors/index.js';
+import { ConfigError, ValidationError } from '../errors/index.js';
 import { durationBetween, formatDuration, parseLocal, timeBucket } from '../utils/datetime.js';
 import { compare as compareMoney, formatMoney, money } from '../utils/money.js';
 
@@ -542,9 +543,15 @@ function profileOf(offer) {
   }
   if (complete) profile.duration = duration;
   if (profile.airlines.size === 0) {
+    // no segment names a carrier: the selling airline stands in for it
     const owner = codeOf(o.owner);
-    if (owner !== undefined)
-      profile.airlines.set(owner, isObj(o.owner) ? text(o.owner.name) : undefined);
+    if (owner !== undefined) {
+      const airline = isObj(o.owner) ? o.owner : {};
+      const alliance = text(airline.alliance);
+      profile.airlines.set(owner, text(airline.name));
+      profile.carrierAlliances.push(alliance === undefined ? undefined : textKey(alliance));
+      if (alliance !== undefined) profile.alliances.set(textKey(alliance), alliance);
+    }
   }
   const signatures = profile.slices.map((slice) => slice.signature);
   profile.signature = signatures.some((s) => s !== '') ? signatures.join('|') : '';
@@ -1202,12 +1209,14 @@ function timeBuckets() {
  * Facets of a result set (combined offers or per-slice `SliceOffer`s). Every bucket carries the
  * number of offers in it and the cheapest total among them (`minPrice`, in the facet currency);
  * `airlines`, `layoverAirports` and `aircraft` buckets also carry a display `label`.
- * `stops`: most stops of any slice · `airlines` / `alliances` / `aircraft` / `layoverAirports`: one
- * count per offer that involves the value, ordered by label · `price`: range of the totals and a
- * 20-bin histogram (`priceHistogram`) · `duration`: range of the longest slice · `layover`: range of
- * all connection times · `departure` / `arrival`: for each trip slice index `0..sliceCount-1` the
- * four `TIME_BUCKETS` (zero counts included), by the airport-local time of the first departure /
- * last arrival · `features`: offers with included checked baggage, refundable offers, self-transfer
+ * `stops`: most stops of any slice · `airlines` / `aircraft` / `layoverAirports`: one count per
+ * offer that involves the value (the offers that disappear when the value is taken off an
+ * all-inclusive allow-list), ordered by label · `alliances`: the offers flown entirely by members of
+ * the alliance (what the single-alliance filter keeps) · `price`: range of the totals and a 20-bin
+ * histogram (`priceHistogram`) · `duration`: range of the longest slice · `layover`: range of all
+ * connection times · `departure` / `arrival`: for each trip slice index `0..sliceCount-1` the four
+ * `TIME_BUCKETS` (zero counts included), by the airport-local time of the first departure / last
+ * arrival · `features`: offers with included checked baggage, refundable offers, self-transfer
  * offers. Offers priced in another currency than `currency` (default: the first priced offer's)
  * are counted but do not contribute prices. Effects: none.
  * @param {(Offer|SliceOffer)[]} offers
@@ -1257,7 +1266,11 @@ export function computeFacets(offers, options = {}) {
     const total = p.total && p.total.currency === currency ? p.total : undefined;
     if (p.stops !== undefined) countIn(stops, p.stops, undefined, total);
     for (const [code, name] of p.airlines) countIn(airlines, code, name ?? code, total);
-    for (const name of p.alliances.values()) countIn(alliances, name, undefined, total);
+    // an offer belongs to an alliance when every carrier is a member (what the filter keeps)
+    const [alliance] = p.carrierAlliances;
+    if (alliance !== undefined && p.carrierAlliances.every((key) => key === alliance)) {
+      countIn(alliances, /** @type {string} */ (p.alliances.get(alliance)), undefined, total);
+    }
     for (const [code, name] of p.aircraft) countIn(aircraft, code, name ?? code, total);
     /** @type {Set<string>} */
     const seen = new Set();
@@ -1967,9 +1980,15 @@ export function combinable(outbound, inbound) {
  * no slice and holds no state, timers or listeners. Effects: none.
  * @param {import('../core/context.js').ModuleContext} ctx
  * @returns {FiltersApi}
+ * @throws {ConfigError} when `ctx.access` is missing
  */
 export function createFiltersModule(ctx) {
-  const i18n = isObj(ctx) && isObj(ctx.i18n) ? ctx.i18n : undefined;
+  if (!isObj(ctx) || !isObj(ctx.access) || typeof ctx.access.wrap !== 'function') {
+    throw new ConfigError('createFiltersModule: ctx.access.wrap is required', {
+      details: { path: 'ctx.access' },
+    });
+  }
+  const i18n = isObj(ctx.i18n) ? ctx.i18n : undefined;
   const api = {
     applyFilters,
     matches,

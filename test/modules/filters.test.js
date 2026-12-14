@@ -26,7 +26,7 @@ import {
   summarize,
   tagOffers,
 } from '../../src/modules/filters.js';
-import { AuthError, ValidationError } from '../../src/errors/index.js';
+import { AuthError, ConfigError, ValidationError } from '../../src/errors/index.js';
 import { createI18n } from '../../src/utils/i18n.js';
 import { deepFreeze, deepMerge } from '../../src/utils/object.js';
 import { createTestClient, createTestContext } from '../helpers/ctx.js';
@@ -998,9 +998,10 @@ describe('computeFacets', () => {
       { value: 'WY', count: 2, minPrice: inr('19000.00'), label: 'Oman Air' },
       { value: 'QR', count: 2, minPrice: inr('26000.00'), label: 'Qatar Airways' },
     ]);
+    // alliances: only offers flown entirely by members (o04 · o01 and o05)
     expect(FACETS.alliances).toEqual([
-      { value: 'oneworld', count: 4, minPrice: inr('19000.00') },
-      { value: 'Star Alliance', count: 5, minPrice: inr('24000.00') },
+      { value: 'oneworld', count: 1, minPrice: inr('26000.00') },
+      { value: 'Star Alliance', count: 2, minPrice: inr('24000.00') },
     ]);
     expect(FACETS.aircraft).toEqual([
       { value: '320', count: 3, minPrice: inr('19000.00'), label: 'Airbus A320' },
@@ -1086,11 +1087,31 @@ describe('computeFacets', () => {
         expect(filtered({ arrival: { [index]: [b.value] } })).toHaveLength(b.count);
       }
     }
+    for (const b of FACETS.alliances) {
+      const kept = applyFilters(OFFERS, { alliances: [b.value] });
+      expect(kept).toHaveLength(b.count);
+      expect(summarize(kept).cheapest.price.total).toEqual(b.minPrice);
+    }
     expect(filtered({ baggageIncluded: true })).toHaveLength(FACETS.features.baggageIncluded);
     expect(filtered({ refundable: true })).toHaveLength(FACETS.features.refundable);
     expect(without(...filtered({ selfTransfer: false }))).toHaveLength(
       FACETS.features.selfTransfer
     );
+  });
+
+  it('an allow-list bucket counts the offers that go when its value leaves the full list', () => {
+    for (const key of ['airlines', 'aircraft', 'layoverAirports']) {
+      const every = FACETS[key].map((b) => b.value);
+      expect(filtered({ [key]: every })).toEqual(ALL);
+      for (const b of FACETS[key]) {
+        const rest = every.filter((value) => value !== b.value);
+        const hidden = without(...filtered({ [key]: rest }));
+        expect(hidden).toHaveLength(b.count);
+        // … and the cheapest of them is the bucket's min price
+        const gone = OFFERS.filter((o) => hidden.includes(o.id));
+        expect(summarize(gone).cheapest.price.total).toEqual(b.minPrice);
+      }
+    }
   });
 
   it('infers the slice count and the currency when they are not given', () => {
@@ -1867,6 +1888,17 @@ describe('malformed and partial data', () => {
     ]);
   });
 
+  it('reads the selling airline when no segment names a carrier', () => {
+    const offer = {
+      id: 'own',
+      owner: { code: 'qr', name: 'Qatar Airways', alliance: 'oneworld' },
+      slices: [{ id: 's', segments: [{ id: 'g', flightNumber: '571' }] }],
+    };
+    expect(matches(offer, { airlines: ['QR'], alliances: ['ONEWORLD'] })).toBe(true);
+    expect(matches(offer, { alliances: ['Star Alliance'] })).toBe(false);
+    expect(computeFacets([offer]).alliances).toEqual([{ value: 'oneworld', count: 1 }]);
+  });
+
   it('keeps offers without flights apart when grouping and de-duplicating', () => {
     const twin = { ...odd, id: 'odd2', slices: [{ ...odd.slices[0], id: undefined }] };
     expect(ids(dedupeOffers([odd, twin]))).toEqual(['odd', 'odd2']);
@@ -2073,6 +2105,18 @@ describe('createFiltersModule', () => {
     expect(t.emitted('auth:required').map((r) => r.payload.key)).toEqual(['filters.applyFilters']);
     expect(filters.matches(OFFERS[0], {})).toBe(true);
     expect(() => filters.destroy()).not.toThrow();
+    t.destroy();
+  });
+
+  it('needs a context with access, and works without i18n', () => {
+    expect(() => createFiltersModule(undefined)).toThrow(ConfigError);
+    expect(() => createFiltersModule({})).toThrow(ConfigError);
+    expect(() => createFiltersModule({ access: {} })).toThrow(ConfigError);
+    const t = createTestContext();
+    const filters = createFiltersModule({ access: t.access });
+    expect(filters.activeChips({ refundable: true }, FACETS)).toEqual([
+      { key: 'refundable', label: 'Refundable', remove: { refundable: false } },
+    ]);
     t.destroy();
   });
 
