@@ -1,0 +1,1828 @@
+// Tests for src/modules/travelers.js: every documented function of `client.travelers` against the
+// MSW handlers of src/mock/handlers/travelers.js — happy paths, local validation, problem documents
+// mapped to SdkError subclasses, events, slice transitions, drafts and their opt-in persistence,
+// the reference caches, access gating, session changes and destroy().
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { http, HttpResponse, delay } from 'msw';
+import { server } from '../setup.js';
+import { createTestContext, TEST_USER } from '../helpers/ctx.js';
+import { createTravelersModule } from '../../src/modules/travelers.js';
+import { createHandlers } from '../../src/mock/handlers/travelers.js';
+import { createMockDb } from '../../src/mock/db.js';
+import {
+  AbortError,
+  ApiError,
+  AuthError,
+  ConflictError,
+  NotFoundError,
+  RateLimitError,
+  UnprocessableError,
+  ValidationError,
+} from '../../src/errors/index.js';
+
+const BASE = 'https://api.ota.com';
+const NOW = Date.parse('2026-12-14T10:00:00Z');
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Contexts built by a test, destroyed afterwards. */
+const open = [];
+
+afterEach(() => {
+  while (open.length) open.pop().destroy();
+  vi.useRealTimers();
+});
+
+/**
+ * A module on a fresh context, talking to a fresh mock backend.
+ * @param {{ backend?: object, authenticated?: boolean, guest?: boolean, config?: object, now?: number|(() => number), seedStorage?: (storage: any) => void }} [options]
+ */
+function setup(options = {}) {
+  const { backend, seedStorage, ...rest } = options;
+  const db = createMockDb({ now: () => NOW });
+  server.use(...createHandlers({ db, now: () => NOW, ...(backend || {}) }));
+  const t = createTestContext({ now: NOW, authenticated: true, ...rest });
+  open.push(t);
+  if (seedStorage) seedStorage(t.storage);
+  const travelers = createTravelersModule(t.ctx);
+  return { ...t, travelers, db, state: () => t.store.get('travelers') };
+}
+
+/** `METHOD path?query` of every request that reached the network (cache hits left out). */
+function calls(t) {
+  return t
+    .emitted('http:request')
+    .filter((e) => !e.payload.fromCache)
+    .map((e) => `${e.payload.method} ${String(e.payload.url).replace(BASE, '')}`);
+}
+
+/** Run `fn`, returning what it rejects with (fails when it resolves). */
+async function rejection(fn) {
+  try {
+    await fn();
+  } catch (e) {
+    return e;
+  }
+  throw new Error('expected a rejection');
+}
+
+const paths = (error) => error.issues.map((i) => `${i.path}:${i.code}`);
+
+const ADULT = Object.freeze({
+  type: 'ADT',
+  firstName: 'Rohan',
+  lastName: 'Sharma',
+  gender: 'M',
+  dob: '1988-04-12',
+});
+const CHILD = Object.freeze({
+  type: 'CHD',
+  firstName: 'Aarav',
+  lastName: 'Sharma',
+  gender: 'M',
+  dob: '2018-02-05',
+});
+const INFANT = Object.freeze({
+  type: 'INF',
+  firstName: 'Myra',
+  lastName: 'Sharma',
+  gender: 'F',
+  dob: '2026-09-14',
+});
+const CONTACT = Object.freeze({
+  email: 'rohan.sharma@example.com',
+  phone: { countryCode: '91', number: '9811012345' },
+});
+const SLOTS = Object.freeze([
+  { id: 's1', type: 'ADT', index: 0 },
+  { id: 's2', type: 'CHD', index: 1 },
+  { id: 's3', type: 'INF', index: 2 },
+]);
+const PASSPORT = Object.freeze({
+  type: 'passport',
+  number: 'M1234567',
+  issuingCountry: 'IN',
+  expiry: '2031-01-01',
+});
+
+// ── shape ────────────────────────────────────────────────────────────────────────────────────────
+
+describe('createTravelersModule', () => {
+  it('registers the slice and exposes every documented function', () => {
+    const { travelers, state, store } = setup();
+    expect(state()).toEqual({ profiles: [], loaded: false, drafts: {}, draftSecrets: {} });
+    for (const name of [
+      'list',
+      'get',
+      'create',
+      'update',
+      'remove',
+      'setDefault',
+      'suggestFor',
+      'toTraveler',
+      'validate',
+      'validateAll',
+      'paxTypeFor',
+      'ageAt',
+      'importFromBooking',
+      'destroy',
+    ]) {
+      expect(typeof travelers[name], name).toBe('function');
+    }
+    expect(Object.keys(travelers.documents).sort()).toEqual(['add', 'remove', 'update']);
+    expect(Object.keys(travelers.loyalty).sort()).toEqual(['add', 'programmes', 'remove']);
+    expect(Object.keys(travelers.drafts).sort()).toEqual(['all', 'clear', 'get', 'save']);
+    expect(Object.keys(travelers.options).sort()).toEqual([
+      'assistanceCodes',
+      'documentTypes',
+      'genders',
+      'mealCodes',
+      'titles',
+    ]);
+    // traveler PII never reaches a store snapshot
+    expect(store.snapshot().slices).not.toHaveProperty('travelers');
+  });
+});
+
+// ── access ───────────────────────────────────────────────────────────────────────────────────────
+
+describe('access gating', () => {
+  it('rejects every profile function for an anonymous caller before any request', async () => {
+    const t = setup({ authenticated: false });
+    const { travelers } = t;
+    const attempts = {
+      'travelers.list': () => travelers.list(),
+      'travelers.get': () => travelers.get('trv_1'),
+      'travelers.create': () => travelers.create({ ...ADULT }),
+      'travelers.update': () => travelers.update('trv_1', { title: 'Dr' }),
+      'travelers.remove': () => travelers.remove('trv_1'),
+      'travelers.setDefault': () => travelers.setDefault('trv_2'),
+      'travelers.documents.add': () => travelers.documents.add('trv_3', { ...PASSPORT }),
+      'travelers.documents.update': () => travelers.documents.update('trv_1', 'doc_1', {}),
+      'travelers.documents.remove': () => travelers.documents.remove('trv_1', 'doc_1'),
+      'travelers.loyalty.add': () => travelers.loyalty.add('trv_1', { airline: 'BA', number: '1' }),
+      'travelers.loyalty.remove': () => travelers.loyalty.remove('trv_1', 'AI'),
+      'travelers.importFromBooking': () => travelers.importFromBooking('bkg_sample'),
+    };
+    for (const [key, attempt] of Object.entries(attempts)) {
+      const error = await rejection(attempt);
+      expect(error, key).toBeInstanceOf(AuthError);
+      expect(error.reason).toBe('unauthenticated');
+      expect(error.key).toBe(key);
+    }
+    expect(t.emitted('auth:required').map((e) => e.payload.key)).toEqual(Object.keys(attempts));
+    expect(calls(t)).toEqual([]);
+  });
+
+  it('resolves an empty list for a guest session, without a request or auth:required', async () => {
+    const t = setup({ authenticated: false, guest: true });
+    expect(t.auth.isGuest()).toBe(true);
+    await expect(t.travelers.list()).resolves.toEqual([]);
+    expect(t.emitted('auth:required')).toEqual([]);
+    expect(calls(t)).toEqual([]);
+    expect(t.state().loaded).toBe(false);
+    // everything else still needs a login
+    expect(await rejection(() => t.travelers.create({ ...ADULT }))).toBeInstanceOf(AuthError);
+  });
+
+  it('keeps the pure helpers, drafts and reference lookups open', async () => {
+    const t = setup({ authenticated: false });
+    const { travelers } = t;
+    expect(travelers.ageAt('1988-04-12', '2027-03-10')).toBe(38);
+    expect(travelers.paxTypeFor('2018-02-05', '2027-03-10')).toBe('CHD');
+    expect(travelers.validate({ ...ADULT }, { travelDate: '2027-03-10' }).valid).toBe(true);
+    expect(travelers.validateAll([{ ...ADULT }], { ...CONTACT }).valid).toBe(true);
+    travelers.drafts.save('s1', { firstName: 'Ro' });
+    expect(travelers.drafts.get('s1')).toEqual({ firstName: 'Ro' });
+    expect(travelers.options.titles('CHD')).toEqual(['Mstr', 'Miss']);
+    expect(travelers.suggestFor({ id: 's1', type: 'ADT', index: 0 }, '2027-03-10')).toEqual([]);
+    expect((await travelers.loyalty.programmes()).length).toBeGreaterThan(3);
+    expect((await travelers.options.assistanceCodes()).length).toBeGreaterThan(3);
+    expect((await travelers.options.mealCodes()).length).toBeGreaterThan(3);
+    expect(t.emitted('auth:required')).toEqual([]);
+  });
+
+  it('honours an explicit rule on a helper and a relaxed rule on list', async () => {
+    let guestSessions = 0;
+    server.use(
+      http.post(`${BASE}/v1/sessions/guest`, () => {
+        guestSessions += 1;
+        return HttpResponse.json({ guestId: 'g_new', guestToken: 'gt_new' });
+      })
+    );
+    const t = setup({
+      authenticated: false,
+      config: {
+        access: { rules: { 'travelers.validate': 'auth', 'travelers.list': 'guest' } },
+      },
+    });
+    const gated = await rejection(() => t.travelers.validate({ ...ADULT }));
+    expect(gated).toBeInstanceOf(AuthError);
+    expect(gated.key).toBe('travelers.validate');
+    // the group wildcard of another group does not gate this one
+    expect(t.travelers.validateAll([{ ...ADULT }], { ...CONTACT }).valid).toBe(true);
+
+    // 'guest' level: a guest session is created first, then the list is empty (nobody signed in)
+    await expect(t.travelers.list()).resolves.toEqual([]);
+    expect(guestSessions).toBe(1);
+    expect(t.auth.isGuest()).toBe(true);
+    expect(t.emitted('auth:guest')).toHaveLength(1);
+    expect(calls(t)).toEqual(['POST /v1/sessions/guest']);
+  });
+
+  it('gates a whole group through its wildcard', async () => {
+    const t = setup({
+      authenticated: false,
+      config: { access: { rules: { 'travelers.drafts.*': 'auth' } } },
+    });
+    expect(await rejection(() => t.travelers.drafts.save('s1', {}))).toBeInstanceOf(AuthError);
+    expect(t.travelers.options.genders()).toEqual(['M', 'F', 'X']);
+  });
+});
+
+// ── list / get ───────────────────────────────────────────────────────────────────────────────────
+
+describe('travelers.list', () => {
+  it('loads the profiles once, then answers from the store', async () => {
+    const t = setup();
+    const first = await t.travelers.list();
+    expect(first.map((p) => p.id)).toEqual(['trv_1', 'trv_2', 'trv_3']);
+    expect(first[0]).toMatchObject({ firstName: 'Rohan', isDefault: true, type: 'ADT' });
+    expect(t.state().loaded).toBe(true);
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_2', 'trv_3']);
+    expect(t.emitted('state:change').some((e) => e.payload.action === 'travelers/list')).toBe(true);
+
+    const second = await t.travelers.list();
+    expect(second).toEqual(first);
+    expect(calls(t)).toEqual(['GET /v1/me/travelers']);
+
+    // results are copies: changing one never changes the store
+    second[0].firstName = 'Changed';
+    second[0].documents[0].number = 'X';
+    expect(t.state().profiles[0].firstName).toBe('Rohan');
+    expect(t.state().profiles[0].documents[0].number).toBe('N4518723');
+    expect(Object.isFrozen(t.state().profiles[0])).toBe(true);
+  });
+
+  it('refetches with fresh and forwards RequestOpts', async () => {
+    const t = setup();
+    await t.travelers.list();
+    t.db.collection('travelers').delete('trv_3');
+    const seen = [];
+    t.http.hooks.on('beforeRequest', (ctx) => seen.push(ctx.spec.headers['X-Trace']));
+    const fresh = await t.travelers.list({ fresh: true }, { headers: { 'X-Trace': 'abc' } });
+    expect(fresh.map((p) => p.id)).toEqual(['trv_1', 'trv_2']);
+    expect(t.state().profiles).toHaveLength(2);
+    expect(seen).toEqual(['abc']);
+    expect(t.emitted('http:request').every((e) => e.payload.tag === 'travelers')).toBe(true);
+  });
+
+  it('accepts a Page answer and rejects a malformed one', async () => {
+    const t = setup();
+    server.use(
+      http.get(`${BASE}/v1/me/travelers`, () =>
+        HttpResponse.json({
+          data: { items: [{ id: 'p1', ...ADULT }, { nope: true }], hasMore: false },
+        })
+      )
+    );
+    expect((await t.travelers.list()).map((p) => p.id)).toEqual(['p1']);
+    server.use(http.get(`${BASE}/v1/me/travelers`, () => HttpResponse.json({ data: 'oops' })));
+    const error = await rejection(() => t.travelers.list({ fresh: true }));
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe('INVALID_RESPONSE');
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['p1']);
+  });
+
+  it('maps problem documents to SdkError subclasses and leaves the state alone', async () => {
+    const t = setup({
+      backend: { scenarios: { 'travelers.list': 'rate-limited' }, retryAfterSec: 0 },
+    });
+    const limited = await rejection(() => t.travelers.list());
+    expect(limited).toBeInstanceOf(RateLimitError);
+    expect(limited.retryAfterMs).toBe(0);
+    expect(limited.problem).toMatchObject({ status: 429, code: 'RATE_LIMITED' });
+    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+
+    const failed = await rejection(() =>
+      t.travelers.list({}, { headers: { 'X-Mock-Scenario': 'server-error' } })
+    );
+    expect(failed).toBeInstanceOf(ApiError);
+    expect(failed.status).toBe(500);
+    expect(failed.retryable).toBe(true);
+    expect(failed.requestId).toBeTruthy();
+  });
+});
+
+describe('travelers.get', () => {
+  it('answers from the store, fetching only a profile it does not hold', async () => {
+    const t = setup();
+    const fetched = await t.travelers.get('trv_2');
+    expect(fetched).toMatchObject({ id: 'trv_2', firstName: 'Aarav' });
+    expect(t.state()).toMatchObject({ loaded: false });
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_2']);
+    await t.travelers.get(' trv_2 ');
+    expect(calls(t)).toEqual(['GET /v1/me/travelers/trv_2']);
+
+    // a later list replaces the partial cache
+    await t.travelers.list();
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_2', 'trv_3']);
+  });
+
+  it('rejects an empty id locally and an unknown one with NotFoundError', async () => {
+    const t = setup();
+    const local = await rejection(() => t.travelers.get('  '));
+    expect(local).toBeInstanceOf(ValidationError);
+    expect(paths(local)).toEqual(['id:required']);
+    expect(calls(t)).toEqual([]);
+    const missing = await rejection(() => t.travelers.get('trv_missing'));
+    expect(missing).toBeInstanceOf(NotFoundError);
+    expect(missing.problem.type).toBe('https://api.ota.com/problems/not-found');
+  });
+});
+
+// ── create / update / remove / setDefault ────────────────────────────────────────────────────────
+
+describe('travelers.create', () => {
+  it('saves a profile, appends it to the store and emits travelers:changed', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const created = await t.travelers.create({
+      firstName: 'Priya',
+      lastName: 'Sharma',
+      gender: 'F',
+      dob: '1990-07-23',
+      relation: 'spouse',
+      documents: [
+        { ...PASSPORT },
+        { type: 'visa', number: 'V1234567', issuingCountry: 'US', expiry: '2030-01-01' },
+      ],
+      loyalty: [{ airline: 'BA', number: '12345678' }],
+    });
+    expect(created).toMatchObject({
+      id: 'trv_4',
+      type: 'ADT',
+      relation: 'spouse',
+      isDefault: false,
+    });
+    expect(created.documents.every((d) => typeof d.id === 'string')).toBe(true);
+    expect(created.updatedAt).toBe('2026-12-14T10:00:00Z');
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_2', 'trv_3', 'trv_4']);
+    expect(t.emitted('travelers:changed').map((e) => e.payload)).toMatchObject([
+      { type: 'travelers:changed', reason: 'created', id: 'trv_4', ids: ['trv_4'] },
+    ]);
+    expect(t.db.collection('travelers').get('trv_4')).toMatchObject({ firstName: 'Priya' });
+  });
+
+  it('derives the passenger type from the date of birth and moves the default', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const baby = await t.travelers.create({
+      firstName: 'Kabir',
+      lastName: 'Sharma',
+      gender: 'M',
+      dob: '2026-01-10',
+      isDefault: true,
+      id: 'ignored',
+      updatedAt: 'ignored',
+    });
+    expect(baby).toMatchObject({ id: 'trv_4', type: 'INF', isDefault: true });
+    expect(
+      t
+        .state()
+        .profiles.filter((p) => p.isDefault)
+        .map((p) => p.id)
+    ).toEqual(['trv_4']);
+  });
+
+  it('validates before any request', async () => {
+    const t = setup();
+    const error = await rejection(() =>
+      t.travelers.create({
+        firstName: ' ',
+        lastName: 'Sharma3',
+        gender: 'Q',
+        dob: '2999-01-01',
+        type: 'XYZ',
+        relation: 'x'.repeat(41),
+        isDefault: 'yes',
+        documents: [
+          { type: 'passport', number: 'Z123', issuingCountry: 'IN', expiry: '2020-01-01' },
+        ],
+        loyalty: [
+          { airline: 'BA', number: '12345678' },
+          { airline: 'ba', number: '87654321' },
+        ],
+        assistance: ['wheelchair'],
+        mealPref: 'XX',
+      })
+    );
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error.code).toBe('VALIDATION_FAILED');
+    expect(paths(error)).toEqual(
+      expect.arrayContaining([
+        'firstName:required',
+        'lastName:name',
+        'gender:enum',
+        'dob:past',
+        'type:enum',
+        'relation:maxLength',
+        'isDefault:type',
+        'documents[0].number:passport',
+        'documents[0].expiry:future',
+        'loyalty[1].airline:duplicate',
+        'assistance[0]:assistanceCode',
+        'mealPref:mealCode',
+      ])
+    );
+    expect(error.issues.every((i) => i.message === `validation.${i.code}`)).toBe(true);
+    expect(await rejection(() => t.travelers.create(null))).toBeInstanceOf(ValidationError);
+    expect(calls(t)).toEqual([]);
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+
+  it('maps a duplicate to ConflictError and a backend 422 to UnprocessableError', async () => {
+    const t = setup();
+    const duplicate = await rejection(() => t.travelers.create({ ...ADULT, type: undefined }));
+    expect(duplicate).toBeInstanceOf(ConflictError);
+    expect(duplicate.details).toMatchObject({ existingId: 'trv_1' });
+
+    server.use(
+      http.post(`${BASE}/v1/me/travelers`, () =>
+        HttpResponse.json(
+          {
+            type: 'https://api.ota.com/problems/validation-failed',
+            title: 'Validation failed',
+            status: 422,
+            detail: 'lastName is not accepted',
+            code: 'VALIDATION_FAILED',
+            requestId: 'req_1',
+            errors: [{ code: 'pattern', detail: 'not accepted', source: { pointer: '/lastName' } }],
+          },
+          {
+            status: 422,
+            headers: { 'Content-Type': 'application/problem+json', 'X-Request-Id': 'req_1' },
+          }
+        )
+      )
+    );
+    const refused = await rejection(() => t.travelers.create({ ...ADULT, firstName: 'Vikram' }));
+    expect(refused).toBeInstanceOf(UnprocessableError);
+    expect(refused.fieldErrors).toEqual({ lastName: ['not accepted'] });
+    expect(refused.requestId).toBe('req_1');
+    expect(t.state().profiles).toEqual([]);
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+});
+
+describe('travelers.update', () => {
+  it('patches a profile, stores the answer and emits travelers:changed', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const updated = await t.travelers.update('trv_2', { middleName: 'Dev', mealPref: null });
+    expect(updated).toMatchObject({ id: 'trv_2', middleName: 'Dev', firstName: 'Aarav' });
+    expect(updated).not.toHaveProperty('mealPref');
+    expect(t.state().profiles[1]).toMatchObject({ middleName: 'Dev' });
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_2', 'trv_3']);
+    expect(t.emitted('travelers:changed').map((e) => e.payload)).toMatchObject([
+      { reason: 'updated', id: 'trv_2', ids: ['trv_2'] },
+    ]);
+    expect(calls(t)).toContain('PATCH /v1/me/travelers/trv_2');
+  });
+
+  it('reports only the patched fields, on top of the cached profile', async () => {
+    const t = setup();
+    await t.travelers.list();
+    // the passport on file expires before "today": it must not block an unrelated change
+    t.store.set('travelers', (s) => ({
+      ...s,
+      profiles: s.profiles.map((p) =>
+        p.id === 'trv_1' ? { ...p, documents: [{ ...p.documents[0], expiry: '2020-01-01' }] } : p
+      ),
+    }));
+    await expect(t.travelers.update('trv_1', { title: 'Dr' })).resolves.toMatchObject({
+      title: 'Dr',
+    });
+
+    const error = await rejection(() =>
+      t.travelers.update('trv_1', { firstName: 'R0han', gender: null, email: 'nope' })
+    );
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(paths(error).sort()).toEqual(['email:email', 'firstName:name', 'gender:required']);
+
+    // re-sending the expired document unchanged is fine, changing its expiry to a past date is not
+    const [onFile] = t.state().profiles[0].documents;
+    expect(
+      paths(
+        await rejection(() =>
+          t.travelers.update('trv_1', { documents: [{ ...onFile, expiry: '2022-01-01' }] })
+        )
+      )
+    ).toEqual(['documents[0].expiry:future']);
+  });
+
+  it('rejects an empty id or patch locally and an unknown profile with NotFoundError', async () => {
+    const t = setup();
+    expect(paths(await rejection(() => t.travelers.update('', { title: 'Dr' })))).toEqual([
+      'id:required',
+    ]);
+    expect(paths(await rejection(() => t.travelers.update('trv_1', {})))).toEqual([
+      'patch:required',
+    ]);
+    expect(paths(await rejection(() => t.travelers.update('trv_1', { id: 'x' })))).toEqual([
+      'patch:required',
+    ]);
+    expect(paths(await rejection(() => t.travelers.update('trv_1', [])))).toEqual(['patch:type']);
+    expect(calls(t)).toEqual([]);
+    expect(await rejection(() => t.travelers.update('trv_9', { title: 'Dr' }))).toBeInstanceOf(
+      NotFoundError
+    );
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+});
+
+describe('travelers.remove', () => {
+  it('deletes the profile, drops it from the store and emits travelers:changed', async () => {
+    const t = setup();
+    await t.travelers.list();
+    await expect(t.travelers.remove('trv_2')).resolves.toBeUndefined();
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_3']);
+    expect(t.db.collection('travelers').has('trv_2')).toBe(false);
+    expect(t.emitted('travelers:changed').map((e) => e.payload)).toMatchObject([
+      { reason: 'removed', id: 'trv_2', ids: ['trv_2'] },
+    ]);
+    expect(await rejection(() => t.travelers.remove('trv_2'))).toBeInstanceOf(NotFoundError);
+    expect(paths(await rejection(() => t.travelers.remove(null)))).toEqual(['id:required']);
+    expect(t.emitted('travelers:changed')).toHaveLength(1);
+  });
+});
+
+describe('travelers.setDefault', () => {
+  it('moves the default flag in the store without emitting travelers:changed', async () => {
+    const t = setup();
+    await t.travelers.list();
+    await expect(t.travelers.setDefault('trv_2')).resolves.toBeUndefined();
+    expect(t.state().profiles.map((p) => [p.id, p.isDefault])).toEqual([
+      ['trv_1', false],
+      ['trv_2', true],
+      ['trv_3', false],
+    ]);
+    expect(calls(t)).toContain('POST /v1/me/travelers/trv_2/default');
+    expect(t.emitted('travelers:changed')).toEqual([]);
+    expect(await rejection(() => t.travelers.setDefault('trv_9'))).toBeInstanceOf(NotFoundError);
+    expect(paths(await rejection(() => t.travelers.setDefault('')))).toEqual(['id:required']);
+  });
+
+  it('falls back to local flags when the backend answers nothing, and takes a list answer', async () => {
+    const t = setup();
+    await t.travelers.list();
+    server.use(
+      http.post(
+        `${BASE}/v1/me/travelers/:id/default`,
+        () => new HttpResponse(null, { status: 204 })
+      )
+    );
+    await t.travelers.setDefault('trv_3');
+    expect(
+      t
+        .state()
+        .profiles.filter((p) => p.isDefault)
+        .map((p) => p.id)
+    ).toEqual(['trv_3']);
+    server.use(
+      http.post(`${BASE}/v1/me/travelers/:id/default`, () =>
+        HttpResponse.json({ data: [{ id: 'trv_2', ...CHILD, isDefault: true }] })
+      )
+    );
+    await t.travelers.setDefault('trv_2');
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_2']);
+  });
+});
+
+// ── documents ────────────────────────────────────────────────────────────────────────────────────
+
+describe('travelers.documents', () => {
+  it('adds, updates and removes a document, storing the updated profile each time', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const added = await t.travelers.documents.add('trv_3', { ...PASSPORT, id: 'client-made' });
+    expect(added.id).toBe('trv_3');
+    expect(added.documents).toHaveLength(1);
+    const docId = added.documents[0].id;
+    expect(docId).not.toBe('client-made');
+    expect(t.state().profiles[2].documents[0]).toMatchObject({ number: 'M1234567' });
+
+    const updated = await t.travelers.documents.update('trv_3', docId, { expiry: '2032-06-30' });
+    expect(updated.documents[0]).toMatchObject({
+      id: docId,
+      expiry: '2032-06-30',
+      number: 'M1234567',
+    });
+    expect(t.state().profiles[2].documents[0].expiry).toBe('2032-06-30');
+
+    const removed = await t.travelers.documents.remove('trv_3', docId);
+    expect(removed.documents).toEqual([]);
+    expect(t.state().profiles[2].documents).toEqual([]);
+
+    expect(t.emitted('travelers:changed').map((e) => e.payload)).toMatchObject([
+      { reason: 'documents', id: 'trv_3', ids: ['trv_3'] },
+      { reason: 'documents', id: 'trv_3' },
+      { reason: 'documents', id: 'trv_3' },
+    ]);
+    expect(calls(t).slice(1)).toEqual([
+      'POST /v1/me/travelers/trv_3/documents',
+      `PATCH /v1/me/travelers/trv_3/documents/${docId}`,
+      `DELETE /v1/me/travelers/trv_3/documents/${docId}`,
+    ]);
+  });
+
+  it('validates a document before any request', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const error = await rejection(() =>
+      t.travelers.documents.add('trv_3', {
+        type: 'licence',
+        number: '',
+        issuingCountry: 'IND',
+        expiry: '2020-01-01',
+        birthCountry: 'India',
+        issuanceLocation: 'x'.repeat(36),
+        holder: 'yes',
+      })
+    );
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(paths(error)).toEqual(
+      expect.arrayContaining([
+        'type:enum',
+        'number:required',
+        'issuingCountry:pattern',
+        'expiry:future',
+        'birthCountry:pattern',
+        'issuanceLocation:maxLength',
+        'holder:type',
+      ])
+    );
+    // a patch is checked against the document on file: this number is not an Indian passport number
+    expect(
+      paths(
+        await rejection(() => t.travelers.documents.update('trv_1', 'doc_1', { number: 'Z123' }))
+      )
+    ).toEqual(['number:passport']);
+    expect(
+      paths(await rejection(() => t.travelers.documents.update('trv_1', 'doc_1', {})))
+    ).toEqual(['patch:required']);
+    expect(paths(await rejection(() => t.travelers.documents.add('', { ...PASSPORT })))).toEqual([
+      'travelerId:required',
+    ]);
+    expect(paths(await rejection(() => t.travelers.documents.remove('trv_1', '')))).toEqual([
+      'docId:required',
+    ]);
+    expect(calls(t)).toEqual(['GET /v1/me/travelers']);
+  });
+
+  it('maps backend failures: unknown profile or document, duplicate document', async () => {
+    const t = setup();
+    expect(
+      await rejection(() => t.travelers.documents.add('trv_9', { ...PASSPORT }))
+    ).toBeInstanceOf(NotFoundError);
+    expect(await rejection(() => t.travelers.documents.remove('trv_1', 'doc_9'))).toBeInstanceOf(
+      NotFoundError
+    );
+    const duplicate = await rejection(() =>
+      t.travelers.documents.add('trv_1', {
+        type: 'passport',
+        number: 'N4518723',
+        issuingCountry: 'IN',
+        expiry: '2031-05-31',
+      })
+    );
+    expect(duplicate).toBeInstanceOf(ConflictError);
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+
+  it('reads the profile back when the backend answers the document alone', async () => {
+    const t = setup();
+    server.use(
+      http.post(`${BASE}/v1/me/travelers/:id/documents`, () =>
+        HttpResponse.json({ data: { id: 'doc_x', ...PASSPORT } }, { status: 201 })
+      )
+    );
+    const profile = await t.travelers.documents.add('trv_2', { ...PASSPORT });
+    expect(profile).toMatchObject({ id: 'trv_2', firstName: 'Aarav' });
+    expect(calls(t)).toEqual([
+      'POST /v1/me/travelers/trv_2/documents',
+      'GET /v1/me/travelers/trv_2',
+    ]);
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_2']);
+  });
+});
+
+// ── loyalty ──────────────────────────────────────────────────────────────────────────────────────
+
+describe('travelers.loyalty', () => {
+  it('lists the programmes once, then from memory, then again after a day', async () => {
+    let clock = NOW;
+    const t = setup({ now: () => clock });
+    const programmes = await t.travelers.loyalty.programmes();
+    expect(programmes).toContainEqual({
+      airline: 'BA',
+      name: 'The British Airways Club',
+      pattern: '^[0-9]{8}$',
+    });
+    programmes.length = 0;
+    expect((await t.travelers.loyalty.programmes()).length).toBeGreaterThan(5);
+    expect(calls(t)).toEqual(['GET /v1/loyalty-programmes']);
+    expect(t.emitted('http:request')[0].payload.tag).toBe('travelers.reference');
+
+    clock += DAY_MS + 1;
+    await t.travelers.loyalty.programmes();
+    expect(calls(t)).toEqual(['GET /v1/loyalty-programmes', 'GET /v1/loyalty-programmes']);
+    // cache: false always goes to the network
+    await t.travelers.loyalty.programmes({ cache: false });
+    expect(calls(t)).toHaveLength(3);
+  });
+
+  it('serves a new module from the HTTP cache of the same storage', async () => {
+    const t = setup();
+    await t.travelers.loyalty.programmes();
+    const again = createTravelersModule(t.ctx);
+    expect((await again.loyalty.programmes()).length).toBeGreaterThan(5);
+    expect(calls(t)).toEqual(['GET /v1/loyalty-programmes']);
+    expect(t.emitted('http:request').filter((e) => e.payload.fromCache)).toHaveLength(1);
+    again.destroy();
+  });
+
+  it('adds an account after checking the programme pattern, without travelers:changed', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const bad = await rejection(() =>
+      t.travelers.loyalty.add('trv_1', { airline: 'ba', number: '12AB' })
+    );
+    expect(bad).toBeInstanceOf(ValidationError);
+    expect(bad.issues).toMatchObject([
+      { path: 'number', code: 'loyaltyNumber', params: { airline: 'BA', pattern: '^[0-9]{8}$' } },
+    ]);
+    expect(calls(t)).toEqual(['GET /v1/me/travelers', 'GET /v1/loyalty-programmes']);
+
+    const profile = await t.travelers.loyalty.add('trv_1', { airline: 'ba', number: '1234 5678' });
+    expect(profile.loyalty).toEqual([
+      { airline: 'AI', programme: 'Maharaja Club', number: 'AI12345678' },
+      { airline: 'BA', programme: 'The British Airways Club', number: '1234 5678' },
+    ]);
+    expect(t.state().profiles[0].loyalty).toHaveLength(2);
+    expect(calls(t)).toEqual([
+      'GET /v1/me/travelers',
+      'GET /v1/loyalty-programmes',
+      'POST /v1/me/travelers/trv_1/loyalty',
+    ]);
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+
+  it('validates the account shape before any request', async () => {
+    const t = setup();
+    const error = await rejection(() =>
+      t.travelers.loyalty.add('trv_1', { airline: 'BAW', number: '1', programme: 'x'.repeat(61) })
+    );
+    expect(paths(error)).toEqual(['airline:pattern', 'number:minLength', 'programme:maxLength']);
+    expect(paths(await rejection(() => t.travelers.loyalty.add('trv_1', {})))).toEqual([
+      'airline:required',
+      'number:required',
+    ]);
+    expect(paths(await rejection(() => t.travelers.loyalty.add('trv_1', 'BA')))).toEqual([
+      'account:type',
+    ]);
+    expect(paths(await rejection(() => t.travelers.loyalty.remove('trv_1', 'BAW')))).toEqual([
+      'airline:pattern',
+    ]);
+    expect(paths(await rejection(() => t.travelers.loyalty.remove('trv_1', '')))).toEqual([
+      'airline:required',
+    ]);
+    expect(calls(t)).toEqual([]);
+  });
+
+  it('refuses an eleventh account locally', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const airlines = ['AA', 'AF', 'BA', 'EK', 'LH', 'QR', 'SQ', 'UA', '6E', 'AI'];
+    t.store.set('travelers', (s) => ({
+      ...s,
+      profiles: s.profiles.map((p) =>
+        p.id === 'trv_1'
+          ? { ...p, loyalty: airlines.map((airline) => ({ airline, number: '11' })) }
+          : p
+      ),
+    }));
+    const full = await rejection(() =>
+      t.travelers.loyalty.add('trv_1', { airline: 'TK', number: '123456' })
+    );
+    expect(paths(full)).toEqual(['loyalty:maxLength']);
+    expect(calls(t)).not.toContain('POST /v1/me/travelers/trv_1/loyalty');
+  });
+
+  it('still sends the account when the programme lookup fails, and maps the backend verdict', async () => {
+    const t = setup({ backend: { scenarios: { 'travelers.loyalty.programmes': 'server-error' } } });
+    const refused = await rejection(() =>
+      t.travelers.loyalty.add('trv_1', { airline: 'BA', number: '12AB' })
+    );
+    expect(refused).toBeInstanceOf(UnprocessableError);
+    expect(refused.fieldErrors).toHaveProperty('number');
+    expect(calls(t)).toEqual(['GET /v1/loyalty-programmes', 'POST /v1/me/travelers/trv_1/loyalty']);
+  });
+
+  it('removes the account of an airline', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const profile = await t.travelers.loyalty.remove('trv_1', 'ai', { query: { trace: '1' } });
+    expect(profile.loyalty).toEqual([]);
+    expect(t.state().profiles[0].loyalty).toEqual([]);
+    expect(calls(t)[1]).toMatch(/^DELETE \/v1\/me\/travelers\/trv_1\/loyalty\?/);
+    expect(calls(t)[1]).toContain('airline=AI');
+    expect(calls(t)[1]).toContain('trace=1');
+    expect(await rejection(() => t.travelers.loyalty.remove('trv_1', 'AI'))).toBeInstanceOf(
+      NotFoundError
+    );
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+});
+
+// ── import ───────────────────────────────────────────────────────────────────────────────────────
+
+describe('travelers.importFromBooking', () => {
+  it('saves the travelers of a booking as profiles and emits travelers:changed', async () => {
+    const t = setup();
+    t.db.collection('bookings').set('bkg_7', {
+      id: 'bkg_7',
+      travelers: [
+        { id: 'p1', slotId: 's1', ...ADULT, loyalty: [{ airline: 'BA', number: '12345678' }] },
+        {
+          id: 'p2',
+          slotId: 's2',
+          type: 'ADT',
+          firstName: 'Priya',
+          lastName: 'Sharma',
+          gender: 'F',
+          dob: '1990-07-23',
+        },
+      ],
+    });
+    await t.travelers.list();
+    const imported = await t.travelers.importFromBooking('bkg_7');
+    expect(imported.map((p) => [p.id, p.firstName])).toEqual([
+      ['trv_1', 'Rohan'],
+      ['trv_4', 'Priya'],
+    ]);
+    expect(imported[0].loyalty.map((a) => a.airline)).toEqual(['AI', 'BA']);
+    expect(imported[1]).not.toHaveProperty('slotId');
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_2', 'trv_3', 'trv_4']);
+    expect(t.state().profiles[0].loyalty).toHaveLength(2);
+    expect(t.emitted('travelers:changed').map((e) => e.payload)).toMatchObject([
+      { reason: 'imported', ids: ['trv_1', 'trv_4'] },
+    ]);
+  });
+
+  it('imports only the selected travelers and skips the request for an empty selection', async () => {
+    const t = setup();
+    const bodies = [];
+    t.http.hooks.on('beforeRequest', (ctx) => bodies.push(ctx.spec.body));
+    const imported = await t.travelers.importFromBooking('bkg_sample', { select: ['2', ' 2 '] });
+    expect(imported).toHaveLength(1);
+    expect(imported[0]).toMatchObject({ firstName: 'PRIYA', lastName: 'SHARMA', type: 'ADT' });
+    expect(bodies).toEqual([{ bookingId: 'bkg_sample', select: ['2'] }]);
+
+    await expect(t.travelers.importFromBooking('bkg_sample', { select: [] })).resolves.toEqual([]);
+    expect(calls(t)).toEqual(['POST /v1/me/travelers/import']);
+    expect(t.emitted('travelers:changed')).toHaveLength(1);
+  });
+
+  it('validates its arguments and maps backend failures', async () => {
+    const t = setup();
+    expect(paths(await rejection(() => t.travelers.importFromBooking('')))).toEqual([
+      'bookingId:required',
+    ]);
+    expect(
+      paths(await rejection(() => t.travelers.importFromBooking('bkg_sample', { select: 'all' })))
+    ).toEqual(['select:type']);
+    expect(
+      paths(
+        await rejection(() => t.travelers.importFromBooking('bkg_sample', { select: ['1', ''] }))
+      )
+    ).toEqual(['select:type']);
+    expect(calls(t)).toEqual([]);
+    expect(await rejection(() => t.travelers.importFromBooking('bkg_nope'))).toBeInstanceOf(
+      NotFoundError
+    );
+    const unknown = await rejection(() =>
+      t.travelers.importFromBooking('bkg_sample', { select: ['99'] })
+    );
+    expect(unknown).toBeInstanceOf(UnprocessableError);
+    expect(unknown.fieldErrors).toHaveProperty('select.0');
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+});
+
+// ── pure helpers ─────────────────────────────────────────────────────────────────────────────────
+
+describe('travelers.ageAt / paxTypeFor', () => {
+  it('computes completed years and the passenger type on a date', () => {
+    const { travelers } = setup();
+    expect(travelers.ageAt('2018-02-05', '2027-02-04')).toBe(8);
+    expect(travelers.ageAt('2018-02-05', '2027-02-05')).toBe(9);
+    expect(travelers.paxTypeFor('2025-04-01', '2027-03-31')).toBe('INF');
+    expect(travelers.paxTypeFor('2025-04-01', '2027-04-01')).toBe('CHD');
+    expect(travelers.paxTypeFor('2015-03-20', '2027-03-19')).toBe('CHD');
+    expect(travelers.paxTypeFor('2015-03-20', '2027-03-20')).toBe('ADT');
+    expect(travelers.paxTypeFor('2020-01-01', '2027-01-01', { infantMax: 2, childMax: 6 })).toBe(
+      'ADT'
+    );
+    expect(() => travelers.ageAt('nope', '2027-01-01')).toThrow(ValidationError);
+    expect(() => travelers.paxTypeFor('2028-01-01', '2027-01-01')).toThrow(ValidationError);
+  });
+});
+
+describe('travelers.suggestFor', () => {
+  it('returns the profiles whose age on the travel date fits the slot type', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const ids = (slotType, date, rules) =>
+      t.travelers.suggestFor({ id: 'sx', type: slotType, index: 0 }, date, rules).map((p) => p.id);
+    expect(ids('ADT', '2027-03-10')).toEqual(['trv_1']);
+    expect(ids('CHD', '2027-03-10')).toEqual(['trv_2']);
+    expect(ids('INF', '2027-03-10')).toEqual(['trv_3']);
+    expect(ids('INS', '2027-03-10')).toEqual(['trv_3']);
+    expect(ids('YTH', '2027-03-10')).toEqual(['trv_1']);
+    expect(ids('SRC', '2027-03-10')).toEqual([]);
+    expect(ids('SRC', '2048-04-12')).toEqual(['trv_1']);
+    // the infant has turned two by then, the child is still under twelve
+    expect(ids('INF', '2028-10-01')).toEqual([]);
+    expect(ids('CHD', '2028-10-01')).toEqual(['trv_2', 'trv_3']);
+    expect(ids('CHD', '2027-03-10', { infantMax: 2, childMax: 8 })).toEqual([]);
+    // copies, never the stored objects
+    const [copy] = t.travelers.suggestFor({ id: 'sx', type: 'ADT', index: 0 }, '2027-03-10');
+    copy.firstName = 'Changed';
+    expect(t.state().profiles[0].firstName).toBe('Rohan');
+  });
+
+  it('puts profiles no other slot uses first, the default first among equals', async () => {
+    const t = setup();
+    await t.travelers.list();
+    await t.travelers.create({
+      firstName: 'Priya',
+      lastName: 'Sharma',
+      gender: 'F',
+      dob: '1990-07-23',
+    });
+    await t.travelers.create({
+      firstName: 'Vikram',
+      lastName: 'Sharma',
+      gender: 'M',
+      dob: '1960-01-02',
+    });
+    const slot = { id: 's2', type: 'ADT', index: 1 };
+    const ids = () => t.travelers.suggestFor(slot, '2027-03-10').map((p) => p.id);
+    expect(ids()).toEqual(['trv_1', 'trv_4', 'trv_5']);
+
+    // slot s1 of the current itinerary holds the default traveler
+    t.store.registerSlice('itinerary', {
+      initial: {
+        current: {
+          id: 'itn_1',
+          slots: [{ id: 's1', type: 'ADT', index: 0, travelerId: 'trv_1' }, slot],
+        },
+        travelers: [],
+      },
+    });
+    expect(ids()).toEqual(['trv_4', 'trv_5', 'trv_1']);
+    // a draft of another slot counts too; the slot's own draft does not
+    t.travelers.drafts.save('s3', { id: 'trv_4', firstName: 'Priya' });
+    t.travelers.drafts.save('s2', { id: 'trv_5' });
+    expect(ids()).toEqual(['trv_5', 'trv_1', 'trv_4']);
+    // travelers already set on the itinerary
+    t.store.set('itinerary', (s) => ({ ...s, travelers: [{ id: 'trv_5', slotId: 's9' }] }));
+    expect(ids()).toEqual(['trv_1', 'trv_4', 'trv_5']);
+  });
+
+  it('rejects a slot without a type or a malformed date', () => {
+    const { travelers } = setup();
+    expect(() => travelers.suggestFor({ id: 's1' }, '2027-03-10')).toThrow(ValidationError);
+    expect(() => travelers.suggestFor({ id: 's1', type: 'ADT' }, '10/03/2027')).toThrow(
+      ValidationError
+    );
+    expect(() => travelers.suggestFor({ id: 's1', type: 'ADT' })).toThrow(ValidationError);
+  });
+});
+
+describe('travelers.toTraveler', () => {
+  it('maps a profile into a booking traveler for the slot', async () => {
+    const t = setup();
+    const [profile] = await t.travelers.list();
+    const traveler = t.travelers.toTraveler(
+      { ...profile, associatedAdultId: 'old' },
+      { id: 's2', type: 'SRC', index: 1 }
+    );
+    expect(traveler).toMatchObject({ id: 'trv_1', slotId: 's2', type: 'SRC', firstName: 'Rohan' });
+    for (const key of ['isDefault', 'relation', 'updatedAt', 'associatedAdultId']) {
+      expect(traveler).not.toHaveProperty(key);
+    }
+    expect(traveler.documents).toEqual(profile.documents);
+    expect(traveler.documents).not.toBe(profile.documents);
+    expect(traveler.loyalty).toEqual(profile.loyalty);
+    traveler.documents[0].number = 'X';
+    expect(profile.documents[0].number).toBe('N4518723');
+    // the result is a valid traveler for an international trip
+    expect(
+      t.travelers.validate(t.travelers.toTraveler(profile, { id: 's1', type: 'ADT', index: 0 }), {
+        slot: { id: 's1', type: 'ADT' },
+        travelDate: '2027-03-10',
+        international: true,
+      })
+    ).toEqual({ valid: true, issues: [] });
+  });
+
+  it('rejects a missing profile or an unusable slot', () => {
+    const { travelers } = setup();
+    expect(() => travelers.toTraveler(null, { id: 's1', type: 'ADT' })).toThrow(ValidationError);
+    expect(() => travelers.toTraveler({ ...ADULT }, { type: 'ADT' })).toThrow(ValidationError);
+    expect(() => travelers.toTraveler({ ...ADULT }, { id: 's1', type: 'XXX' })).toThrow(
+      ValidationError
+    );
+  });
+});
+
+// ── validate ─────────────────────────────────────────────────────────────────────────────────────
+
+describe('travelers.validate', () => {
+  const issuesOf = (result) => result.issues.map((i) => `${i.path}:${i.code}`);
+  const REQUIREMENTS = Object.freeze({
+    perType: {
+      ADT: {
+        fields: [{ path: 'gender', required: true, options: ['M', 'F'] }],
+        documents: [
+          { types: ['passport', 'national_id', 'visa'], required: true, minValidityMonths: 6 },
+        ],
+      },
+    },
+    contact: [],
+    apis: true,
+    gstAvailable: false,
+    ageRules: { infantMax: 2, childMax: 12, refDate: 'departure', infantPerAdult: 1, maxPax: 9 },
+    nameRules: { maxLength: 60, charset: 'latin' },
+  });
+
+  it('accepts a complete traveler and reports the basics', () => {
+    const { travelers } = setup();
+    expect(
+      travelers.validate(
+        { ...ADULT },
+        { slot: { id: 's1', type: 'ADT' }, travelDate: '2027-03-10' }
+      )
+    ).toEqual({ valid: true, issues: [] });
+    const result = travelers.validate(
+      {
+        type: 'CHD',
+        firstName: 'Zoë',
+        lastName: '',
+        gender: 'Q',
+        dob: '2030-01-01',
+        secondLastName: 'N1',
+      },
+      { slot: { id: 's1', type: 'ADT' }, travelDate: '2027-03-10' }
+    );
+    expect(result.valid).toBe(false);
+    expect(issuesOf(result)).toEqual(
+      expect.arrayContaining([
+        'type:enum',
+        'firstName:name',
+        'lastName:required',
+        'gender:enum',
+        'dob:past',
+        'secondLastName:name',
+      ])
+    );
+    expect(issuesOf(travelers.validate(undefined))).toEqual([':required']);
+    expect(issuesOf(travelers.validate('x'))).toEqual([':type']);
+  });
+
+  it('takes ages at the departure date of the last segment', () => {
+    const { travelers } = setup();
+    const baby = { ...INFANT, dob: '2025-04-01' };
+    const dates = { travelDate: '2027-03-10', lastTravelDate: '2027-04-05' };
+    // still an infant when the trip starts, two years old when the last flight leaves
+    expect(
+      travelers.validate(baby, { slot: { id: 's3', type: 'INF' }, travelDate: '2027-03-10' }).valid
+    ).toBe(true);
+    const lap = travelers.validate(baby, { slot: { id: 's3', type: 'INF' }, ...dates });
+    expect(lap.issues).toMatchObject([
+      {
+        path: 'dob',
+        code: 'ageForType',
+        params: { expected: 'INF', actual: 'CHD', age: 2, travelDate: '2027-04-05' },
+      },
+    ]);
+    expect(
+      travelers.validate({ ...baby, type: 'CHD' }, { slot: { id: 's2', type: 'CHD' }, ...dates })
+        .valid
+    ).toBe(true);
+    // a child who turns twelve before the last flight travels as an adult
+    const tween = { ...CHILD, dob: '2015-03-20' };
+    const last = { travelDate: '2027-03-10', lastTravelDate: '2027-03-25' };
+    expect(
+      issuesOf(travelers.validate(tween, { slot: { id: 's2', type: 'CHD' }, ...last }))
+    ).toEqual(['dob:ageForType']);
+    expect(
+      travelers.validate({ ...tween, type: 'ADT' }, { slot: { id: 's1', type: 'ADT' }, ...last })
+        .valid
+    ).toBe(true);
+    // the slot type wins over the traveler's own
+    expect(
+      issuesOf(
+        travelers.validate({ ...ADULT }, { slot: { type: 'CHD' }, travelDate: '2027-03-10' })
+      )
+    ).toEqual(expect.arrayContaining(['type:enum', 'dob:ageForType']));
+  });
+
+  it('needs sixty years at departure for a senior', () => {
+    const { travelers } = setup();
+    const options = {
+      slot: { id: 's1', type: 'SRC' },
+      travelDate: '2027-03-10',
+      lastTravelDate: '2027-03-20',
+    };
+    const young = travelers.validate({ ...ADULT, type: 'SRC', dob: '1967-03-15' }, options);
+    expect(young.issues).toMatchObject([
+      {
+        path: 'dob',
+        code: 'ageForType',
+        params: { expected: 'SRC', age: 59, min: 60, travelDate: '2027-03-10' },
+      },
+    ]);
+    expect(travelers.validate({ ...ADULT, type: 'SRC', dob: '1967-03-01' }, options).valid).toBe(
+      true
+    );
+  });
+
+  it('applies the document rules of the requirements', () => {
+    const { travelers } = setup();
+    const options = {
+      requirements: REQUIREMENTS,
+      slot: { id: 's1', type: 'ADT' },
+      travelDate: '2027-03-10',
+      lastTravelDate: '2027-03-20',
+      international: true,
+    };
+    expect(issuesOf(travelers.validate({ ...ADULT }, options)).sort()).toEqual([
+      'documents:required',
+      'nationality:required',
+    ]);
+    const withDoc = (doc) => ({ ...ADULT, nationality: 'IN', documents: [doc] });
+    expect(travelers.validate(withDoc({ ...PASSPORT }), options)).toEqual({
+      valid: true,
+      issues: [],
+    });
+    // valid on the last travel date, but not six months beyond it
+    const short = travelers.validate(withDoc({ ...PASSPORT, expiry: '2027-06-01' }), options);
+    expect(short.issues).toMatchObject([
+      {
+        path: 'documents[0].expiry',
+        code: 'documentExpiry',
+        params: { months: 6, minExpiry: '2027-09-20', travelDate: '2027-03-20' },
+      },
+    ]);
+    // a visa alone is not an identity document
+    const visa = {
+      type: 'visa',
+      number: 'V1234567',
+      issuingCountry: 'US',
+      expiry: '2030-01-01',
+      validityCountry: 'US',
+    };
+    expect(issuesOf(travelers.validate(withDoc(visa), options))).toEqual([
+      'documents:documentRequired',
+    ]);
+    expect(
+      travelers.validate(
+        { ...ADULT, nationality: 'IN', documents: [{ ...PASSPORT }, visa] },
+        options
+      ).valid
+    ).toBe(true);
+    // backend field rules of the type are applied (gender options M / F only)
+    expect(
+      issuesOf(travelers.validate({ ...withDoc({ ...PASSPORT }), gender: 'X' }, options))
+    ).toEqual(['gender:enum']);
+    // the same passport twice
+    expect(
+      issuesOf(
+        travelers.validate(
+          { ...ADULT, nationality: 'IN', documents: [{ ...PASSPORT }, { ...PASSPORT }] },
+          options
+        )
+      )
+    ).toEqual(['documents[1].number:duplicate']);
+  });
+
+  it('uses the per-traveler rules of the slot when the backend sent some', () => {
+    const { travelers } = setup();
+    const requirements = {
+      ...REQUIREMENTS,
+      apis: false,
+      perTraveler: { s2: { fields: [{ path: 'redressNumber', required: true }], documents: [] } },
+    };
+    const traveler = { ...ADULT, gender: 'X' };
+    expect(
+      issuesOf(
+        travelers.validate(traveler, {
+          requirements,
+          slot: { id: 's2', type: 'ADT' },
+          travelDate: '2027-03-10',
+        })
+      )
+    ).toEqual(['redressNumber:required']);
+    expect(
+      issuesOf(
+        travelers.validate(traveler, {
+          requirements,
+          slot: { id: 's1', type: 'ADT' },
+          travelDate: '2027-03-10',
+        })
+      )
+    ).toEqual(expect.arrayContaining(['gender:enum', 'documents:required']));
+  });
+
+  it('lets international decide when no requirements are known', () => {
+    const { travelers } = setup();
+    const licence = {
+      type: 'driving_licence',
+      number: 'DL123456',
+      issuingCountry: 'IN',
+      expiry: '2030-01-01',
+    };
+    const options = { slot: { id: 's1', type: 'ADT' }, travelDate: '2027-03-10' };
+    expect(travelers.validate({ ...ADULT, documents: [licence] }, options).valid).toBe(true);
+    expect(travelers.validate({ ...ADULT }, { ...options, international: false }).valid).toBe(true);
+    expect(
+      issuesOf(travelers.validate({ ...ADULT }, { ...options, international: true })).sort()
+    ).toEqual(['documents:required', 'nationality:required']);
+    expect(
+      issuesOf(
+        travelers.validate(
+          { ...ADULT, nationality: 'IN', documents: [licence] },
+          { ...options, international: true }
+        )
+      ).sort()
+    ).toEqual(['documents:documentRequired', 'documents[0].type:enum']);
+    // with requirements that ask for nothing, an international trip only bars the driving licence
+    const relaxed = {
+      perType: {
+        ADT: {
+          fields: [],
+          documents: [{ types: ['passport', 'driving_licence'], required: false }],
+        },
+      },
+    };
+    expect(
+      travelers.validate({ ...ADULT }, { ...options, requirements: relaxed, international: true })
+        .valid
+    ).toBe(true);
+    expect(
+      issuesOf(
+        travelers.validate(
+          { ...ADULT, documents: [licence] },
+          { ...options, requirements: relaxed, international: true }
+        )
+      )
+    ).toEqual(['documents[0].type:enum']);
+  });
+
+  it('checks loyalty accounts, assistance and meal codes against the reference lists once loaded', async () => {
+    const { travelers } = setup();
+    const options = { slot: { id: 's1', type: 'ADT' }, travelDate: '2027-03-10' };
+    const traveler = {
+      ...ADULT,
+      loyalty: [
+        { airline: 'BA', number: '12AB' },
+        { airline: 'ba', number: '12345678' },
+      ],
+      assistance: ['WCHR', 'ABCD', 'wchr', 'wheelchair'],
+      mealPref: 'ZZZZ',
+    };
+    // before any lookup: format checks only
+    expect(issuesOf(travelers.validate(traveler, options)).sort()).toEqual([
+      'assistance[2]:duplicate',
+      'assistance[3]:assistanceCode',
+      'loyalty[1].airline:duplicate',
+    ]);
+    await Promise.all([
+      travelers.loyalty.programmes(),
+      travelers.options.assistanceCodes(),
+      travelers.options.mealCodes(),
+    ]);
+    expect(issuesOf(travelers.validate(traveler, options)).sort()).toEqual([
+      'assistance[1]:assistanceCode',
+      'assistance[2]:duplicate',
+      'assistance[3]:assistanceCode',
+      'loyalty[0].number:loyaltyNumber',
+      'loyalty[1].airline:duplicate',
+      'mealPref:mealCode',
+    ]);
+    expect(
+      travelers.validate({ ...ADULT, mealPref: 'vgml', assistance: ['blnd'] }, options).valid
+    ).toBe(true);
+    const many = Array.from({ length: 11 }, (_, i) => ({
+      airline: `A${i % 10}`,
+      number: `12345${i}`,
+    }));
+    expect(issuesOf(travelers.validate({ ...ADULT, loyalty: many }, options))).toEqual(
+      expect.arrayContaining(['loyalty:maxLength'])
+    );
+  });
+
+  it('bounds the combined name length of the record', () => {
+    const { travelers } = setup();
+    const requirements = { nameRules: { maxLength: 60, charset: 'latin', maxCombinedLength: 20 } };
+    const named = { ...ADULT, title: 'Mr', firstName: 'Alexander', lastName: 'Montgomery' };
+    const result = travelers.validate(named, {
+      requirements,
+      slot: { type: 'ADT' },
+      travelDate: '2027-03-10',
+    });
+    expect(result.issues).toMatchObject([
+      { path: 'lastName', code: 'nameLength', params: { max: 20, length: 21 } },
+    ]);
+    expect(
+      travelers.validate({ ...named, title: undefined }, { requirements, slot: { type: 'ADT' } })
+        .valid
+    ).toBe(true);
+    // a child's record also carries the type code and the date of birth
+    const child = { ...CHILD, firstName: 'Alexander', lastName: 'Montgomery' };
+    expect(
+      travelers.validate(child, { requirements, slot: { type: 'CHD' }, travelDate: '2027-03-10' })
+        .issues
+    ).toMatchObject([{ path: 'lastName', code: 'nameLength', params: { length: 29 } }]);
+  });
+
+  it('throws for malformed program input only', () => {
+    const { travelers } = setup();
+    expect(() => travelers.validate({ ...ADULT }, { travelDate: '2027-13-40' })).toThrow(
+      ValidationError
+    );
+    expect(() =>
+      travelers.validate({ ...ADULT }, { travelDate: '2027-03-10', lastTravelDate: '2027-03-01' })
+    ).toThrow(ValidationError);
+    expect(() =>
+      travelers.validate(
+        { ...ADULT },
+        { requirements: { ageRules: { infantMax: 12, childMax: 2 } }, slot: { type: 'ADT' } }
+      )
+    ).toThrow(ValidationError);
+  });
+});
+
+// ── validateAll ──────────────────────────────────────────────────────────────────────────────────
+
+describe('travelers.validateAll', () => {
+  const issuesOf = (result) => result.issues.map((i) => `${i.path}:${i.code}`);
+  const DATES = Object.freeze({ travelDate: '2027-03-10', lastTravelDate: '2027-03-20' });
+
+  it('accepts a complete party and matches slots by id, then by order and type', () => {
+    const { travelers } = setup();
+    const party = [
+      { ...ADULT, id: 'a1', slotId: 's1' },
+      { ...CHILD, slotId: 's2' },
+      { ...INFANT, slotId: 's3', associatedAdultId: 'a1' },
+    ];
+    expect(travelers.validateAll(party, { ...CONTACT }, { slots: SLOTS, ...DATES })).toEqual({
+      valid: true,
+      issues: [],
+    });
+    // no slot ids, another order: each traveler takes the free slot of its type
+    expect(
+      travelers.validateAll(
+        [{ ...INFANT }, { ...CHILD }, { ...ADULT }],
+        { ...CONTACT },
+        { slots: SLOTS, ...DATES }
+      ).valid
+    ).toBe(true);
+    // a traveler without a type takes the next free slot, whose type it then has to fit
+    const untyped = { ...CHILD, type: undefined };
+    expect(
+      issuesOf(travelers.validateAll([untyped], { ...CONTACT }, { slots: SLOTS, ...DATES }))
+    ).toEqual(
+      expect.arrayContaining([
+        'travelers[0].type:required',
+        'travelers[0].dob:ageForType',
+        'travelers:travelerCount',
+      ])
+    );
+  });
+
+  it('prefixes the issues of each traveler and of the contact', () => {
+    const { travelers } = setup();
+    const result = travelers.validateAll(
+      [
+        { ...ADULT, firstName: '' },
+        { ...CHILD, dob: '2010-01-01' },
+      ],
+      { email: 'nope', phone: { countryCode: '91', number: '12' } },
+      { slots: SLOTS.slice(0, 2), ...DATES }
+    );
+    expect(issuesOf(result).sort()).toEqual([
+      'contact.email:email',
+      'contact.phone:phone',
+      'travelers[0].firstName:required',
+      'travelers[1].dob:ageForType',
+    ]);
+  });
+
+  it('checks that every slot is filled exactly once', () => {
+    const { travelers } = setup();
+    const context = { slots: SLOTS, ...DATES };
+    expect(issuesOf(travelers.validateAll([{ ...ADULT }], { ...CONTACT }, context))).toEqual([
+      'travelers:travelerCount',
+    ]);
+    const twice = [
+      { ...ADULT, slotId: 's1' },
+      { ...ADULT, firstName: 'Vikram', slotId: 's1' },
+      { ...INFANT, slotId: 's9' },
+    ];
+    expect(issuesOf(travelers.validateAll(twice, { ...CONTACT }, context))).toEqual(
+      expect.arrayContaining(['travelers[1].slotId:duplicate', 'travelers[2].slotId:unknownSlot'])
+    );
+    expect(issuesOf(travelers.validateAll([], { ...CONTACT }, context))).toEqual([
+      'travelers:required',
+    ]);
+    expect(issuesOf(travelers.validateAll(undefined, { ...CONTACT }))).toEqual([
+      'travelers:required',
+    ]);
+    expect(issuesOf(travelers.validateAll('x', { ...CONTACT }))).toEqual(['travelers:type']);
+  });
+
+  it('finds the same person, document or loyalty account twice', () => {
+    const { travelers } = setup();
+    const doc = { ...PASSPORT };
+    const account = { airline: 'BA', number: '12345678' };
+    const result = travelers.validateAll(
+      [
+        { ...ADULT, documents: [doc], loyalty: [account] },
+        { ...ADULT, firstName: 'ROHAN ', lastName: 'sharma' },
+        { ...ADULT, firstName: 'Vikram', documents: [{ ...doc }], loyalty: [{ ...account }] },
+      ],
+      { ...CONTACT },
+      DATES
+    );
+    expect(issuesOf(result).sort()).toEqual([
+      'travelers[1]:duplicateTraveler',
+      'travelers[2].documents[0].number:duplicateDocument',
+      'travelers[2].loyalty[0].number:duplicate',
+    ]);
+    expect(result.issues[0].params).toEqual({ of: 0 });
+  });
+
+  it('needs an adult for minors and limits lap infants and seats', () => {
+    const { travelers } = setup();
+    expect(issuesOf(travelers.validateAll([{ ...CHILD }], { ...CONTACT }, DATES))).toEqual([
+      'travelers:adultRequired',
+    ]);
+    const twins = [{ ...ADULT }, { ...INFANT }, { ...INFANT, firstName: 'Mira' }];
+    expect(issuesOf(travelers.validateAll(twins, { ...CONTACT }, DATES))).toEqual([
+      'travelers:infantsPerAdult',
+    ]);
+    const relaxed = { requirements: { ageRules: { infantPerAdult: 2 } }, ...DATES };
+    expect(travelers.validateAll(twins, { ...CONTACT }, relaxed).valid).toBe(true);
+    // a seated infant does not count against the lap-infant quota
+    expect(
+      travelers.validateAll(
+        [{ ...ADULT }, { ...INFANT }, { ...INFANT, type: 'INS', firstName: 'Mira' }],
+        { ...CONTACT },
+        DATES
+      ).valid
+    ).toBe(true);
+
+    const withAdult = (id) => [
+      { ...ADULT, id: 'a1' },
+      { ...ADULT, id: 'a2', firstName: 'Priya', gender: 'F' },
+      { ...INFANT, associatedAdultId: id },
+      { ...INFANT, firstName: 'Mira', associatedAdultId: 'a1' },
+    ];
+    expect(issuesOf(travelers.validateAll(withAdult('a3'), { ...CONTACT }, DATES))).toEqual([
+      'travelers[2].associatedAdultId:associatedAdult',
+    ]);
+    expect(issuesOf(travelers.validateAll(withAdult('a1'), { ...CONTACT }, DATES))).toEqual([
+      'travelers[3].associatedAdultId:infantsPerAdult',
+    ]);
+    expect(travelers.validateAll(withAdult('a2'), { ...CONTACT }, DATES).valid).toBe(true);
+
+    const crowd = Array.from({ length: 3 }, (_, i) => ({
+      ...ADULT,
+      firstName: `Rohan${'abc'[i]}`,
+    }));
+    expect(
+      issuesOf(
+        travelers.validateAll(
+          crowd,
+          { ...CONTACT },
+          { requirements: { ageRules: { maxPax: 2 } }, ...DATES }
+        )
+      )
+    ).toEqual(['travelers:maxPassengers']);
+  });
+
+  it('wants exactly one valid contact', () => {
+    const { travelers } = setup();
+    const party = [{ ...ADULT }];
+    expect(issuesOf(travelers.validateAll(party, undefined, DATES))).toEqual(['contact:required']);
+    expect(issuesOf(travelers.validateAll(party, [{ ...CONTACT }, { ...CONTACT }], DATES))).toEqual(
+      ['contact:contactCount']
+    );
+    expect(travelers.validateAll(party, [{ ...CONTACT }], DATES).valid).toBe(true);
+    const gst = { number: '27AAPFU0939F1ZV', company: 'Acme Infotech' };
+    expect(
+      issuesOf(
+        travelers.validateAll(
+          party,
+          { ...CONTACT, gst },
+          { requirements: { gstAvailable: false }, ...DATES }
+        )
+      )
+    ).toContain('contact.gst:notAllowed');
+    expect(
+      issuesOf(
+        travelers.validateAll(
+          party,
+          { ...CONTACT, gst },
+          { requirements: { gstAvailable: true }, ...DATES }
+        )
+      )
+    ).not.toContain('contact.gst:notAllowed');
+    // backend contact rules are applied
+    const requirements = { contact: [{ path: 'address', required: true }] };
+    expect(
+      issuesOf(travelers.validateAll(party, { ...CONTACT }, { requirements, ...DATES }))
+    ).toEqual(['contact.address:required']);
+  });
+});
+
+// ── drafts ───────────────────────────────────────────────────────────────────────────────────────
+
+describe('travelers.drafts', () => {
+  const DRAFT = Object.freeze({
+    firstName: 'Ro',
+    lastName: 'Sharma',
+    documents: [{ type: 'passport', number: 'N4518723' }],
+    knownTravelerNumber: 'KTN12345',
+    redressNumber: 'RED12345',
+    discountEligibility: [{ subType: 'SPANISH_RESIDENT', cardNumber: 'X1' }],
+  });
+
+  it('saves, merges, reads and clears drafts per slot', async () => {
+    const t = setup({ authenticated: false });
+    const { drafts } = t.travelers;
+    expect(drafts.get('s1')).toBeUndefined();
+    expect(drafts.all()).toEqual({});
+    drafts.save('s1', { ...DRAFT });
+    drafts.save('s2', { firstName: 'Aa' });
+    expect(drafts.get('s1')).toEqual(DRAFT);
+    // a second save merges; undefined / null remove a field
+    drafts.save('s1', {
+      firstName: 'Rohan',
+      lastName: null,
+      knownTravelerNumber: undefined,
+      gender: 'M',
+    });
+    expect(drafts.get('s1')).toEqual({
+      firstName: 'Rohan',
+      gender: 'M',
+      documents: DRAFT.documents,
+      redressNumber: 'RED12345',
+      discountEligibility: DRAFT.discountEligibility,
+    });
+    expect(Object.keys(drafts.all()).sort()).toEqual(['s1', 's2']);
+    // copies in, copies out
+    const read = drafts.get('s1');
+    read.documents[0].number = 'changed';
+    expect(drafts.get('s1').documents[0].number).toBe('N4518723');
+
+    // documents and document-like numbers live apart from the persistable part
+    expect(t.state().drafts).toEqual({
+      s1: { firstName: 'Rohan', gender: 'M' },
+      s2: { firstName: 'Aa' },
+    });
+    expect(Object.keys(t.state().draftSecrets)).toEqual(['s1']);
+    expect(t.state().draftSecrets.s1).toHaveProperty('documents');
+
+    drafts.clear('s1');
+    expect(drafts.get('s1')).toBeUndefined();
+    expect(drafts.all()).toEqual({ s2: { firstName: 'Aa' } });
+    drafts.clear('unknown');
+    drafts.clear();
+    expect(drafts.all()).toEqual({});
+    expect(t.state()).toMatchObject({ drafts: {}, draftSecrets: {} });
+    await Promise.resolve();
+    const actions = t.emitted('state:change').map((e) => e.payload.action);
+    expect(actions).toContain('travelers/drafts.save');
+    expect(actions).toContain('travelers/drafts.clear');
+  });
+
+  it('rejects unusable arguments', () => {
+    const { travelers } = setup();
+    expect(() => travelers.drafts.save('', {})).toThrow(ValidationError);
+    expect(() => travelers.drafts.save('__proto__', {})).toThrow(ValidationError);
+    expect(() => travelers.drafts.save('s1', 'x')).toThrow(ValidationError);
+    expect(travelers.drafts.get(undefined)).toBeUndefined();
+    expect(travelers.drafts.get('toString')).toBeUndefined();
+    travelers.drafts.save('toString', { firstName: 'A' });
+    expect(travelers.drafts.get('toString')).toEqual({ firstName: 'A' });
+  });
+
+  it('keeps drafts in memory only by default', async () => {
+    const t = setup();
+    t.travelers.drafts.save('s1', { ...DRAFT });
+    await t.store.persist.flush();
+    expect(t.storage.keys().filter((k) => k.includes('travelers'))).toEqual([]);
+  });
+
+  it('persists drafts without documents when persist.drafts is on', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const t = setup({ config: { persist: { drafts: true } } });
+    t.travelers.drafts.save('s1', { ...DRAFT });
+    await Promise.resolve();
+    expect(t.storage.get('state:travelers')).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(250);
+    const stored = t.storage.get('state:travelers');
+    expect(stored.d).toEqual({ drafts: { s1: { firstName: 'Ro', lastName: 'Sharma' } } });
+    const text = JSON.stringify(stored);
+    for (const secret of ['N4518723', 'KTN12345', 'RED12345', 'X1', 'documents']) {
+      expect(text).not.toContain(secret);
+    }
+    // still complete in memory
+    expect(t.travelers.drafts.get('s1')).toEqual(DRAFT);
+
+    t.travelers.drafts.clear();
+    await Promise.resolve();
+    vi.advanceTimersByTime(250);
+    expect(t.storage.get('state:travelers').d).toEqual({ drafts: {} });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('restores persisted drafts after a reload', () => {
+    const t = setup({
+      config: { persist: { drafts: true } },
+      seedStorage: (storage) =>
+        storage.set('state:travelers', {
+          v: 1,
+          d: { drafts: { s1: { firstName: 'Ro' } }, profiles: [{ id: 'x' }] },
+        }),
+    });
+    expect(t.travelers.drafts.get('s1')).toEqual({ firstName: 'Ro' });
+    // only the drafts are ever read back
+    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+  });
+
+  it('ignores stored drafts when persistence is off', () => {
+    const t = setup({
+      seedStorage: (storage) =>
+        storage.set('state:travelers', { v: 1, d: { drafts: { s1: { firstName: 'Ro' } } } }),
+    });
+    expect(t.travelers.drafts.all()).toEqual({});
+  });
+});
+
+// ── option lists ─────────────────────────────────────────────────────────────────────────────────
+
+describe('travelers.options', () => {
+  it('offers static titles, genders and document types', () => {
+    const { travelers } = setup();
+    expect(travelers.options.titles('ADT')).toEqual(['Mr', 'Mrs', 'Ms', 'Miss', 'Dr']);
+    expect(travelers.options.titles('SRC')).toEqual(travelers.options.titles('ADT'));
+    expect(travelers.options.titles('INF')).toEqual(['Mstr', 'Miss']);
+    expect(travelers.options.titles()).toEqual(['Mr', 'Mrs', 'Ms', 'Miss', 'Dr', 'Mstr']);
+    expect(travelers.options.genders()).toEqual(['M', 'F', 'X']);
+    expect(travelers.options.documentTypes()).toEqual(['passport', 'national_id', 'visa']);
+    expect(travelers.options.documentTypes('in')).toEqual(['passport', 'national_id', 'visa']);
+    expect(travelers.options.documentTypes('GB')).toEqual(['passport', 'visa']);
+    expect(travelers.options.documentTypes()).not.toContain('driving_licence');
+    // fresh arrays every time
+    travelers.options.genders().push('?');
+    expect(travelers.options.genders()).toHaveLength(3);
+  });
+
+  it('looks meal codes up per airline and caches each list', async () => {
+    const t = setup();
+    const all = await t.travelers.options.mealCodes();
+    expect(all).toContainEqual({ code: 'KSML', label: 'Kosher meal' });
+    expect(Object.keys(all[0]).sort()).toEqual(['code', 'label']);
+    const indigo = await t.travelers.options.mealCodes('6e');
+    expect(indigo.map((m) => m.code)).toContain('VJML');
+    expect(indigo.map((m) => m.code)).not.toContain('KSML');
+    await t.travelers.options.mealCodes('6E');
+    await t.travelers.options.mealCodes({ headers: { 'X-Trace': '1' } });
+    expect(calls(t)).toEqual(['GET /v1/reference/meals', 'GET /v1/reference/meals?airline=6E']);
+    const bad = await rejection(() => t.travelers.options.mealCodes('IndiGo'));
+    expect(bad).toBeInstanceOf(ValidationError);
+    expect(paths(bad)).toEqual(['airline:pattern']);
+  });
+
+  it('looks the assistance codes up once and maps a failing lookup', async () => {
+    const t = setup();
+    const codes = await t.travelers.options.assistanceCodes();
+    expect(codes).toContainEqual({
+      code: 'WCHR',
+      label: 'Wheelchair to the aircraft door (can climb steps)',
+      requiresNote: false,
+    });
+    expect(codes.find((c) => c.code === 'MEDA').requiresNote).toBe(true);
+    await t.travelers.options.assistanceCodes();
+    expect(calls(t)).toEqual(['GET /v1/reference/ssr']);
+
+    const failing = setup({ backend: { scenarios: { '*': 'unavailable' } } });
+    const error = await rejection(() => failing.travelers.options.assistanceCodes());
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.status).toBe(503);
+    server.use(
+      http.get(`${BASE}/v1/reference/ssr`, () => HttpResponse.json({ data: { nope: 1 } }))
+    );
+    expect((await rejection(() => failing.travelers.options.assistanceCodes())).code).toBe(
+      'INVALID_RESPONSE'
+    );
+  });
+});
+
+// ── session changes ──────────────────────────────────────────────────────────────────────────────
+
+describe('session changes', () => {
+  it('drops the profiles when another user signs in, keeping the drafts', async () => {
+    const t = setup();
+    await t.travelers.list();
+    t.travelers.drafts.save('s1', { firstName: 'Ro' });
+    // the same user again: nothing changes
+    t.authenticateAs(TEST_USER);
+    expect(t.state().loaded).toBe(true);
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    expect(t.state()).toMatchObject({
+      profiles: [],
+      loaded: false,
+      drafts: { s1: { firstName: 'Ro' } },
+    });
+    await t.travelers.list();
+    expect(calls(t)).toEqual(['GET /v1/me/travelers', 'GET /v1/me/travelers']);
+  });
+
+  it('drops the profiles when the session ends', async () => {
+    const t = setup();
+    await t.travelers.list();
+    t.auth.clearTokens();
+    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+    expect(await rejection(() => t.travelers.list())).toBeInstanceOf(AuthError);
+  });
+
+  it('aborts a request of the previous user and keeps its answer out of the store', async () => {
+    const t = setup({ backend: { delayMs: 40 } });
+    const pending = t.travelers.list();
+    await delay(5);
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    expect(await rejection(() => pending)).toBeInstanceOf(AbortError);
+    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+});
+
+// ── destroy ──────────────────────────────────────────────────────────────────────────────────────
+
+describe('destroy', () => {
+  it('removes its listeners, leaves no timer and refuses further work', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const t = setup({ config: { persist: { drafts: true } } });
+    const before = t.events.listenerCount('auth:login');
+    expect(before).toBeGreaterThan(0);
+    await t.travelers.list();
+    t.travelers.drafts.save('s1', { firstName: 'Ro' });
+
+    t.travelers.destroy();
+    t.travelers.destroy();
+    for (const event of ['auth:login', 'auth:logout', 'auth:expired']) {
+      expect(t.events.listenerCount(event)).toBe(before - 1);
+    }
+    const snapshot = t.state();
+    expect(await rejection(() => t.travelers.list({ fresh: true }))).toBeInstanceOf(AbortError);
+    expect(await rejection(() => t.travelers.create({ ...ADULT }))).toBeInstanceOf(AbortError);
+    expect(await rejection(() => t.travelers.loyalty.programmes())).toBeInstanceOf(AbortError);
+    t.travelers.drafts.save('s2', { firstName: 'Aa' });
+    t.travelers.drafts.clear();
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    expect(t.state()).toBe(snapshot);
+    // pure helpers keep working
+    expect(t.travelers.validate({ ...ADULT }).valid).toBe(true);
+
+    t.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('aborts what is in flight', async () => {
+    const t = setup({ backend: { delayMs: 40 } });
+    const list = t.travelers.list();
+    const codes = t.travelers.options.assistanceCodes();
+    await delay(5);
+    t.travelers.destroy();
+    expect(await rejection(() => list)).toBeInstanceOf(AbortError);
+    expect(await rejection(() => codes)).toBeInstanceOf(AbortError);
+    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+  });
+});
