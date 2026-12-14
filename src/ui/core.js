@@ -8,7 +8,7 @@
  * events, store / event subscriptions, timers and child handles in a controller that works without
  * a DOM, with the default DOM view as a replaceable layer on top) and the accessibility helpers
  * (`delegate`, `focusTrap`, `tabbable`, `announce`, `portal`, `resolveContainer`, `formatters`,
- * `safeUrl`, `classNames`). It must not import any other UI script (builders are handed in through
+ * `safeUrl`, `classNames`, `toElement`). It must not import any other UI script (builders are handed in through
  * `options.components`), must only call the public client API (`client.<module>`, `client.store`,
  * `client.events`, `client.i18n`, `client.auth`, `client.payments`) and the public utils, must not
  * touch `window` / `document` at import time (every DOM access happens inside a function, so
@@ -1300,7 +1300,8 @@ function reconcile(parent, next, svg, doc) {
   for (let i = 0; i < old.length; i++) {
     const key = old[i].key;
     if (key === null) loose.push(i);
-    else (keyed || (keyed = new Map())).set(key, i);
+    else if (!keyed) keyed = new Map([[key, i]]);
+    else if (!keyed.has(key)) keyed.set(key, i); // a duplicate key: the first one keeps its node
   }
   const used = new Array(old.length).fill(false);
   /** @type {ChildRecord[]} */
@@ -2507,7 +2508,7 @@ export function createUI(client, options = {}) {
   /** @type {UI['addMessages']} */
   function addMessages(map) {
     if (!isObject(map)) {
-      throw new ConfigError('ui.addMessages: an object of key \u2192 message is required', {
+      throw new ConfigError('ui.addMessages: an object of key to message is required', {
         details: { path: 'map' },
       });
     }
@@ -2761,7 +2762,7 @@ export function createUI(client, options = {}) {
   /** @type {UI['setIcons']} */
   function setIcons(map) {
     if (!isObject(map)) {
-      throw new ConfigError('ui.setIcons: an object of name \u2192 icon is required', {
+      throw new ConfigError('ui.setIcons: an object of name to icon is required', {
         details: { path: 'map' },
       });
     }
@@ -3303,6 +3304,10 @@ export function createUI(client, options = {}) {
  * @property {{ setTimeout: (fn: (...args: any[]) => void, ms?: number, ...args: any[]) => any, clearTimeout: (id: any) => void, setInterval: (fn: (...args: any[]) => void, ms?: number, ...args: any[]) => any, clearInterval: (id: any) => void, requestAnimationFrame: (fn: (time: number) => void) => any, cancelAnimationFrame: (id: any) => void }} timers
  *   Timers that are cleared by `destroy()` and never fire after it. The shape fits the `timers`
  *   option of the utils (`countdown`, …).
+ * @property {<F extends (...args: any[]) => void>(fn: F, ms: number) => F & { cancel: () => void, flush: () => void, pending: () => boolean }} debounce
+ *   `fn` runs `ms` after the last call, with the last arguments (typing in an autocomplete,
+ *   autosave). Built on `timers`: a pending call is dropped by `destroy()`, a failing one becomes
+ *   the error state. `cancel()` drops the pending call, `flush()` runs it now.
  * @property {<T>(child: T) => T} track  Tie a nested builder's handle (or any `{ destroy }` /
  *   function) to this builder: it is destroyed first when this one is.
  * @property {(child: unknown) => void} untrack
@@ -3835,6 +3840,39 @@ export function createBuilder(ui, name, container, options, setup) {
     },
   });
 
+  /** @type {BuilderContext['debounce']} */
+  function debounce(fn, ms) {
+    /** @type {any} */
+    let timer;
+    /** @type {any[]|null} */
+    let pending = null;
+    const run = () => {
+      timer = undefined;
+      const args = pending;
+      pending = null;
+      if (args) fn(...args);
+    };
+    /** @param {...any} args */
+    const debounced = (...args) => {
+      if (destroyed) return;
+      pending = args;
+      timers.clearTimeout(timer);
+      timer = timers.setTimeout(run, ms);
+    };
+    debounced.cancel = () => {
+      timers.clearTimeout(timer);
+      timer = undefined;
+      pending = null;
+    };
+    debounced.flush = () => {
+      if (!pending || destroyed) return;
+      timers.clearTimeout(timer);
+      guarded('timer', run);
+    };
+    debounced.pending = () => pending !== null;
+    return debounced;
+  }
+
   /** @param {any} child */
   function disposeChild(child) {
     try {
@@ -4136,6 +4174,7 @@ export function createBuilder(ui, name, container, options, setup) {
     watch,
     listen,
     timers,
+    debounce,
     track: (/** @type {any} */ child) => {
       if (destroyed) disposeChild(child);
       else if (child) children.add(child);

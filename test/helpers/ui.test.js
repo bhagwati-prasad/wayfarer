@@ -452,6 +452,16 @@ describe('queries', () => {
     expect(role('section:not([aria-label])')).toBeNull();
     expect(name('table')).toBe('Fares');
     expect(role('th')).toBe('columnheader');
+    const scoped = document.createElement('th');
+    scoped.setAttribute('scope', 'row');
+    expect(roleOf(scoped)).toBe('rowheader');
+    const described = el.appendChild(document.createElement('button'));
+    described.setAttribute('aria-labelledby', 'offscreen');
+    const offscreen = el.appendChild(document.createElement('span'));
+    offscreen.id = 'offscreen';
+    offscreen.hidden = true;
+    offscreen.textContent = 'Close dialog';
+    expect(accessibleName(described)).toBe('Close dialog');
     expect(role('output')).toBe('status');
     expect(role('[role=switch]')).toBe('switch');
     expect(role('p')).toBeNull();

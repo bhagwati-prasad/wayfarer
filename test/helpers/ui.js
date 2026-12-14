@@ -469,6 +469,7 @@ export function roleOf(el) {
   }
   if (tag === 'img') return el.getAttribute('alt') === '' ? 'presentation' : 'img';
   if (tag === 'section') return accessibleNameOf(el, false) ? 'region' : null;
+  if (tag === 'th' && el.getAttribute('scope') === 'row') return 'rowheader';
   return Object.prototype.hasOwnProperty.call(TAG_ROLES, tag)
     ? /** @type {Record<string, string>} */ (TAG_ROLES)[tag]
     : null;
@@ -500,15 +501,17 @@ export function isInaccessible(el) {
 
 /**
  * Text an element contributes to a name: its text nodes, `alt` of images and `aria-label`s, minus
- * hidden subtrees.
- * @param {Node} node @param {Element|null} skip
+ * hidden subtrees (an element referenced by `aria-labelledby` counts even when it is hidden itself:
+ * `referenced`).
+ * @param {Node} node @param {Element|null} skip @param {boolean} [referenced]
  * @returns {string}
  */
-function textOf(node, skip) {
+function textOf(node, skip, referenced) {
   if (node.nodeType === 3) return node.nodeValue || '';
   if (node.nodeType !== 1 || node === skip) return '';
   const el = /** @type {Element} */ (node);
-  if (el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('hidden')) return '';
+  const hidden = el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('hidden');
+  if (hidden && !referenced) return '';
   if (['script', 'style', 'template'].includes(el.localName)) return '';
   const label = el.getAttribute('aria-label');
   if (label && label.trim()) return ` ${label} `;
@@ -531,7 +534,7 @@ function accessibleNameOf(el, allowContent) {
       .split(/\s+/)
       .map((id) => doc.getElementById(id))
       .filter(Boolean)
-      .map((ref) => squash(textOf(/** @type {Element} */ (ref), null)));
+      .map((ref) => squash(textOf(/** @type {Element} */ (ref), null, true)));
     const joined = squash(parts.join(' '));
     if (joined) return joined;
   }

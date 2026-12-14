@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   Fragment,
@@ -867,6 +869,25 @@ describe('render', () => {
     expect(toElement([h('b', null, 'a'), 'text']).outerHTML).toBe('<div><b>a</b>text</div>');
     expect(toElement('only text').outerHTML).toBe('<div>only text</div>');
     expect(toElement(null).outerHTML).toBe('<div></div>');
+  });
+
+  it('copes with duplicate keys, a key that changes tag and a node used twice', () => {
+    const container = box();
+    render(container, [h('p', { key: 'a' }, 1), h('p', { key: 'a' }, 2), h('p', { key: 'b' }, 3)]);
+    expect(container.textContent).toBe('123');
+    const first = container.firstChild;
+    render(container, [h('p', { key: 'b' }, 3), h('p', { key: 'a' }, 1), h('p', { key: 'a' }, 2)]);
+    expect(container.textContent).toBe('312');
+    expect(container.children[1]).toBe(first);
+    render(container, [h('h2', { key: 'a' }, 'now a heading'), h('p', { key: 'b' }, 3)]);
+    expect(container.innerHTML).toBe('<h2>now a heading</h2><p>3</p>');
+    const node = document.createElement('hr');
+    render(container, [node, h('i', null, 'x'), node]);
+    expect(container.querySelectorAll('hr')).toHaveLength(1);
+    expect(container.querySelector('i')?.textContent).toBe('x');
+    render(container, ['only text']);
+    expect(container.innerHTML).toBe('only text');
+    expect(node.isConnected).toBe(false);
   });
 
   it('updates text in place and switches element types', () => {
@@ -2221,6 +2242,50 @@ describe('createBuilder', () => {
       expect(vi.getTimerCount()).toBe(0);
     });
 
+    it('debounces through its own timers', () => {
+      vi.useFakeTimers();
+      const { ui } = setup();
+      const base = vi.getTimerCount();
+      const fn = vi.fn();
+      /** @type {any} */
+      let context;
+      const handle = createBuilder(ui, 'typing', null, {}, (ctx) => {
+        context = ctx;
+        return { view: () => null };
+      });
+      const search = context.debounce(fn, 200);
+      search('d');
+      search('de');
+      vi.advanceTimersByTime(199);
+      search('del');
+      expect(search.pending()).toBe(true);
+      expect(vi.getTimerCount()).toBe(base + 1);
+      vi.advanceTimersByTime(200);
+      expect(fn.mock.calls).toEqual([['del']]);
+      expect(search.pending()).toBe(false);
+      search('x');
+      search.cancel();
+      vi.advanceTimersByTime(500);
+      search.flush();
+      expect(fn).toHaveBeenCalledTimes(1);
+      search('now');
+      search.flush();
+      expect(fn.mock.calls[1]).toEqual(['now']);
+      expect(vi.getTimerCount()).toBe(base);
+      const failing = context.debounce(() => {
+        throw new NetworkError('x');
+      }, 10);
+      failing();
+      vi.advanceTimersByTime(10);
+      expect(handle.getState().error?.source).toBe('timer');
+      search('late');
+      handle.destroy();
+      search('after');
+      vi.advanceTimersByTime(1000);
+      expect(fn).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(base);
+    });
+
     it('nests builders through childContainer and destroys them with the parent', async () => {
       const { ui, container } = setup();
       /** @type {any} */
@@ -2712,6 +2777,123 @@ describe('formatters', () => {
     expect(forced.ui.fmt.duration(1505)).toBe('1d 1h 5m');
     expect(forced.ui.fmt.duration(155, { style: 'long' })).toMatch(/^2 hrs? 35 mins?$/);
     expect(forced.ui.fmt.duration(155, { style: 'compact' })).toBe('2:35');
+  });
+});
+
+// ── styles/core.css ─────────────────────────────────────────────────────────────────────────────
+
+describe('styles/core.css', () => {
+  const css = readFileSync(join(ROOT, 'src/ui/styles/core.css'), 'utf8');
+  const code = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const token = (/** @type {Element} */ el, /** @type {string} */ name) =>
+    getComputedStyle(el).getPropertyValue(name).trim();
+
+  it('declares the documented tokens on the root scope only', () => {
+    const light = /** @type {RegExpExecArray} */ (
+      /:where\(\.wf-root\)\s*\{([^}]*)\}/.exec(code)
+    )[1];
+    for (const name of [
+      '--wf-color-primary',
+      '--wf-color-surface',
+      '--wf-color-text',
+      '--wf-color-muted',
+      '--wf-color-success',
+      '--wf-color-warning',
+      '--wf-color-danger',
+      '--wf-radius',
+      '--wf-space-1',
+      '--wf-space-4',
+      '--wf-font',
+      '--wf-font-size-sm',
+      '--wf-font-size-md',
+      '--wf-shadow',
+      '--wf-z-modal',
+      '--wf-breakpoint-sm',
+      '--wf-breakpoint-lg',
+    ]) {
+      expect(light).toContain(`${name}:`);
+    }
+    expect(code).not.toMatch(/(^|[\s,{}])(:root|html|body)\b/);
+    // every custom property is namespaced
+    for (const match of code.matchAll(/(--[\w-]+)\s*:/g)) expect(match[1]).toMatch(/^--wf-/);
+  });
+
+  it('never selects outside a wf class and loads nothing external', () => {
+    const selectors = [];
+    for (const match of code.matchAll(/(^|[{}])\s*([^{}@]+?)\s*\{/g))
+      selectors.push(match[2].trim());
+    expect(selectors.length).toBeGreaterThan(20);
+    /** Split a selector list on its top-level commas. @param {string} list */
+    const split = (list) => {
+      const parts = [];
+      let depth = 0;
+      let part = '';
+      for (const c of list) {
+        if (c === '(') depth += 1;
+        if (c === ')') depth -= 1;
+        if (c === ',' && depth === 0) {
+          parts.push(part);
+          part = '';
+        } else {
+          part += c;
+        }
+      }
+      return [...parts, part].map((x) => x.replace(/\s+/g, ' ').trim());
+    };
+    for (const selector of selectors) {
+      if (selector === 'to' || selector === 'from') continue; // keyframe steps
+      for (const part of split(selector)) expect(part).toMatch(/^:where\( ?\.wf-/);
+    }
+    expect(code).not.toMatch(/@import|url\(|@font-face/);
+    expect(code).not.toMatch(
+      /\b(margin|padding|border|inset)-(left|right)\b|[\s;{](left|right)\s*:/
+    );
+    expect(code).not.toMatch(/text-align:\s*(left|right)/);
+    expect(code).toMatch(/@media \(prefers-reduced-motion: reduce\)/);
+    expect(code).toMatch(/:focus-visible/);
+    expect(code).toMatch(/\[dir='rtl'\]/);
+    expect(code).toMatch(/@keyframes wf-/);
+  });
+
+  it('themes roots through the cascade and leaves the host page alone', () => {
+    const outside = box();
+    outside.appendChild(document.createElement('button')).textContent = 'host';
+    const wrapper = box();
+    wrapper.setAttribute('data-wf-theme', 'dark');
+    const { ui, container } = setup({}, { injectStyles: true, cssText: css });
+    const light = /** @type {HTMLElement} */ (buildCounter(ui, container).el);
+    const nested = /** @type {HTMLElement} */ (buildCounter(ui, wrapper).el);
+    expect(token(light, '--wf-color-primary')).toBe('#0b57d0');
+    expect(token(light, '--wf-space-4')).toBe('16px');
+    expect(token(nested, '--wf-color-primary')).toBe('#8ab4f8');
+    expect(getComputedStyle(light).boxSizing).toBe('border-box');
+    expect(getComputedStyle(/** @type {Element} */ (light.querySelector('button'))).cursor).toBe(
+      'pointer'
+    );
+
+    ui.setTheme('dark');
+    ui.setDensity('compact');
+    expect(token(light, '--wf-color-primary')).toBe('#8ab4f8');
+    expect(token(light, '--wf-space-4')).toBe('12px');
+    ui.setTheme({ scheme: 'light', colorPrimary: 'rebeccapurple' });
+    expect(token(light, '--wf-color-primary')).toBe('rebeccapurple');
+    expect(token(nested, '--wf-color-primary')).toBe('rebeccapurple');
+    ui.setTheme({ colorPrimary: null });
+    expect(token(nested, '--wf-color-primary')).toBe('#0b57d0');
+
+    announce('hidden from view');
+    const region = /** @type {HTMLElement} */ (document.querySelector('[data-wf-live]'));
+    region.removeAttribute('style');
+    expect(getComputedStyle(region).position).toBe('absolute');
+    const hiddenChild = light.appendChild(document.createElement('p'));
+    hiddenChild.hidden = true;
+    expect(getComputedStyle(hiddenChild).display).toBe('none');
+
+    const host = /** @type {Element} */ (outside.querySelector('button'));
+    expect(token(outside, '--wf-color-primary')).toBe('');
+    expect(getComputedStyle(host).cursor).not.toBe('pointer');
+    expect(getComputedStyle(outside).boxSizing).not.toBe('border-box');
+    expect(getComputedStyle(outside).fontFamily).not.toContain('system-ui');
   });
 });
 
