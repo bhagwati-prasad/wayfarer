@@ -193,6 +193,16 @@ describe('payments/adapters/stripe.js load', () => {
     await expect(adapter.load()).rejects.toBeInstanceOf(UnsupportedError);
   });
 
+  it('rejects with PaymentError{gateway} when the loaded global is not the Stripe factory', async () => {
+    globalThis.Stripe = { not: 'a function' };
+    const adapter = stripeAdapter({ publishableKey: 'pk_test_1' });
+    const error = await adapter.load().catch((e) => e);
+    expect(error).toBeInstanceOf(PaymentError);
+    expect(error.reason).toBe('gateway');
+    expect(error.details).toEqual({ gateway: 'stripe' });
+    expect(stripeScripts()).toHaveLength(0);
+  });
+
   it('wraps a throwing Stripe() into PaymentError{gateway}', async () => {
     const boom = new Error('Invalid API Key provided');
     const adapter = stripeAdapter({
@@ -297,6 +307,28 @@ describe('payments/adapters/stripe.js mount', () => {
     fire('change', { complete: false, empty: true, value: { type: 'card' } });
     expect(el.isComplete()).toBe(false);
     expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  it('replays ready to a listener added after the element became ready, until unmount', async () => {
+    const { Stripe, fire } = fakeStripe();
+    const adapter = stripeAdapter({ publishableKey: 'pk_test_1', stripe: Stripe });
+    const el = await adapter.mount(container, { intent: intentOf() });
+    fire('ready', { elementType: 'payment' });
+    const late = vi.fn();
+    const removed = vi.fn();
+    el.on('ready', late);
+    el.on('ready', removed)();
+    expect(late).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(late).toHaveBeenCalledTimes(1);
+    expect(late).toHaveBeenCalledWith({});
+    expect(removed).not.toHaveBeenCalled();
+
+    adapter.unmount(el);
+    const afterUnmount = vi.fn();
+    el.on('ready', afterUnmount);
+    await Promise.resolve();
+    expect(afterUnmount).not.toHaveBeenCalled();
   });
 
   it('reports an element load error as PaymentError on the error event', async () => {

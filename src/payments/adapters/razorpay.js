@@ -187,6 +187,7 @@ function createEvents() {
     on,
     emit,
     clear: () => {
+      ready = null;
       listeners.forEach((set) => set.clear());
       listeners.clear();
     },

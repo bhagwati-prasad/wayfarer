@@ -257,6 +257,20 @@ describe('payments/adapters/loader.js loadScript', () => {
     await expect(promise).resolves.toBe(globalThis.WfVendor);
   });
 
+  it('matches a host tag written with a relative url', async () => {
+    const hostTag = document.createElement('script');
+    hostTag.setAttribute('src', '/vendor/sdk.js');
+    document.head.appendChild(hostTag);
+
+    const promise = loadScript(new URL('/vendor/sdk.js', document.baseURI).href, {
+      globalName: 'WfVendor',
+    });
+    expect(document.getElementsByTagName('script')).toHaveLength(1);
+    const vendor = { relative: true };
+    finish(hostTag, 'WfVendor', vendor);
+    await expect(promise).resolves.toBe(vendor);
+  });
+
   it('does not adopt a host tag when no globalName lets it observe the load', async () => {
     const hostTag = document.createElement('script');
     hostTag.src = URL_A;

@@ -178,6 +178,7 @@ function createEvents() {
     on,
     emit,
     clear: () => {
+      ready = null;
       listeners.forEach((set) => set.clear());
       listeners.clear();
     },
@@ -211,7 +212,8 @@ function gatewayError(e, message) {
  *   for every requested funding source whose `isEligible()` is true (no funding source → PayPal's
  *   smart stack). Rejects with `PaymentError{reason:'method_unavailable'}` when none is eligible.
  *   The `GatewayElement` reports `isComplete()` once the payer approved; `on('ready')` fires when the
- *   buttons rendered, `on('change')` on approve / cancel, `on('error')` with the `PaymentError`.
+ *   buttons rendered (payload `{ fundingSources }`: the sources that got a button), `on('change')` on
+ *   approve / cancel, `on('error')` with the `PaymentError`.
  * - `confirm(intent, el)` — the promise those callbacks settle: `{ status: 'processing', payload: {
  *   orderID, payerID } }` after approval (the server captures; repeated calls return the same
  *   approval), `{ status: 'cancelled', payload?: { orderID } }` when the payer closed the popup,
@@ -395,6 +397,8 @@ export function paypalAdapter(options) {
     };
 
     const requested = list(o.fundingSource ?? o.fundingSources ?? configuredSources);
+    /** Funding sources that got a button (empty for the smart stack). @type {string[]} */
+    const rendered = [];
     try {
       for (const fundingSource of requested.length ? requested : [undefined]) {
         const buttons = paypal.Buttons(
@@ -402,6 +406,7 @@ export function paypalAdapter(options) {
         );
         if (typeof buttons?.isEligible === 'function' && !buttons.isEligible()) continue;
         record.buttons.push(buttons);
+        if (fundingSource) rendered.push(fundingSource);
       }
       if (!record.buttons.length) {
         throw new PaymentError('PayPal is not available for this payment', {
@@ -417,7 +422,7 @@ export function paypalAdapter(options) {
     /** @type {GatewayElement} */
     const gatewayElement = { el: host, isComplete: () => record.approved, on: events.on };
     mounted.set(gatewayElement, record);
-    events.emit('ready', { fundingSources: requested });
+    events.emit('ready', { fundingSources: rendered });
     return gatewayElement;
   }
 

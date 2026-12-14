@@ -183,7 +183,7 @@ describe('payments/adapters/razorpay.js mount', () => {
 
   it('rejects with ValidationError for a bad container', async () => {
     const adapter = razorpayAdapter({ keyId: 'rzp_test_1', Razorpay: fakeRazorpay().Razorpay });
-    for (const bad of [null, undefined, '#nope', {}]) {
+    for (const bad of [null, undefined, '#nope', '!!!', {}]) {
       const error = await adapter.mount(bad).catch((e) => e);
       expect(error).toBeInstanceOf(ValidationError);
       expect(error.issues[0].path).toBe('container');
@@ -581,6 +581,38 @@ describe('payments/adapters/razorpay.js confirm', () => {
 
     await expect(adapter.confirm(intentOf())).rejects.toBeInstanceOf(PaymentError);
     expect(Razorpay).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects with PaymentError{gateway} when the loaded global is not the Razorpay constructor', async () => {
+    globalThis.Razorpay = { not: 'a constructor' };
+    const adapter = razorpayAdapter({ keyId: 'rzp_test_1' });
+    const error = await adapter.confirm(intentOf()).catch((e) => e);
+    expect(error).toBeInstanceOf(PaymentError);
+    expect(error.reason).toBe('gateway');
+    expect(error.details).toEqual({ gateway: 'razorpay' });
+  });
+
+  it('isolates a throwing error listener of the element', async () => {
+    const { adapter, instances } = adapterWith();
+    const el = await adapter.mount(container);
+    const second = vi.fn();
+    el.on('error', () => {
+      throw new Error('host bug');
+    });
+    el.on('error', second);
+    el.on('ready', () => {
+      throw new Error('ready bug');
+    });
+    const pending = adapter.confirm(intentOf(), el);
+    await tick();
+    // The failing ready listener was reported to the error listeners; nothing escaped.
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(second.mock.calls[0][0].message).toBe('ready bug');
+    expect(() => instances[0].handlers['payment.failed'](failureOf())).not.toThrow();
+    expect(second).toHaveBeenCalledTimes(2);
+    expect(el.on('change', undefined)).toBeTypeOf('function');
+    instances[0].options.modal.ondismiss();
+    await expect(pending).resolves.toMatchObject({ status: 'failed' });
   });
 
   it('loads Checkout.js on confirm when it was neither injected nor mounted', async () => {

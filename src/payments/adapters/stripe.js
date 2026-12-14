@@ -160,23 +160,29 @@ function resolveContainer(container) {
 }
 
 /**
- * Listener registry behind `GatewayElement.on`. A failing `change` / `ready` listener is reported to
- * the `error` listeners instead of breaking the vendor callback it runs in; a failing `error`
- * listener is dropped.
+ * Listener registry behind `GatewayElement.on`. `ready` is sticky: a listener added after the
+ * element became ready is called on the next microtask. A failing `change` / `ready` listener is
+ * reported to the `error` listeners instead of breaking the Stripe callback it runs in; a failing
+ * `error` listener is dropped.
  * @returns {{ on: GatewayElement['on'], emit: (evt: string, payload?: unknown) => void, clear: () => void }}
  */
 function createEvents() {
   /** @type {Map<string, Set<Function>>} */
   const listeners = new Map();
+  /** @type {{ payload: unknown }|null} */
+  let ready = null;
+  /** @param {Function} fn @param {string} evt @param {unknown} payload */
+  function call(fn, evt, payload) {
+    try {
+      fn(payload);
+    } catch (e) {
+      if (evt !== 'error') emit('error', wrap(e));
+    }
+  }
   /** @param {string} evt @param {unknown} [payload] */
   function emit(evt, payload) {
-    for (const fn of Array.from(listeners.get(evt) || [])) {
-      try {
-        fn(payload);
-      } catch (e) {
-        if (evt !== 'error') emit('error', wrap(e));
-      }
-    }
+    if (evt === 'ready') ready = { payload };
+    for (const fn of Array.from(listeners.get(evt) || [])) call(fn, evt, payload);
   }
   /** @type {GatewayElement['on']} */
   function on(evt, fn) {
@@ -184,11 +190,25 @@ function createEvents() {
     const set = listeners.get(evt) || new Set();
     listeners.set(evt, set);
     set.add(fn);
+    if (evt === 'ready' && ready) {
+      const { payload } = ready;
+      Promise.resolve().then(() => {
+        if (set.has(fn)) call(fn, evt, payload);
+      });
+    }
     return () => {
       set.delete(fn);
     };
   }
-  return { on, emit, clear: () => listeners.clear() };
+  return {
+    on,
+    emit,
+    clear: () => {
+      ready = null;
+      listeners.forEach((set) => set.clear());
+      listeners.clear();
+    },
+  };
 }
 
 /**

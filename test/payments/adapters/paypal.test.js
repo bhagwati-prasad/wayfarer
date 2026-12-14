@@ -285,7 +285,7 @@ describe('payments/adapters/paypal.js mount', () => {
   it('rejects with ValidationError for a bad container and ConfigError for an SDK without Buttons', async () => {
     const { paypal } = fakePaypal();
     const adapter = paypalAdapter({ clientId: 'cid', paypal });
-    for (const bad of [null, undefined, '#nope', {}]) {
+    for (const bad of [null, undefined, '#nope', '!!!', {}]) {
       const error = await adapter.mount(bad, { intent: intentOf() }).catch((e) => e);
       expect(error).toBeInstanceOf(ValidationError);
       expect(error.issues[0].path).toBe('container');
@@ -320,8 +320,8 @@ describe('payments/adapters/paypal.js mount', () => {
   });
 
   it('fires ready once rendered, also for listeners added afterwards', async () => {
-    const { paypal } = fakePaypal();
-    const adapter = paypalAdapter({ clientId: 'cid', fundingSources: ['paypal'], paypal });
+    const { paypal } = fakePaypal({ eligible: (source) => source !== 'venmo' });
+    const adapter = paypalAdapter({ clientId: 'cid', fundingSources: ['paypal', 'venmo'], paypal });
     const el = await adapter.mount(container, { intent: intentOf() });
     const onReady = vi.fn();
     const removed = vi.fn();
@@ -548,6 +548,27 @@ describe('payments/adapters/paypal.js confirm', () => {
     second.options.onError(thrown);
     await expect(pending).rejects.toBe(thrown);
     expect(thrown).toBeInstanceOf(PaymentError);
+  });
+
+  it('isolates a throwing listener and reports it to the error listeners', async () => {
+    const { adapter, el, options } = await mounted();
+    const second = vi.fn();
+    const onError = vi.fn(() => {
+      throw new Error('error listeners may fail too');
+    });
+    el.on('change', () => {
+      throw new Error('host bug');
+    });
+    el.on('change', second);
+    el.on('error', onError);
+    await expect(
+      options.onApprove({ orderID: 'ORDER-1', payerID: 'PAYER-1' })
+    ).resolves.toBeUndefined();
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toBe('host bug');
+    expect(el.on('change', null)).toBeTypeOf('function');
+    await expect(adapter.confirm(intentOf(), el)).resolves.toMatchObject({ status: 'processing' });
   });
 
   it('rejects with ValidationError without the element this adapter mounted', async () => {
