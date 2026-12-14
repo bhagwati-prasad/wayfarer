@@ -1,0 +1,471 @@
+{
+  "id": "itn_demo",
+  "status": "active",
+  "offers": [
+    {
+      "id": "off_demo_1",
+      "owner": {
+        "code": "AI",
+        "name": "Air India"
+      },
+      "slices": [
+        {
+          "id": "slc_1",
+          "origin": {
+            "code": "DEL",
+            "type": "airport",
+            "name": "Indira Gandhi International Airport",
+            "city": "Delhi",
+            "country": "India",
+            "countryCode": "IN",
+            "tz": "Asia/Kolkata"
+          },
+          "destination": {
+            "code": "BOM",
+            "type": "airport",
+            "name": "Chhatrapati Shivaji Maharaj International Airport",
+            "city": "Mumbai",
+            "country": "India",
+            "countryCode": "IN",
+            "tz": "Asia/Kolkata"
+          },
+          "departureAt": "2027-03-10T06:45:00+05:30",
+          "arrivalAt": "2027-03-10T09:00:00+05:30",
+          "durationMinutes": 135,
+          "stops": 0,
+          "segments": [
+            {
+              "id": "seg_1",
+              "marketingCarrier": {
+                "code": "AI",
+                "name": "Air India"
+              },
+              "operatingCarrier": {
+                "code": "AI",
+                "name": "Air India"
+              },
+              "flightNumber": "865",
+              "aircraft": {
+                "code": "32N",
+                "name": "Airbus A320neo"
+              },
+              "origin": {
+                "code": "DEL",
+                "type": "airport",
+                "name": "Indira Gandhi International Airport",
+                "city": "Delhi",
+                "country": "India",
+                "countryCode": "IN",
+                "tz": "Asia/Kolkata"
+              },
+              "destination": {
+                "code": "BOM",
+                "type": "airport",
+                "name": "Chhatrapati Shivaji Maharaj International Airport",
+                "city": "Mumbai",
+                "country": "India",
+                "countryCode": "IN",
+                "tz": "Asia/Kolkata"
+              },
+              "departureAt": "2027-03-10T06:45:00+05:30",
+              "arrivalAt": "2027-03-10T09:00:00+05:30",
+              "durationMinutes": 135,
+              "cabin": "economy",
+              "bookingClass": "T",
+              "fareBasis": "TIP"
+            }
+          ],
+          "layovers": [],
+          "dayChange": 0
+        },
+        {
+          "id": "slc_2",
+          "origin": {
+            "code": "BOM",
+            "type": "airport",
+            "name": "Chhatrapati Shivaji Maharaj International Airport",
+            "city": "Mumbai",
+            "country": "India",
+            "countryCode": "IN",
+            "tz": "Asia/Kolkata"
+          },
+          "destination": {
+            "code": "DEL",
+            "type": "airport",
+            "name": "Indira Gandhi International Airport",
+            "city": "Delhi",
+            "country": "India",
+            "countryCode": "IN",
+            "tz": "Asia/Kolkata"
+          },
+          "departureAt": "2027-03-17T15:10:00+05:30",
+          "arrivalAt": "2027-03-17T19:30:00+05:30",
+          "durationMinutes": 260,
+          "stops": 1,
+          "segments": [
+            {
+              "id": "seg_2",
+              "marketingCarrier": {
+                "code": "AI",
+                "name": "Air India"
+              },
+              "operatingCarrier": {
+                "code": "AI",
+                "name": "Air India"
+              },
+              "flightNumber": "612",
+              "aircraft": {
+                "code": "32N",
+                "name": "Airbus A320neo"
+              },
+              "origin": {
+                "code": "BOM",
+                "type": "airport",
+                "name": "Chhatrapati Shivaji Maharaj International Airport",
+                "city": "Mumbai",
+                "country": "India",
+                "countryCode": "IN",
+                "tz": "Asia/Kolkata"
+              },
+              "destination": {
+                "code": "JAI",
+                "type": "airport",
+                "name": "Jaipur International Airport",
+                "city": "Jaipur",
+                "country": "India",
+                "countryCode": "IN",
+                "tz": "Asia/Kolkata"
+              },
+              "departureAt": "2027-03-17T15:10:00+05:30",
+              "arrivalAt": "2027-03-17T17:00:00+05:30",
+              "durationMinutes": 110,
+              "cabin": "economy",
+              "bookingClass": "T",
+              "fareBasis": "TIP"
+            },
+            {
+              "id": "seg_3",
+              "marketingCarrier": {
+                "code": "AI",
+                "name": "Air India"
+              },
+              "operatingCarrier": {
+                "code": "AI",
+                "name": "Air India"
+              },
+              "flightNumber": "492",
+              "aircraft": {
+                "code": "32N",
+                "name": "Airbus A320neo"
+              },
+              "origin": {
+                "code": "JAI",
+                "type": "airport",
+                "name": "Jaipur International Airport",
+                "city": "Jaipur",
+                "country": "India",
+                "countryCode": "IN",
+                "tz": "Asia/Kolkata"
+              },
+              "destination": {
+                "code": "DEL",
+                "type": "airport",
+                "name": "Indira Gandhi International Airport",
+                "city": "Delhi",
+                "country": "India",
+                "countryCode": "IN",
+                "tz": "Asia/Kolkata"
+              },
+              "departureAt": "2027-03-17T18:30:00+05:30",
+              "arrivalAt": "2027-03-17T19:30:00+05:30",
+              "durationMinutes": 60,
+              "cabin": "economy",
+              "bookingClass": "T",
+              "fareBasis": "TIP"
+            }
+          ],
+          "layovers": [
+            {
+              "airport": {
+                "code": "JAI",
+                "type": "airport",
+                "name": "Jaipur International Airport",
+                "city": "Jaipur",
+                "country": "India",
+                "countryCode": "IN",
+                "tz": "Asia/Kolkata"
+              },
+              "durationMinutes": 90,
+              "overnight": false,
+              "selfTransfer": false,
+              "airportChange": false
+            }
+          ],
+          "dayChange": 0
+        }
+      ],
+      "price": {
+        "total": {
+          "amount": "31400.00",
+          "currency": "INR"
+        },
+        "base": {
+          "amount": "25400.00",
+          "currency": "INR"
+        },
+        "taxes": {
+          "amount": "6000.00",
+          "currency": "INR"
+        },
+        "fees": {
+          "amount": "0.00",
+          "currency": "INR"
+        },
+        "perPax": {
+          "amount": "7850.00",
+          "currency": "INR"
+        }
+      },
+      "passengers": [
+        {
+          "type": "ADT",
+          "count": 2,
+          "unit": {
+            "total": {
+              "amount": "10800.00",
+              "currency": "INR"
+            },
+            "base": {
+              "amount": "8800.00",
+              "currency": "INR"
+            },
+            "taxes": {
+              "amount": "2000.00",
+              "currency": "INR"
+            },
+            "fees": {
+              "amount": "0.00",
+              "currency": "INR"
+            },
+            "perPax": {
+              "amount": "10800.00",
+              "currency": "INR"
+            }
+          }
+        },
+        {
+          "type": "CHD",
+          "count": 1,
+          "unit": {
+            "total": {
+              "amount": "8300.00",
+              "currency": "INR"
+            },
+            "base": {
+              "amount": "6600.00",
+              "currency": "INR"
+            },
+            "taxes": {
+              "amount": "1700.00",
+              "currency": "INR"
+            },
+            "fees": {
+              "amount": "0.00",
+              "currency": "INR"
+            },
+            "perPax": {
+              "amount": "8300.00",
+              "currency": "INR"
+            }
+          }
+        },
+        {
+          "type": "INF",
+          "count": 1,
+          "unit": {
+            "total": {
+              "amount": "1500.00",
+              "currency": "INR"
+            },
+            "base": {
+              "amount": "1200.00",
+              "currency": "INR"
+            },
+            "taxes": {
+              "amount": "300.00",
+              "currency": "INR"
+            },
+            "fees": {
+              "amount": "0.00",
+              "currency": "INR"
+            },
+            "perPax": {
+              "amount": "1500.00",
+              "currency": "INR"
+            }
+          }
+        }
+      ],
+      "baggage": {
+        "items": [
+          {
+            "paxType": "ADT",
+            "cabin": [
+              {
+                "quantity": 1,
+                "weightKg": 7,
+                "included": true
+              }
+            ],
+            "checked": [
+              {
+                "quantity": 1,
+                "weightKg": 15,
+                "included": true
+              }
+            ]
+          },
+          {
+            "paxType": "CHD",
+            "cabin": [
+              {
+                "quantity": 1,
+                "weightKg": 7,
+                "included": true
+              }
+            ],
+            "checked": [
+              {
+                "quantity": 1,
+                "weightKg": 15,
+                "included": true
+              }
+            ]
+          },
+          {
+            "paxType": "INF",
+            "cabin": [
+              {
+                "quantity": 1,
+                "weightKg": 7,
+                "included": true
+              }
+            ],
+            "checked": []
+          }
+        ]
+      },
+      "conditions": {
+        "refundable": "partial",
+        "changeable": true,
+        "changePenalty": {
+          "amount": "3000.00",
+          "currency": "INR"
+        }
+      },
+      "tags": [
+        "recommended"
+      ],
+      "expiresAt": "2027-01-15T10:30:00+05:30",
+      "source": "GDS"
+    }
+  ],
+  "passengers": {
+    "adults": 2,
+    "children": 1,
+    "infants": 1
+  },
+  "slots": [
+    {
+      "id": "pax_1",
+      "type": "ADT",
+      "index": 0,
+      "travelerId": "trv_1"
+    },
+    {
+      "id": "pax_2",
+      "type": "ADT",
+      "index": 1,
+      "travelerId": "trv_2"
+    },
+    {
+      "id": "pax_3",
+      "type": "CHD",
+      "index": 2,
+      "travelerId": "trv_3"
+    },
+    {
+      "id": "pax_4",
+      "type": "INF",
+      "index": 3,
+      "travelerId": "trv_4"
+    }
+  ],
+  "price": {
+    "total": {
+      "amount": "31400.00",
+      "currency": "INR"
+    },
+    "base": {
+      "amount": "25400.00",
+      "currency": "INR"
+    },
+    "taxes": {
+      "amount": "6000.00",
+      "currency": "INR"
+    },
+    "fees": {
+      "amount": "0.00",
+      "currency": "INR"
+    },
+    "perPax": {
+      "amount": "7850.00",
+      "currency": "INR"
+    }
+  },
+  "ancillaries": [],
+  "travelers": [
+    {
+      "id": "trv_1",
+      "slotId": "pax_1",
+      "type": "ADT",
+      "title": "Mr",
+      "firstName": "Arjun",
+      "lastName": "Mehta",
+      "gender": "M",
+      "dob": "1988-05-14"
+    },
+    {
+      "id": "trv_2",
+      "slotId": "pax_2",
+      "type": "ADT",
+      "title": "Ms",
+      "firstName": "Priya",
+      "lastName": "Mehta",
+      "gender": "F",
+      "dob": "1990-09-02"
+    },
+    {
+      "id": "trv_3",
+      "slotId": "pax_3",
+      "type": "CHD",
+      "title": "Miss",
+      "firstName": "Anika",
+      "lastName": "Mehta",
+      "gender": "F",
+      "dob": "2018-11-20"
+    },
+    {
+      "id": "trv_4",
+      "slotId": "pax_4",
+      "type": "INF",
+      "firstName": "Kabir",
+      "lastName": "Mehta",
+      "gender": "M",
+      "dob": "2026-06-01",
+      "associatedAdultId": "trv_1"
+    }
+  ],
+  "expiresAt": "2027-01-15T10:30:00+05:30",
+  "createdAt": "2027-01-15T10:00:00+05:30"
+}

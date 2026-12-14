@@ -1,0 +1,582 @@
+{
+  "segmentId": "seg_1",
+  "aircraft": {
+    "code": "32N",
+    "name": "Airbus A320neo"
+  },
+  "cabins": [
+    {
+      "cabin": "business",
+      "deck": 1,
+      "columns": [
+        "A",
+        "C",
+        "D",
+        "F"
+      ],
+      "rows": [
+        {
+          "number": 1,
+          "seats": [
+            {
+              "number": "1A",
+              "available": true,
+              "characteristics": [
+                "W",
+                "CH",
+                "K"
+              ],
+              "price": {
+                "amount": "2500.00",
+                "currency": "INR"
+              },
+              "restrictions": [
+                "adult_only"
+              ]
+            },
+            {
+              "number": "1C",
+              "available": true,
+              "characteristics": [
+                "A",
+                "CH",
+                "K"
+              ],
+              "price": {
+                "amount": "2500.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "1D",
+              "available": true,
+              "characteristics": [
+                "A",
+                "CH",
+                "K"
+              ],
+              "price": {
+                "amount": "2500.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "1F",
+              "available": true,
+              "characteristics": [
+                "W",
+                "CH",
+                "K"
+              ],
+              "price": {
+                "amount": "2500.00",
+                "currency": "INR"
+              }
+            }
+          ]
+        },
+        {
+          "number": 2,
+          "seats": [
+            {
+              "number": "2A",
+              "available": true,
+              "characteristics": [
+                "W",
+                "CH"
+              ],
+              "price": {
+                "amount": "2500.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "2C",
+              "available": true,
+              "characteristics": [
+                "A",
+                "CH"
+              ],
+              "price": {
+                "amount": "2500.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "2D",
+              "available": false,
+              "characteristics": [
+                "A",
+                "CH"
+              ],
+              "price": {
+                "amount": "2500.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "2F",
+              "available": true,
+              "characteristics": [
+                "W",
+                "CH"
+              ],
+              "price": {
+                "amount": "2500.00",
+                "currency": "INR"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "cabin": "economy",
+      "deck": 1,
+      "columns": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F"
+      ],
+      "rows": [
+        {
+          "number": 10,
+          "seats": [
+            {
+              "number": "10A",
+              "available": true,
+              "characteristics": [
+                "W",
+                "K",
+                "CH",
+                "B"
+              ],
+              "price": {
+                "amount": "600.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "10B",
+              "available": true,
+              "characteristics": [
+                "M",
+                "K",
+                "CH"
+              ],
+              "price": {
+                "amount": "600.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "10C",
+              "available": false,
+              "characteristics": [
+                "A",
+                "K",
+                "CH"
+              ],
+              "price": {
+                "amount": "600.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "10D",
+              "available": true,
+              "characteristics": [
+                "A",
+                "K",
+                "CH"
+              ],
+              "price": {
+                "amount": "600.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "10E",
+              "available": true,
+              "characteristics": [
+                "M",
+                "K",
+                "CH"
+              ],
+              "price": {
+                "amount": "600.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "10F",
+              "available": true,
+              "characteristics": [
+                "W",
+                "K",
+                "CH",
+                "B"
+              ],
+              "price": {
+                "amount": "600.00",
+                "currency": "INR"
+              }
+            }
+          ]
+        },
+        {
+          "number": 11,
+          "seats": [
+            {
+              "number": "11A",
+              "available": true,
+              "characteristics": [
+                "W",
+                "CH"
+              ],
+              "price": {
+                "amount": "300.00",
+                "currency": "INR"
+              }
+            },
+            {
+              "number": "11B",
+              "available": false,
+              "characteristics": [
+                "M"
+              ]
+            },
+            {
+              "number": "11C",
+              "available": true,
+              "characteristics": [
+                "A"
+              ]
+            },
+            {
+              "number": "11D",
+              "available": true,
+              "characteristics": [
+                "A"
+              ]
+            },
+            {
+              "number": "11E",
+              "available": true,
+              "characteristics": [
+                "M"
+              ]
+            },
+            {
+              "number": "11F",
+              "available": true,
+              "characteristics": [
+                "W",
+                "CH"
+              ],
+              "price": {
+                "amount": "300.00",
+                "currency": "INR"
+              }
+            }
+          ],
+          "wing": true
+        },
+        {
+          "number": 12,
+          "seats": [
+            {
+              "number": "12A",
+              "available": true,
+              "characteristics": [
+                "W",
+                "E",
+                "L",
+                "CH"
+              ],
+              "price": {
+                "amount": "900.00",
+                "currency": "INR"
+              },
+              "restrictions": [
+                "no_infant",
+                "no_child"
+              ]
+            },
+            {
+              "number": "12B",
+              "available": true,
+              "characteristics": [
+                "M",
+                "E",
+                "L",
+                "CH"
+              ],
+              "price": {
+                "amount": "900.00",
+                "currency": "INR"
+              },
+              "restrictions": [
+                "no_infant",
+                "no_child"
+              ]
+            },
+            {
+              "number": "12C",
+              "available": true,
+              "characteristics": [
+                "A",
+                "E",
+                "L",
+                "CH"
+              ],
+              "price": {
+                "amount": "900.00",
+                "currency": "INR"
+              },
+              "restrictions": [
+                "no_infant",
+                "no_child"
+              ]
+            },
+            {
+              "number": "12D",
+              "available": true,
+              "characteristics": [
+                "A",
+                "E",
+                "L",
+                "CH"
+              ],
+              "price": {
+                "amount": "900.00",
+                "currency": "INR"
+              },
+              "restrictions": [
+                "no_infant",
+                "no_child"
+              ]
+            },
+            {
+              "number": "12E",
+              "available": true,
+              "characteristics": [
+                "M",
+                "E",
+                "L",
+                "CH"
+              ],
+              "price": {
+                "amount": "900.00",
+                "currency": "INR"
+              },
+              "restrictions": [
+                "no_infant",
+                "no_child"
+              ]
+            },
+            {
+              "number": "12F",
+              "available": false,
+              "characteristics": [
+                "W",
+                "E",
+                "L",
+                "CH"
+              ],
+              "price": {
+                "amount": "900.00",
+                "currency": "INR"
+              },
+              "restrictions": [
+                "no_infant",
+                "no_child"
+              ]
+            }
+          ],
+          "exitRow": true,
+          "wing": true
+        },
+        {
+          "number": 13,
+          "seats": [
+            {
+              "number": "13A",
+              "available": true,
+              "characteristics": [
+                "W"
+              ]
+            },
+            {
+              "number": "13B",
+              "available": true,
+              "characteristics": [
+                "M"
+              ]
+            },
+            {
+              "number": "13C",
+              "available": true,
+              "characteristics": [
+                "A"
+              ]
+            },
+            {
+              "number": "13D",
+              "available": false,
+              "characteristics": [
+                "A"
+              ]
+            },
+            {
+              "number": "13E",
+              "available": true,
+              "characteristics": [
+                "M"
+              ]
+            },
+            {
+              "number": "13F",
+              "available": true,
+              "characteristics": [
+                "W"
+              ]
+            }
+          ],
+          "wing": true
+        },
+        {
+          "number": 14,
+          "seats": [
+            {
+              "number": "14A",
+              "available": false,
+              "characteristics": [
+                "W"
+              ]
+            },
+            {
+              "number": "14B",
+              "available": false,
+              "characteristics": [
+                "M"
+              ]
+            },
+            {
+              "number": "14C",
+              "available": true,
+              "characteristics": [
+                "A"
+              ]
+            },
+            {
+              "number": "14D",
+              "available": true,
+              "characteristics": [
+                "A"
+              ]
+            },
+            {
+              "number": "14E",
+              "available": true,
+              "characteristics": [
+                "M"
+              ]
+            },
+            {
+              "number": "14F",
+              "available": true,
+              "characteristics": [
+                "W"
+              ]
+            }
+          ]
+        },
+        {
+          "number": 15,
+          "seats": [
+            {
+              "number": "15A",
+              "available": true,
+              "characteristics": [
+                "W"
+              ]
+            },
+            {
+              "number": "15B",
+              "available": true,
+              "characteristics": [
+                "M"
+              ]
+            },
+            {
+              "number": "15C",
+              "available": true,
+              "characteristics": [
+                "A"
+              ]
+            },
+            {
+              "number": "15D",
+              "available": true,
+              "characteristics": [
+                "A"
+              ]
+            },
+            {
+              "number": "15E",
+              "available": true,
+              "characteristics": [
+                "M"
+              ]
+            },
+            {
+              "number": "15F",
+              "available": true,
+              "characteristics": [
+                "W"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "legend": [
+    {
+      "code": "W",
+      "label": "Window"
+    },
+    {
+      "code": "A",
+      "label": "Aisle"
+    },
+    {
+      "code": "M",
+      "label": "Middle"
+    },
+    {
+      "code": "E",
+      "label": "Exit row"
+    },
+    {
+      "code": "L",
+      "label": "Extra legroom"
+    },
+    {
+      "code": "K",
+      "label": "Bulkhead"
+    },
+    {
+      "code": "B",
+      "label": "Bassinet position"
+    },
+    {
+      "code": "CH",
+      "label": "Chargeable"
+    }
+  ]
+}

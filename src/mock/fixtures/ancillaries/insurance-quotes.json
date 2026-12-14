@@ -1,0 +1,94 @@
+[
+  {
+    "id": "ins_basic",
+    "provider": "SafeJourney",
+    "plan": "Basic",
+    "price": {
+      "amount": "199.00",
+      "currency": "INR"
+    },
+    "perPax": {
+      "amount": "199.00",
+      "currency": "INR"
+    },
+    "coverage": [
+      {
+        "code": "TRIP_CANCELLATION",
+        "label": "Trip cancellation",
+        "amount": {
+          "amount": "25000.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "code": "BAGGAGE_LOSS",
+        "label": "Loss of checked baggage",
+        "amount": {
+          "amount": "10000.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "code": "FLIGHT_DELAY",
+        "label": "Flight delay over 3 hours",
+        "amount": {
+          "amount": "2000.00",
+          "currency": "INR"
+        }
+      }
+    ],
+    "termsUrl": "https://www.ota.com/terms/insurance/basic"
+  },
+  {
+    "id": "ins_plus",
+    "provider": "SafeJourney",
+    "plan": "Plus",
+    "price": {
+      "amount": "449.00",
+      "currency": "INR"
+    },
+    "perPax": {
+      "amount": "449.00",
+      "currency": "INR"
+    },
+    "coverage": [
+      {
+        "code": "TRIP_CANCELLATION",
+        "label": "Trip cancellation",
+        "amount": {
+          "amount": "75000.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "code": "MEDICAL",
+        "label": "Emergency medical expenses",
+        "amount": {
+          "amount": "500000.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "code": "BAGGAGE_LOSS",
+        "label": "Loss of checked baggage",
+        "amount": {
+          "amount": "30000.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "code": "FLIGHT_DELAY",
+        "label": "Flight delay over 2 hours",
+        "amount": {
+          "amount": "5000.00",
+          "currency": "INR"
+        }
+      },
+      {
+        "code": "ASSISTANCE",
+        "label": "24x7 travel assistance"
+      }
+    ],
+    "termsUrl": "https://www.ota.com/terms/insurance/plus"
+  }
+]

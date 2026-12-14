@@ -1,0 +1,326 @@
+{
+  "services": [
+    {
+      "id": "bag_15",
+      "type": "baggage",
+      "code": "XBAG15",
+      "label": "Extra checked bag, 15 kg",
+      "description": "One additional checked bag of up to 15 kg",
+      "price": {
+        "amount": "1200.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_slice",
+      "maxQuantity": 1,
+      "eligiblePassengerTypes": [
+        "ADT",
+        "CHD",
+        "YTH",
+        "SRC",
+        "STU",
+        "INS"
+      ],
+      "meta": {
+        "quantity": 1,
+        "weight": 15,
+        "weightUnit": "KG",
+        "weightKg": 15
+      }
+    },
+    {
+      "id": "bag_25",
+      "type": "baggage",
+      "code": "XBAG25",
+      "label": "Extra checked bag, 25 kg",
+      "description": "One additional checked bag of up to 25 kg",
+      "price": {
+        "amount": "1900.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_slice",
+      "maxQuantity": 1,
+      "eligiblePassengerTypes": [
+        "ADT",
+        "CHD",
+        "YTH",
+        "SRC",
+        "STU",
+        "INS"
+      ],
+      "meta": {
+        "quantity": 1,
+        "weight": 25,
+        "weightUnit": "KG",
+        "weightKg": 25
+      }
+    },
+    {
+      "id": "bag_cabin_3",
+      "type": "cabin_baggage",
+      "code": "XCBN03",
+      "label": "Extra cabin allowance, 3 kg",
+      "price": {
+        "amount": "450.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_slice",
+      "maxQuantity": 1,
+      "meta": {
+        "quantity": 1,
+        "weight": 3,
+        "weightUnit": "KG",
+        "weightKg": 3
+      }
+    },
+    {
+      "id": "meal_veg",
+      "type": "meal",
+      "code": "VGML",
+      "label": "Vegetarian meal",
+      "price": {
+        "amount": "350.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_segment",
+      "maxQuantity": 1
+    },
+    {
+      "id": "meal_nonveg",
+      "type": "meal",
+      "code": "NVML",
+      "label": "Non-vegetarian meal",
+      "price": {
+        "amount": "400.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_segment",
+      "maxQuantity": 1
+    },
+    {
+      "id": "meal_child",
+      "type": "meal",
+      "code": "CHML",
+      "label": "Child meal",
+      "price": {
+        "amount": "300.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_segment",
+      "maxQuantity": 1,
+      "eligiblePassengerTypes": [
+        "CHD"
+      ]
+    },
+    {
+      "id": "svc_priority",
+      "type": "priority_boarding",
+      "code": "PRIORITY_BOARDING",
+      "label": "Priority boarding",
+      "price": {
+        "amount": "300.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_segment",
+      "maxQuantity": 1
+    },
+    {
+      "id": "svc_fast_track",
+      "type": "fast_track",
+      "code": "FAST_TRACK",
+      "label": "Fast track security",
+      "price": {
+        "amount": "500.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_slice",
+      "maxQuantity": 1
+    },
+    {
+      "id": "svc_lounge",
+      "type": "lounge",
+      "code": "LOUNGE",
+      "label": "Lounge access",
+      "price": {
+        "amount": "1500.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_segment",
+      "maxQuantity": 1,
+      "eligiblePassengerTypes": [
+        "ADT",
+        "CHD",
+        "YTH",
+        "SRC",
+        "STU"
+      ]
+    },
+    {
+      "id": "svc_lounge_sold_out",
+      "type": "lounge",
+      "code": "LOUNGE_PARTNER",
+      "label": "Partner lounge access",
+      "description": "Listed in the catalogue but sold out: adding it answers SERVICE_UNAVAILABLE",
+      "price": {
+        "amount": "1100.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_segment",
+      "maxQuantity": 1
+    },
+    {
+      "id": "svc_wifi",
+      "type": "wifi",
+      "code": "WIFI",
+      "label": "In-flight Wi-Fi",
+      "price": {
+        "amount": "400.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger_segment",
+      "maxQuantity": 2
+    },
+    {
+      "id": "svc_carbon",
+      "type": "carbon_offset",
+      "code": "CO2",
+      "label": "Carbon offset",
+      "description": "Offsets the estimated emissions of the whole trip",
+      "price": {
+        "amount": "150.00",
+        "currency": "INR"
+      },
+      "scope": "per_booking",
+      "maxQuantity": 1
+    },
+    {
+      "id": "svc_transfer",
+      "type": "airport_transfer",
+      "code": "TRANSFER",
+      "label": "Airport transfer",
+      "price": {
+        "amount": "900.00",
+        "currency": "INR"
+      },
+      "scope": "per_booking",
+      "maxQuantity": 2
+    }
+  ],
+  "seatMapsAvailable": [],
+  "protections": [
+    {
+      "id": "prot_price_drop",
+      "type": "price_drop",
+      "label": "Price drop protection",
+      "price": {
+        "amount": "249.00",
+        "currency": "INR"
+      },
+      "terms": "If the fare drops before departure we refund the difference, up to the amount paid.",
+      "termsUrl": "https://www.ota.com/terms/price-drop",
+      "windowHours": 72
+    },
+    {
+      "id": "prot_cfar",
+      "type": "cfar",
+      "label": "Cancel for any reason",
+      "price": {
+        "amount": "899.00",
+        "currency": "INR"
+      },
+      "terms": "Cancel up to 24 hours before departure and get 80% of the fare back.",
+      "termsUrl": "https://www.ota.com/terms/cfar",
+      "refundPct": 80,
+      "windowHours": 24
+    },
+    {
+      "id": "prot_flex",
+      "type": "flexible_ticket",
+      "label": "Flexible ticket",
+      "price": {
+        "amount": "599.00",
+        "currency": "INR"
+      },
+      "terms": "Change your travel dates once without a change fee; fare difference applies.",
+      "termsUrl": "https://www.ota.com/terms/flexible-ticket"
+    },
+    {
+      "id": "prot_disruption",
+      "type": "disruption_guarantee",
+      "label": "Disruption guarantee",
+      "price": {
+        "amount": "349.00",
+        "currency": "INR"
+      },
+      "terms": "Rebooking or a refund when a delay or cancellation makes you miss a connection.",
+      "termsUrl": "https://www.ota.com/terms/disruption-guarantee"
+    },
+    {
+      "id": "prot_baggage",
+      "type": "baggage_protection",
+      "label": "Baggage protection",
+      "price": {
+        "amount": "199.00",
+        "currency": "INR"
+      },
+      "terms": "Compensation per bag when checked baggage is delayed by more than 48 hours.",
+      "termsUrl": "https://www.ota.com/terms/baggage-protection"
+    }
+  ],
+  "bundles": [
+    {
+      "id": "bdl_value",
+      "type": "bundle",
+      "code": "VALUE",
+      "label": "Value bundle",
+      "description": "Standard seat, 15 kg checked bag and a meal on every flight",
+      "price": {
+        "amount": "1499.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger",
+      "eligiblePassengerTypes": [
+        "ADT",
+        "CHD",
+        "YTH",
+        "SRC",
+        "STU",
+        "INS"
+      ],
+      "meta": {
+        "includes": [
+          "seat",
+          "baggage",
+          "meal"
+        ]
+      }
+    },
+    {
+      "id": "bdl_comfort",
+      "type": "bundle",
+      "code": "COMFORT",
+      "label": "Comfort bundle",
+      "description": "Extra-legroom seat, 25 kg checked bag, a meal and priority boarding",
+      "price": {
+        "amount": "2799.00",
+        "currency": "INR"
+      },
+      "scope": "per_passenger",
+      "eligiblePassengerTypes": [
+        "ADT",
+        "CHD",
+        "YTH",
+        "SRC",
+        "STU",
+        "INS"
+      ],
+      "meta": {
+        "includes": [
+          "seat",
+          "baggage",
+          "meal",
+          "priority_boarding"
+        ]
+      }
+    }
+  ]
+}

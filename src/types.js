@@ -332,6 +332,7 @@
  * @property {boolean} overnight overnight connection
  * @property {boolean} selfTransfer passenger must re-check in
  * @property {boolean} airportChange connection changes airport
+ * @property {boolean} [localTimeOnly] durationMinutes is a wall-clock difference (a timestamp carries no UTC offset)
  */
 
 /**
@@ -415,7 +416,7 @@
  * @property {number} tier ordering tier
  * @property {string} [offerId] offer id of this brand
  * @property {Money} priceDelta difference to the base offer
- * @property {{ code: string, label: string, included: boolean|'fee', detail?: string, type?: string }[]} features included / paid features (`type` = provider amenity type)
+ * @property {{ code: string, label: string, included: boolean|'fee', detail?: string, type?: string }[]} features included / paid features (`type` = SDK amenity kind such as `fare_feature`, `baggage`, `miles`; `detail` = provider amenity type)
  * @property {boolean} [isCurrent] this is the brand of the base offer
  * @property {number} [sliceIndex] slice the upsell applies to (per-slice upsells)
  * @property {Record<string, string>} [brandedFareBySegment] brand code per segment id
@@ -843,6 +844,7 @@
  * @property {{ passengerId: string, number: string, segmentIds: string[], status?: 'issued'|'refunded'|'void'|'original'|'exchanged' }[]} [emds] ancillary documents (EMDs)
  * @property {Issue[]} [warnings] provider warnings raised at creation
  * @property {string} [source] content source (GDS, NDC, …)
+ * @property {boolean} [localTimeOnly] office-level timestamps (createdAt, holdExpiresAt, payment.dueBy) carry no UTC offset (office time zone unknown)
  */
 
 /**
@@ -861,7 +863,7 @@
  * @property {Money} paid paid so far
  * @property {Money} due outstanding
  * @property {DateTime} [dueBy] payment deadline
- * @property {{ type: string, last4?: string, amount: Money }[]} methods methods used
+ * @property {{ type: string, last4?: string, amount?: Money }[]} methods methods used (`amount` absent when the provider records no amount per method)
  */
 
 /**

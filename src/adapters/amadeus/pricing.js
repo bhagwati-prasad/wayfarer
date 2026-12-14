@@ -7,8 +7,9 @@
  * `fromIdentityDocument` — shared with orders), the priced response (`fromPricingResponse`: offers via
  * `search.js#fromFlightOffer`, the `{ changed, from, to }` diff the SDK has to compute itself because
  * Amadeus only returns the new price, booking requirements, the ancillary catalogue seeded from
- * `included.bags` / `included['other-services']`, card fees, detailed fare rules, 3DS), `fromBookingRequirements` (per‑`travelerId` flags OR‑ed per `PaxType`
- * and kept per traveler), `toAdditionalServices` (folds selected seats / bags / services into
+ * `included.bags` / `included['other-services']`, card fees, detailed fare rules, 3DS),
+ * `fromBookingRequirements` (per‑`travelerId` flags OR‑ed per `PaxType` and kept per traveler),
+ * `toAdditionalServices` (folds selected seats / bags / services into
  * `fareDetailsBySegment[].additionalServices` so the next pricing includes them) and `combineOffers`
  * (the synthesised combined `Offer` of split mode: Amadeus prices several one‑way offers side by side and
  * never merges them). Pure functions only: no I/O, no state, no timers, no DOM, no logging; inputs are

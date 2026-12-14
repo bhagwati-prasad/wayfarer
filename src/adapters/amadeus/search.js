@@ -1863,15 +1863,15 @@ export function fromSegment(seg, fdbs, ctx = {}) {
  * the passenger lands, `airportChange` tells that the next flight leaves from another airport,
  * `overnight` compares local dates, `selfTransfer` is always `false` for Amadeus content.
  * @param {Segment[]} segments
- * @returns {(Layover & { localTimeOnly?: true })[]}
+ * @returns {Layover[]}
  */
 function buildLayovers(segments) {
-  /** @type {(Layover & { localTimeOnly?: true })[]} */
+  /** @type {Layover[]} */
   const layovers = [];
   for (let k = 1; k < segments.length; k++) {
     const prev = segments[k - 1];
     const next = segments[k];
-    /** @type {Layover & { localTimeOnly?: true }} */
+    /** @type {Layover} */
     const layover = {
       airport: { ...prev.destination },
       durationMinutes: nonNegative(safeMinutesBetween(prev.arrivalAt, next.departureAt) ?? 0),

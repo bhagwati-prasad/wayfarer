@@ -2525,7 +2525,7 @@ function bookedAncillaries(rawOffers, offers, included) {
  *   the backend have echoed them (C‑29); the input itself is never touched.
  * @param {Record<string, unknown>|Record<string, unknown>[]|null|undefined} envelope
  * @param {OrderContext} [ctx]
- * @returns {(Booking & { raw: Record<string, unknown>, localTimeOnly?: true })|undefined}
+ * @returns {(Booking & { raw: Record<string, unknown> })|undefined}
  */
 export function fromFlightOrder(envelope, ctx = {}) {
   const c = isObject(ctx) ? ctx : {};
@@ -2671,7 +2671,7 @@ export function fromFlightOrder(envelope, ctx = {}) {
   const stamps = [createdAt, holdExpiresAt].filter((s) => typeof s === 'string' && s !== '');
   if (stamps.some((s) => instantOf(s)?.exact !== true)) booking.localTimeOnly = true;
   booking.raw = order;
-  return /** @type {Booking & { raw: Record<string, unknown>, localTimeOnly?: true }} */ (booking);
+  return /** @type {Booking & { raw: Record<string, unknown> }} */ (booking);
 }
 
 // ── fare rules of an order: changes and refunds (§2.9, §3.14) ───────────────────────────────────

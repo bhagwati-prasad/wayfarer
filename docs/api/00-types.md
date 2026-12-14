@@ -94,7 +94,8 @@ interface Segment { id: string; marketingCarrier: Airline; operatingCarrier: Air
   status?: 'confirmed'|'waitlisted'|'cancelled'|'pending'|'denied'; flown?: boolean; segmentType?: 'active'|'passive'|'ghost'|'staff';   // post-booking
   cabinByPaxType?: Partial<Record<PaxType, CabinClass>>; brandedFare?: string;   // when cabin / brand differ per passenger type or segment
   includedCheckedBags?: { quantity?: number; weightKg?: number } }   // allowance passthrough for this segment
-interface Layover { airport: Place; durationMinutes: number; overnight: boolean; selfTransfer: boolean; airportChange: boolean }
+interface Layover { airport: Place; durationMinutes: number; overnight: boolean; selfTransfer: boolean; airportChange: boolean;
+  localTimeOnly?: boolean }        // durationMinutes is a wall-clock difference (a timestamp carries no UTC offset)
 interface Amenity { type: 'wifi'|'power'|'meal'|'entertainment'|'seat_pitch'|'legroom'|'baggage'|'lounge'|'miles'|'fare_feature'|string; value?: string; paid?: boolean;
   code?: string; label?: string }  // provider amenity code and its display label
 interface TicketGroup { id: string; segmentIds: string[]; carrier: Airline }
@@ -108,7 +109,7 @@ interface BaggageAllowance { bySegment?: boolean; items: { paxType: PaxType; seg
   cabin: BagRule[]; checked: BagRule[] }[] }
 interface BagRule { quantity?: number; weightKg?: number; dimensionsCm?: string; included: boolean; price?: Money }
 interface FareFamily { code: string; name: string; tier: number; offerId?: string; priceDelta: Money;
-  features: { code: string; label: string; included: boolean|'fee'; detail?: string; type?: string }[];
+  features: { code: string; label: string; included: boolean|'fee'; detail?: string; type?: string }[];   // type = SDK amenity kind (fare_feature, baggage, miles, …); detail = provider amenity type
   isCurrent?: boolean; sliceIndex?: number; brandedFareBySegment?: Record<string, string> }   // brand of the base offer; per-slice upsell; brand code per segment id
 interface FareRules { summary: Conditions; penalties: { type: 'change'|'cancel'|'no_show'; when: string; amount: Money }[];
   raw?: { title: string; text: string }[] }
@@ -193,9 +194,11 @@ interface Booking { id: string; reference: string; type: 'flight'|'price_lock'; 
   protections: Protection[]; metadata?: object;
   records?: { reference: string; system: string; offerId?: string; createdAt?: DateTime }[];   // every provider record (multi-PNR bookings)
   emds?: { passengerId: string; number: string; segmentIds: string[]; status?: 'issued'|'refunded'|'void'|'original'|'exchanged' }[];   // ancillary documents
-  warnings?: Issue[]; source?: string }   // provider warnings at creation; content source (GDS, NDC, …)
+  warnings?: Issue[]; source?: string;    // provider warnings at creation; content source (GDS, NDC, …)
+  localTimeOnly?: boolean }        // office-level timestamps (createdAt, holdExpiresAt, payment.dueBy) carry no UTC offset (office time zone unknown)
 interface BookingFailure { code: string; message: string; recoverable: boolean; suggestedAction: 'retry_payment'|'search_again'|'contact_support'|'wait' }
-interface PaymentSummary { total: Money; paid: Money; due: Money; dueBy?: DateTime; methods: { type: string; last4?: string; amount: Money }[] }
+interface PaymentSummary { total: Money; paid: Money; due: Money; dueBy?: DateTime;
+  methods: { type: string; last4?: string; amount?: Money }[] }   // amount absent when the provider records no amount per method
 interface Document { type: 'eticket'|'invoice'|'gst_invoice'|'receipt'|'insurance_policy'|'visa_letter'|string; label: string; url?: string; available: boolean }
 interface HoldOption { id: string; label: string; fee: Money; holdUntil: DateTime; refundableFee: boolean; onExpiry: 'drop'|'charge'|'convert_to_paid'|'queue';
   ticketingAgreement?: { option: 'confirm'|'delay_to_queue'|'delay_to_cancel'; delayDays?: number } }   // provider-side agreement behind the option

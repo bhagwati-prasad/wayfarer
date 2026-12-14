@@ -299,6 +299,49 @@ describe('src/types.js', () => {
     expect(typesSource).toMatch(/\[resultMode\] default `per_slice` \(split/);
   });
 
+  it('types what the Amadeus adapters produce: wall-clock flags, optional method amounts', () => {
+    const typedefs = new Map(declaredTypedefs().map((t) => [t.name, t]));
+    const doc = documentedTypes();
+    const flag = { name: 'localTimeOnly', optional: true, type: 'boolean' };
+    for (const name of ['Segment', 'Layover', 'Booking']) {
+      // Same field in the typedef and in the normative doc (C-1: unknown time zone).
+      expect(
+        typedefs.get(name).members.find((m) => m.name === 'localTimeOnly'),
+        name
+      ).toEqual(flag);
+      expect(
+        doc.get(name).members.find((m) => m.name === 'localTimeOnly'),
+        name
+      ).toEqual(flag);
+    }
+    // A Trip is a Booking and inherits the flag rather than redeclaring it.
+    expect(typedefs.get('Trip').type).toMatch(/^Booking&\{/);
+    expect(typedefs.get('Trip').type).not.toContain('localTimeOnly');
+
+    // Amadeus records no amount per form of payment: the amount of a method is optional.
+    const methods = '{type:string,last4?:string,amount?:Money}[]';
+    expect(typedefs.get('PaymentSummary').members.find((m) => m.name === 'methods')).toEqual({
+      name: 'methods',
+      optional: false,
+      type: methods,
+    });
+    expect(doc.get('PaymentSummary').members.find((m) => m.name === 'methods').type).toBe(methods);
+
+    // FareFamily.features[].type is the SDK amenity kind; the provider amenity type is `detail`.
+    const features = typedefs.get('FareFamily').members.find((m) => m.name === 'features');
+    expect(features.type).toBe(
+      "{code:string,label:string,included:boolean|'fee',detail?:string,type?:string}[]"
+    );
+    expect(typesSource).toMatch(
+      /\}\[\]\} features included \/ paid features \(`type` = SDK amenity kind such as `fare_feature`, `baggage`, `miles`; `detail` = provider amenity type\)/
+    );
+    expect(typesSource).not.toMatch(/`type` = provider amenity type/);
+    expect(docSource).toMatch(
+      /features: \{[^\n]*\}\[\];\s*\/\/ type = SDK amenity kind \(fare_feature, baggage, miles, …\); detail = provider amenity type/
+    );
+    expect(docSource).not.toMatch(/type = provider amenity type/);
+  });
+
   it('carries the 07-booking.md §2 payments members the 00-types list leaves implicit', () => {
     const port = declaredTypedefs().find((t) => t.name === 'PaymentsPort');
     const member = (name) => port.members.find((m) => m.name === name);
@@ -360,6 +403,17 @@ describe('npm run types (tsc -p tsconfig.types.json)', () => {
     expect(dts).toMatch(/types: TravelDocument\['type'\]\[\];/);
     expect(dts).toMatch(/quoteState: \(\) => PaymentQuote \| null;/);
     expect(dts).toMatch(/gatewayPayload\?: object;/);
+    // Fields the Amadeus adapters set: the wall-clock flag on Segment, Layover and Booking, and a
+    // payment method that may come without an amount.
+    expect(dts.match(/^\s*localTimeOnly\?: boolean;/gm)).toHaveLength(3);
+    for (const name of ['Segment', 'Layover', 'Booking']) {
+      const body = new RegExp(`^export type ${name} = \\{[\\s\\S]*?^\\};`, 'm').exec(dts);
+      expect(body, name).not.toBeNull();
+      expect(body[0], name).toMatch(/^\s*localTimeOnly\?: boolean;/m);
+    }
+    expect(dts).toMatch(
+      /methods: \{\s*type: string;\s*last4\?: string;\s*amount\?: Money;\s*\}\[\];/
+    );
     // The two aliases into sibling scripts point at members those scripts export.
     expect(dts).toMatch(
       /^export type SdkError = import\(['"]\.\/errors\/index\.js['"]\)\.SdkError;/m
