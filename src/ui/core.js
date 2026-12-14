@@ -135,6 +135,8 @@ const URL_ATTRS = new Set([
   'xlink:href',
 ]);
 const IMAGE_TAGS = new Set(['img', 'image', 'source', 'video', 'input']);
+/** Elements that run code, load documents or restyle / re-base the host page: never created. */
+const BLOCKED_TAGS = new Set(['script', 'style', 'base', 'meta', 'link', 'object', 'embed']);
 /** Props that would parse markup or run code: never applied. */
 const BLOCKED_PROPS = new Set([
   'innerhtml',
@@ -1156,8 +1158,12 @@ function createNode(v, svg, doc) {
   if (!isVNode(v)) return v;
   const tag = /** @type {string} */ (v.tag);
   const lower = tag.toLowerCase();
-  if (lower === 'script') {
-    throw invalid('render: <script> elements are never rendered by the UI layer', 'tag', 'blocked');
+  if (BLOCKED_TAGS.has(lower)) {
+    throw invalid(
+      `render: <${lower}> elements are never rendered by the UI layer`,
+      'tag',
+      'blocked'
+    );
   }
   const isSvg = svg || lower === 'svg';
   const el = isSvg ? doc.createElementNS(SVG_NS, tag) : doc.createElement(tag);
@@ -1419,7 +1425,8 @@ function restoreFocus(doc, container, saved) {
  * @param {Element|DocumentFragment} container
  * @param {VChild} vnode
  * @returns {void}
- * @throws {ValidationError} when `container` is not an element, or a `<script>` element is rendered
+ * @throws {ValidationError} when `container` is not an element, or the tree holds an element the
+ *   UI layer never creates (`script`, `style`, `base`, `meta`, `link`, `object`, `embed`)
  */
 export function render(container, vnode) {
   if (!isParentNode(container)) {
@@ -1432,6 +1439,31 @@ export function render(container, vnode) {
   const saved = captureFocus(doc, container);
   reconcile(container, flattenChildren(vnode, []), svg, doc);
   restoreFocus(doc, container, saved);
+}
+
+/**
+ * Turn a virtual node into a real, detached DOM element (listeners and refs attached): what a pure
+ * renderer hands to a host that is not using the virtual DOM (`ui.renderOfferCard(offer)` returns
+ * an `HTMLElement`). A tree with exactly one root element gives that element; anything else
+ * (several roots, text only, nothing) comes wrapped in a `<div>`. Inside a builder's view use the
+ * virtual node itself instead, so it is diffed rather than rebuilt. Effects: dom (creates nodes,
+ * inserts nothing into the document).
+ * @param {VChild} vnode
+ * @returns {HTMLElement}
+ * @throws {ValidationError} without a document, or as `render`
+ */
+export function toElement(vnode) {
+  const doc = globalDocument();
+  if (!doc) throw invalid('toElement: no document to create elements in', 'vnode', 'no_document');
+  const holder = doc.createElement('div');
+  render(holder, vnode);
+  const only = holder.childNodes.length === 1 ? holder.firstChild : null;
+  if (only && only.nodeType === 1) {
+    holder.removeChild(only);
+    META.delete(holder);
+    return /** @type {HTMLElement} */ (only);
+  }
+  return holder;
 }
 
 // ── bind ────────────────────────────────────────────────────────────────────────────────────────
@@ -2223,8 +2255,10 @@ const DIRECTIONAL_ICONS = new Set(['chevron-left', 'chevron-right', 'arrow-left'
  * @property {() => void} destroy  `unmountAll()`, then remove the injected stylesheet, the portal
  *   container and its nodes, the root classes / attributes / tokens this ui wrote and every
  *   subscription. Idempotent; the ui cannot be used afterwards. Also runs on `client:destroyed`.
- * @property {(node: Node) => HTMLElement} portal  Append `node` to the ui's overlay container
- *   (`options.portal`, or a themed `<div data-wf-portal>` created on first use) and return it.
+ * @property {(node?: Node|null) => HTMLElement} portal  Append `node` to the ui's overlay container
+ *   (`options.portal`, or a themed `<div data-wf-portal>` created on first use) and return the
+ *   container. Without a node it only returns the container, which is what an overlay builder
+ *   passes to `createBuilder` as its container.
  * @property {(message: string, politeness?: 'polite'|'assertive') => void} announce  As `announce`.
  * @property {<T>(selector: (state: Record<string, any>) => T, renderFn: (value: T, previous: T|undefined) => VChild|void, options?: BindOptions) => () => void} bind
  *   `bind` on this ui's store; the subscription also ends with `ui.destroy()`.
@@ -2902,6 +2936,7 @@ export function createUI(client, options = {}) {
   /** @type {UI['portal']} */
   function portalNode(node) {
     assertAlive();
+    if (node === undefined || node === null) return ensurePortal();
     if (!isDomNode(node)) throw invalid('ui.portal: node must be a DOM node', 'node', 'type');
     const host = ensurePortal();
     host.appendChild(node);

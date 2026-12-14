@@ -19,6 +19,7 @@ import {
   resolveContainer,
   safeUrl,
   tabbable,
+  toElement,
 } from '../../src/ui/core.js';
 import { AbortError, ConfigError, NetworkError, ValidationError } from '../../src/errors/index.js';
 import {
@@ -362,7 +363,15 @@ describe('html', () => {
       )
     ).toThrow(ValidationError);
     expect(() => render(container, h('SCRIPT', null, 'alert(1)'))).toThrow(ValidationError);
-    expect(container.querySelector('script')).toBeNull();
+    for (const tag of ['style', 'base', 'meta', 'link', 'object', 'embed']) {
+      expect(() => render(container, h('div', null, h(tag, { href: '/x' })))).toThrow(
+        ValidationError
+      );
+    }
+    expect(() => render(container, html`<svg><script href="/x.js" /></svg>`)).toThrow(
+      ValidationError
+    );
+    expect(container.querySelector('script, style, base, meta, link, object, embed')).toBeNull();
   });
 
   it('nests vnodes, arrays and skips null and booleans', () => {
@@ -784,6 +793,25 @@ describe('render', () => {
     expect(section.querySelector('aside')).not.toBeNull();
     render(container, null);
     expect(container.innerHTML).toBe('<header>host content</header>');
+  });
+
+  it('turns a vnode into a detached element with live listeners', () => {
+    const onClick = vi.fn();
+    const card = toElement(
+      html`<article class="card"><button type="button" onClick=${onClick}>Select</button></article>`
+    );
+    expect(card.localName).toBe('article');
+    expect(card.parentNode).toBeNull();
+    click(card.querySelector('button'));
+    expect(onClick).toHaveBeenCalledTimes(1);
+    const container = box();
+    render(container, h('section', null, card));
+    expect(container.querySelector('section')?.firstChild).toBe(card);
+    render(card, h('p', null, 'replaced'));
+    expect(card.innerHTML).toBe('<p>replaced</p>');
+    expect(toElement([h('b', null, 'a'), 'text']).outerHTML).toBe('<div><b>a</b>text</div>');
+    expect(toElement('only text').outerHTML).toBe('<div>only text</div>');
+    expect(toElement(null).outerHTML).toBe('<div></div>');
   });
 
   it('updates text in place and switches element types', () => {
@@ -1328,7 +1356,10 @@ describe('createUI', () => {
       expect(host.className).toBe('wf-portal wf-root');
       expect(host.getAttribute('data-wf-theme')).toBe('dark');
       expect(ui.portal(document.createElement('p'))).toBe(host);
+      expect(ui.portal()).toBe(host);
       expect(host.children).toHaveLength(2);
+      const overlay = buildCounter(ui, ui.portal());
+      expect(overlay.el?.parentNode).toBe(host);
       expect(() => ui.portal(/** @type {any} */ ('x'))).toThrow(ValidationError);
       ui.destroy();
       expect(host.isConnected).toBe(false);
