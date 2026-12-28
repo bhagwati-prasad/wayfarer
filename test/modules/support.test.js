@@ -457,6 +457,43 @@ describe('tickets.create', () => {
     expect(t.db.collection('tickets').size).toBe(6);
   });
 
+  it('is repeated by the retry policy under the same idempotency key', async () => {
+    const t = setup({ config: { retries: 1 } });
+    const { seen, settled } = wire();
+    let failed = false;
+    server.use(
+      http.post(`${BASE}/v1/support/tickets`, () => {
+        if (failed) return undefined; // the mock backend answers the second attempt
+        failed = true;
+        return HttpResponse.json(
+          {
+            type: 'https://api.ota.com/problems/server-unavailable',
+            title: 'Service unavailable',
+            status: 503,
+            detail: 'Try again',
+            code: 'SERVER_UNAVAILABLE',
+          },
+          {
+            status: 503,
+            headers: { 'Content-Type': 'application/problem+json', 'Retry-After': '0' },
+          }
+        );
+      })
+    );
+    const ticket = await t.support.tickets.create({
+      ...NEW_TICKET,
+      attachments: [file('wheel.jpg', 64, 'image/jpeg')],
+    });
+    await settled();
+    expect(ticket.id).toBe('tkt_4');
+    expect(seen.map((s) => s.path)).toEqual(['/v1/support/tickets', '/v1/support/tickets']);
+    expect(seen[1].headers['idempotency-key']).toBe(seen[0].headers['idempotency-key']);
+    expect(seen[1].body.getAll('attachments').map((f) => f.size)).toEqual([64]);
+    expect(t.emitted('http:retry')).toHaveLength(1);
+    expect(t.db.collection('tickets').size).toBe(4);
+    expect(t.emitted('support:ticketUpdated')).toHaveLength(1);
+  });
+
   it('uploads attachments as multipart form data', async () => {
     const t = setup();
     const { seen, settled } = wire();
@@ -1022,14 +1059,36 @@ describe('tickets.reply', () => {
         )
       )
     );
-    const ticket = await t.support.tickets.reply('tkt_1', { message: 'Hi' }, { timeoutMs: 5000 });
+    const ticket = await t.support.tickets.reply(
+      'tkt_1',
+      { message: 'Hi' },
+      { timeoutMs: 5000, query: { notify: false } }
+    );
     expect(ticket.id).toBe('tkt_1');
     expect(ticket.messages).toHaveLength(2);
     expect(calls(t)).toEqual([
-      'POST /v1/support/tickets/tkt_1/messages',
+      'POST /v1/support/tickets/tkt_1/messages?notify=false',
       'GET /v1/support/tickets/tkt_1',
     ]);
     expect(t.emitted('support:ticketUpdated')).toHaveLength(1);
+
+    // the same when a close answers with nothing at all
+    server.use(
+      http.post(`${BASE}/v1/support/tickets/tkt_1/close`, () => {
+        t.db.collection('tickets').get('tkt_1').status = 'closed';
+        return new HttpResponse(null, { status: 204 });
+      })
+    );
+    const closed = await t.support.tickets.close('tkt_1');
+    expect(closed).toMatchObject({ id: 'tkt_1', status: 'closed' });
+    expect(calls(t).slice(-2)).toEqual([
+      'POST /v1/support/tickets/tkt_1/close',
+      'GET /v1/support/tickets/tkt_1',
+    ]);
+    expect(t.emitted('support:ticketUpdated').map((e) => e.payload.reason)).toEqual([
+      'replied',
+      'closed',
+    ]);
   });
 });
 

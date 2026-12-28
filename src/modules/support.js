@@ -775,12 +775,13 @@ export function createSupportModule(ctx) {
    * Options of a `POST` that creates something: an `Idempotency-Key` of its own for this call
    * (unless the caller brought one), so the retry policy of `http` may repeat it after a network
    * failure without the backend applying it twice (CONTRIBUTING §4).
-   * @param {string} tag @param {RequestOpts} opts
+   * @param {string} tag @param {RequestOpts} opts @param {Record<string, unknown>} [extra]
    * @returns {Record<string, unknown>}
    */
-  function onceOpts(tag, opts) {
+  function onceOpts(tag, opts, extra) {
     return requestOpts(tag, opts, {
       idempotencyKey: isNil(opts.idempotencyKey) ? `support-${uuid()}` : opts.idempotencyKey,
+      ...(extra || {}),
     });
   }
 
@@ -819,15 +820,16 @@ export function createSupportModule(ctx) {
   }
 
   /**
-   * The ticket out of an answer about ticket `id`; read back when the backend answered with
-   * something else (the new message, nothing).
+   * The ticket out of an answer about ticket `id`; read back (same signal, timeout, headers and
+   * tag) when the backend answered with something else (the new message, nothing).
    * @param {unknown} data @param {string} id @param {RequestOpts} opts
    * @returns {Promise<Readonly<Ticket>>}
    */
   async function ticketFrom(data, id, opts) {
     const ticket = toTicket(data);
     if (ticket && ticket.id === id) return ticket;
-    const { idempotencyKey: _key, ...rest } = opts;
+    // what the caller meant for the write does not belong on the read
+    const { idempotencyKey: _key, query: _query, ...rest } = opts;
     const res = await ctx.http.get(
       ctx.endpoints.get('support.tickets.get', { id }),
       requestOpts(TICKETS_TAG, rest, { cache: false })
@@ -1049,10 +1051,13 @@ export function createSupportModule(ctx) {
     const key = requireId(id, 'id');
     const r = optsOf(opts);
     const gen = generation;
+    // closing is idempotent by nature: the key is derived from the path, so a repeat is recognised
     const res = await ctx.http.post(
       ctx.endpoints.get('support.tickets.close', { id: key }),
       undefined,
-      requestOpts(TICKETS_TAG, { idempotencyKey: true, ...r })
+      requestOpts(TICKETS_TAG, r, {
+        idempotencyKey: isNil(r.idempotencyKey) ? true : r.idempotencyKey,
+      })
     );
     const ticket = await ticketFrom(res.data, key, r);
     settle(ticket, gen, 'closed');
@@ -1164,7 +1169,7 @@ export function createSupportModule(ctx) {
     const res = await ctx.http.post(
       ctx.endpoints.get('support.chat.token'),
       bookingId ? { bookingId } : {},
-      onceOpts(TAG, { cache: false, ...r })
+      onceOpts(TAG, r, { cache: false })
     );
     return asChatToken(res.data);
   }
@@ -1234,5 +1239,5 @@ export function createSupportModule(ctx) {
     faq,
     destroy,
   };
-  return ctx.access.wrap(SLICE, api);
+  return ctx.access.wrap('support', api);
 }

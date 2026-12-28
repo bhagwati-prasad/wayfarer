@@ -23,8 +23,9 @@
  * answers `422 VALIDATION_FAILED` with `errors[]` (`source.pointer` / `source.parameter` names the
  * field — a missing subject, an unknown status or cursor, a malformed phone, a `preferredTime` in
  * the past or more than `maxDaysAhead` days ahead, more than `limits.maxFiles` attachments, a file
- * that is empty, larger than `limits.maxFileBytes` or of a type outside `limits.types`, files
- * larger than `limits.maxTotalBytes` together); a reply to a closed ticket (`reason:
+ * that is empty, larger than `limits.maxFileBytes` or of a type outside `limits.types` — a part
+ * without a media type of its own is judged by the extension of its name —, files larger than
+ * `limits.maxTotalBytes` together); a reply to a closed ticket (`reason:
  * 'ticket_closed'`), a callback where the market offers none (`callback_unavailable`) or while one
  * is still scheduled for the same number (`callback_pending`, with `callbackId`) and a chat token
  * where the market has no chat (`chat_unavailable`) answer `409 CONFLICT`; `options.scenarios`

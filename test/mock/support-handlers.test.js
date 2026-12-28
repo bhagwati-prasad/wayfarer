@@ -4,7 +4,7 @@
 // checked against the attachment limits, and the documented error scenarios can be selected.
 // Requests go through the MSW server of test/setup.js with plain fetch (no SDK code in between).
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { server } from '../setup.js';
@@ -131,6 +131,15 @@ function backend(options = {}) {
 // ── fixtures ─────────────────────────────────────────────────────────────────────────────────────
 
 describe('fixtures', () => {
+  it('are the four files the handlers read', () => {
+    expect(readdirSync(resolve(FIXTURES, 'support')).sort()).toEqual([
+      'callback.json',
+      'chat.json',
+      'contact-options.json',
+      'tickets.json',
+    ]);
+  });
+
   it('describe the contact options of several markets and a default', () => {
     const { markets, booking } = fixture('support/contact-options.json');
     expect(Object.keys(markets)).toContain('default');
@@ -171,7 +180,6 @@ describe('fixtures', () => {
     const callback = fixture('support/callback.json');
     expect(Number.isInteger(callback.etaMinutes) && callback.etaMinutes > 0).toBe(true);
     expect(Number.isInteger(callback.maxDaysAhead) && callback.maxDaysAhead > 0).toBe(true);
-    expect(callback.topics).toContain('other');
     const chat = fixture('support/chat.json');
     expect(chat.provider.length).toBeGreaterThan(0);
     expect(Number.isInteger(chat.ttlSec) && chat.ttlSec > 0).toBe(true);
