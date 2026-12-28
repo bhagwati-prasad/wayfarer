@@ -10,16 +10,19 @@
  * the backend rules with the `bookingRequirements` of the pricing answer (C‑23); `setTravelers`
  * validates locally (through `ctx.modules.travelers.validateAll` when that module is there, else
  * with the `utils/validation` schemas) before it persists. The `itinerary` slice mirrors the cart
- * (`current`) into the fields the UI watches. Calls may overlap: the latest `create` / `fromLock` /
- * `clear` wins (an older one, and a `get` / `resume` asked before it, is dropped when it answers),
- * the answer of a change is stored — and its event emitted — only while the cart it was made for is
- * still the current one, and a fare change the user has not accepted stays pending whatever the
- * backend answers in between. It must not import a sibling module (siblings are reached through
- * `ctx.modules` at call time), keep module‑level mutable state, touch the DOM, log through
- * `console`, inspect raw status codes, mutate or keep a reference to what it is given, persist
- * traveler data, send the caller's idempotency key with any request but the one that was asked
- * for, or throw anything but the classes of `src/errors/index.js`; every timer it arms is cleared
- * by `destroy()`.
+ * (`current`) into the fields the UI watches; it is flagged `secret` (the cart carries traveler
+ * documents and contact details, so it stays out of `store.snapshot()` and of devtools payloads),
+ * and a sign‑out — or the arrival of another account — drops the cart from this client. Calls may
+ * overlap: the latest `create` / `fromLock` / `clear` wins (an older one, and a `get` / `resume`
+ * asked before it, is dropped when it answers), the answer of a change is stored — and its event
+ * emitted — only while the cart it was made for is still the current one, and a fare change the
+ * user has not accepted stays pending whatever the backend answers in between. It must not import
+ * a sibling module (siblings are reached through `ctx.modules` at call time), keep module‑level
+ * mutable state, touch the DOM, log through `console`, inspect raw status codes, mutate or keep a
+ * reference to what it is given, persist traveler data, send the caller's idempotency key with any
+ * request but the one that was asked for, or throw anything but the classes of
+ * `src/errors/index.js`; every timer it arms and the one listener it holds are released by
+ * `destroy()`.
  */
 
 import {
@@ -820,14 +823,18 @@ function holdOf(offer) {
 
 /**
  * Create the `itinerary` module (`client.itinerary`). Registers the `itinerary` slice (memory only;
- * the cart id alone is kept in storage under `itinerary.id`) and returns the API behind the access
- * guard (`itinerary.*` is `'guest'` by default; the synchronous getters and `clear` stay open
- * unless the policy names them). Effects: state `itinerary` (initial).
+ * the cart id alone is kept in storage under `itinerary.id`; flagged `secret`, because the cart
+ * carries the travelers, their documents and the contact: it stays out of `store.snapshot()` — so
+ * out of anything a snapshot is written to — and of devtools payloads) and returns the API behind
+ * the access guard (`itinerary.*` is `'guest'` by default; the synchronous getters and `clear` stay
+ * open unless the policy names them). Effects: state `itinerary` (initial) · one listener on
+ * `auth:login|logout|expired` that drops the cart of a customer who signed out or was replaced by
+ * another account (removed by `destroy()`).
  * @param {ModuleContext} ctx
  * @returns {ItineraryApi}
  */
 export function createItineraryModule(ctx) {
-  ctx.store.registerSlice(SLICE, { initial: INITIAL });
+  ctx.store.registerSlice(SLICE, { initial: INITIAL, secret: true });
 
   /** Timers armed by this module (expiry warning and deadline), cleared by `destroy()`. */
   const timers = new Set();
@@ -3476,10 +3483,50 @@ export function createItineraryModule(ctx) {
     emit('itinerary:cleared', defined({ itineraryId: cart ? cart.id : undefined, abandoned }));
   }
 
+  /** @returns {string|null} the signed‑in user's id (`''` when unknown), `null` for a guest or nobody */
+  function sessionKey() {
+    try {
+      const auth = ctx.auth;
+      if (!auth || typeof auth.isAuthenticated !== 'function' || !auth.isAuthenticated()) {
+        return null;
+      }
+      const user = typeof auth.getUser === 'function' ? auth.getUser() : null;
+      return (isObject(user) && str(user.id)) || '';
+    } catch {
+      return null;
+    }
+  }
+
+  /** The account the cart was last seen with (`null`: a guest or nobody). */
+  let owner = sessionKey();
+
   /**
-   * Stop the module: clear its timers, abort its in‑flight requests and refuse further changes
-   * (network functions then reject with `AbortError{reason:'destroyed'}`). The slice and the stored
-   * id are left alone, so a later client can `resume()`. Effects: timer clear · net abort.
+   * The session changed. A sign‑out, or the arrival of another known account than the one the cart
+   * was made under, ends the cart on this client: it carries the previous customer's travelers and
+   * contact and must not stay on screen, in memory or resumable from storage for whoever comes
+   * next (the backend cart is left to its owner and its deadline: nothing is deleted with someone
+   * else's session). A guest who signs in keeps the cart, and so does a session that merely
+   * expired. Effects: as `clear({ abandon: false })`, when there is anything to drop.
+   * @param {{ type?: string }} [event]
+   */
+  function onSessionChange(event) {
+    if (destroyed) return;
+    const type = isObject(event) ? event.type : undefined;
+    const next = sessionKey();
+    const signedOut = type === 'auth:logout';
+    const stranger = Boolean(owner) && Boolean(next) && next !== owner;
+    if (signedOut) owner = null;
+    else if (next) owner = next;
+    if (!signedOut && !stranger) return;
+    const idle = cartNow() === null && slice().status !== 'loading' && storedId() === undefined;
+    if (!idle) clear({ abandon: false });
+  }
+
+  /**
+   * Stop the module: clear its timers, drop its session listener, abort its in‑flight requests and
+   * refuse further changes (network functions then reject with `AbortError{reason:'destroyed'}`).
+   * The slice and the stored id are left alone, so a later client can `resume()`.
+   * Effects: timer clear · listener removed · net abort.
    * @returns {void}
    */
   function destroy() {
@@ -3487,6 +3534,11 @@ export function createItineraryModule(ctx) {
     destroyed = true;
     disarm();
     for (const handle of [...timers]) cancel(handle);
+    try {
+      offSession();
+    } catch (e) {
+      ctx.logger.debug('itinerary: unsubscribe failed', { error: e });
+    }
     try {
       // a cart that was being made will never arrive: the slice does not keep saying it loads
       if (slice().status === 'loading') {
@@ -3497,6 +3549,8 @@ export function createItineraryModule(ctx) {
       // the client may already be torn down
     }
   }
+
+  const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
 
   /** @type {Record<string, any>} */
   const api = {

@@ -3159,3 +3159,94 @@ describe('itinerary — size of the party', () => {
     );
   });
 });
+
+// ── traveler data of the cart ────────────────────────────────────────────────────────────────────
+
+describe('itinerary — traveler data', () => {
+  it('keeps the cart out of store snapshots and devtools payloads', async () => {
+    const { itinerary, t } = await withCart();
+    await itinerary.setTravelers(travelers(), contact());
+    expect(itinerary.travelers()).toHaveLength(4);
+    // the slice is secret: a snapshot (what a host writes down for a redirect) never holds it
+    const snapshot = t.store.snapshot();
+    expect(snapshot).not.toHaveProperty('itinerary');
+    expect(JSON.stringify(snapshot)).not.toContain('arjun.mehta@example.com');
+    // … and only the cart id is ever persisted
+    await t.store.persist.flush();
+    expect(t.storage.get('state:itinerary')).toBeUndefined();
+    expect(t.storage.get('itinerary.id')).toBe('itn_1');
+  });
+
+  it('drops the cart of a customer who signs out', async () => {
+    fakeClock();
+    const { itinerary, cart, slice, events, t, db } = await withCart({
+      slices: { ancillaries: { selected: [] } },
+    });
+    await itinerary.setTravelers(travelers(), contact());
+    t.store.set('ancillaries', { selected: [{ id: 'sel' }] });
+    // a guest who signs in keeps the cart, and so does a session that merely expired
+    t.authenticateAs();
+    t.events.emit('auth:expired', { reason: 'refresh_failed' });
+    expect(itinerary.current().id).toBe(cart.id);
+    expect(itinerary.travelers()).toHaveLength(4);
+
+    t.auth.clearTokens();
+    expect(t.emitted('auth:logout')).toHaveLength(1);
+    expect(slice()).toEqual(INITIAL);
+    expect(itinerary.travelers()).toEqual([]);
+    expect(itinerary.contact()).toBeNull();
+    expect(t.store.get('ancillaries')).toEqual({ selected: [] });
+    expect(t.storage.get('itinerary.id')).toBeUndefined();
+    expect(events('itinerary:cleared')).toEqual([
+      expect.objectContaining({ itineraryId: cart.id, abandoned: false }),
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+    await settle();
+    // nothing is deleted with a session that is no longer the owner's
+    expect(db.collection('itineraries').get(cart.id).status).toBe('active');
+    expect(await itinerary.resume()).toBeNull();
+  });
+
+  it('drops the cart when another account arrives, not when the same one returns', async () => {
+    const { itinerary, cart, slice, events, t } = await withCart({ authenticated: true });
+    t.events.emit('auth:expired', { reason: 'refresh_failed' });
+    t.authenticateAs();
+    expect(itinerary.current().id).toBe(cart.id);
+    t.authenticateAs({ id: 'u_other', email: 'other@example.com' });
+    expect(slice()).toEqual(INITIAL);
+    expect(events('itinerary:cleared')).toHaveLength(1);
+    // without a cart a change of session is none of this module's business
+    t.auth.clearTokens();
+    expect(events('itinerary:cleared')).toHaveLength(1);
+  });
+
+  it('does not apply a cart that was being made when the customer signed out', async () => {
+    let release;
+    const gate = new Promise((resolve) => (release = resolve));
+    const { itinerary, slice, events, t } = setup({
+      authenticated: true,
+      pricing: async (body) => {
+        await gate;
+        return pricedAsSent(body);
+      },
+    });
+    const pending = fails(itinerary.create({ offerIds: ['s1:1'] }));
+    await settle();
+    expect(slice().status).toBe('loading');
+    t.auth.clearTokens();
+    expect(slice()).toEqual(INITIAL);
+    release();
+    expect((await pending).reason).toBe('superseded');
+    expect(slice()).toEqual(INITIAL);
+    expect(events('itinerary:created')).toEqual([]);
+  });
+
+  it('stops listening to the session once destroyed', async () => {
+    const { itinerary, cart, t } = await withCart();
+    const listeners = t.events.listenerCount('auth:logout');
+    itinerary.destroy();
+    expect(t.events.listenerCount('auth:logout')).toBe(listeners - 1);
+    t.auth.clearTokens();
+    expect(itinerary.current().id).toBe(cart.id);
+  });
+});
