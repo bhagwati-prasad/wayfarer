@@ -866,6 +866,12 @@ export function createItineraryModule(ctx) {
   let generation = 0;
   /** The latest `get` / `resume`: an earlier load of another cart that answers later is dropped. */
   let lastLoad = /** @type {{ id: string, generation: number }|null} */ (null);
+  /**
+   * Requests that must not double when a control is activated twice (`lock` creates a booking that
+   * owes a fee, `extend` uses up one of the few extensions), by key.
+   * @type {Map<string, Promise<any>>}
+   */
+  const underWay = new Map();
   let destroyed = false;
 
   // ── state access ──
@@ -1394,6 +1400,24 @@ export function createItineraryModule(ctx) {
   /** @returns {AbortError} the rejection of a call a newer one has overtaken */
   function overtaken() {
     return new AbortError('The itinerary was replaced by a newer one', { reason: 'superseded' });
+  }
+
+  /**
+   * Run `run` unless the very same thing is already under way: a second call for `key` shares the
+   * request and the outcome of the first instead of sending another one.
+   * @template T
+   * @param {string} key
+   * @param {() => Promise<T>} run
+   * @returns {Promise<T>}
+   */
+  function shared(key, run) {
+    const known = underWay.get(key);
+    if (known) return known;
+    const promise = run().finally(() => {
+      if (underWay.get(key) === promise) underWay.delete(key);
+    });
+    underWay.set(key, promise);
+    return promise;
   }
 
   /**
@@ -3154,7 +3178,8 @@ export function createItineraryModule(ctx) {
   }
 
   /**
-   * Ask the backend for a fresh hold on the cart, when it allows one.
+   * Ask the backend for a fresh hold on the cart, when it allows one. A second call while one is
+   * under way shares its request (an extension is not used up twice by a double click).
    * Effects: net `POST /v1/itineraries/{id}/extend` · state `itinerary.expiresAt` · timer re‑arm.
    * @param {RequestOpts} [opts]
    * @returns {Promise<Itinerary>}
@@ -3171,17 +3196,19 @@ export function createItineraryModule(ctx) {
         }),
       ]);
     }
-    const res = await forCart(cart, () =>
-      ctx.http.post(pathOf('itinerary.extend', cart.id), undefined, req(opts))
-    );
-    const next = answerOf(cart, res, (data, base) => {
-      const expiresAt =
-        str(data.expiresAt) ?? str(isObject(res.meta) ? res.meta.expiresAt : undefined);
-      const alive =
-        expiresAt !== undefined && /** @type {number} */ (instantOf(expiresAt)) > ctx.now();
-      return { expiresAt: expiresAt ?? base.expiresAt, status: alive ? 'active' : base.status };
+    return shared(`extend|${cart.id}`, async () => {
+      const res = await forCart(cart, () =>
+        ctx.http.post(pathOf('itinerary.extend', cart.id), undefined, req(opts))
+      );
+      const next = answerOf(cart, res, (data, base) => {
+        const expiresAt =
+          str(data.expiresAt) ?? str(isObject(res.meta) ? res.meta.expiresAt : undefined);
+        const alive =
+          expiresAt !== undefined && /** @type {number} */ (instantOf(expiresAt)) > ctx.now();
+        return { expiresAt: expiresAt ?? base.expiresAt, status: alive ? 'active' : base.status };
+      });
+      return apply(cart, next, 'extend');
     });
-    return apply(cart, next, 'extend');
   }
 
   // ── price lock ──
@@ -3205,7 +3232,8 @@ export function createItineraryModule(ctx) {
   /**
    * Lock the price of the cart: the backend creates a `Booking{type:'price_lock'}` whose fee is
    * paid through the normal payments flow. The request is not idempotent and is never retried
-   * (pass `opts.idempotencyKey` to make it so).
+   * (pass `opts.idempotencyKey` to make it so); a second call for the same option while one is
+   * under way shares its request, so a double click does not buy two locks.
    * Effects: net `POST /v1/itineraries/{id}/price-lock` · state `itinerary.lockId`,
    * `booking.current` (when the booking module registered its slice) · emit `itinerary:locked`,
    * `booking:created`.
@@ -3223,40 +3251,42 @@ export function createItineraryModule(ctx) {
       ]);
     }
     const cart = activeCart();
-    const res = await forCart(cart, () =>
-      ctx.http.post(pathOf('itinerary.lock', cart.id), { optionId: id }, req(opts))
-    );
-    const booking = /** @type {Booking & Record<string, any>} */ (res.data);
-    if (!isObject(booking) || str(booking.id) === undefined) {
-      throw malformed('a price-lock booking', res.requestId);
-    }
-    const lockId =
-      str(booking.lockId) ??
-      str(isObject(booking.metadata) ? booking.metadata.lockId : undefined) ??
-      booking.id;
-    const stored = apply(
-      cart,
-      answerOf(cart, {}, () => ({ lockId })),
-      'lock'
-    );
-    // the cart was replaced or cleared meanwhile: the booking is answered, the checkout state of
-    // the cart that took over is left alone
-    if (!isCurrent(stored)) return booking;
-    if (ctx.store.hasSlice('booking')) {
-      ctx.store.set(
-        'booking',
-        (s) => ({
-          ...(isObject(s) ? s : {}),
-          current: booking,
-          status: booking.status,
-          error: null,
-        }),
-        { action: 'itinerary/lock' }
+    return shared(`lock|${cart.id}|${id}`, async () => {
+      const res = await forCart(cart, () =>
+        ctx.http.post(pathOf('itinerary.lock', cart.id), { optionId: id }, req(opts))
       );
-    }
-    emit('itinerary:locked', { itinerary: stored, lockId, booking });
-    emit('booking:created', { booking });
-    return booking;
+      const booking = /** @type {Booking & Record<string, any>} */ (res.data);
+      if (!isObject(booking) || str(booking.id) === undefined) {
+        throw malformed('a price-lock booking', res.requestId);
+      }
+      const lockId =
+        str(booking.lockId) ??
+        str(isObject(booking.metadata) ? booking.metadata.lockId : undefined) ??
+        booking.id;
+      const stored = apply(
+        cart,
+        answerOf(cart, {}, () => ({ lockId })),
+        'lock'
+      );
+      // the cart was replaced or cleared meanwhile: the booking is answered, the checkout state of
+      // the cart that took over is left alone
+      if (!isCurrent(stored)) return booking;
+      if (ctx.store.hasSlice('booking')) {
+        ctx.store.set(
+          'booking',
+          (s) => ({
+            ...(isObject(s) ? s : {}),
+            current: booking,
+            status: booking.status,
+            error: null,
+          }),
+          { action: 'itinerary/lock' }
+        );
+      }
+      emit('itinerary:locked', { itinerary: stored, lockId, booking });
+      emit('booking:created', { booking });
+      return booking;
+    });
   }
 
   /**
@@ -3534,6 +3564,7 @@ export function createItineraryModule(ctx) {
     destroyed = true;
     disarm();
     for (const handle of [...timers]) cancel(handle);
+    underWay.clear();
     try {
       offSession();
     } catch (e) {

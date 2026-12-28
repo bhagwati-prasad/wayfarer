@@ -3250,3 +3250,47 @@ describe('itinerary — traveler data', () => {
     expect(itinerary.current().id).toBe(cart.id);
   });
 });
+
+// ── a control that is activated twice ────────────────────────────────────────────────────────────
+
+describe('itinerary — double activation', () => {
+  it('buys one price lock when lock() is called twice', async () => {
+    const { itinerary, cart, paths, events, db } = await withCart();
+    const [first, second] = await Promise.all([
+      itinerary.lock('lock_24h'),
+      itinerary.lock('lock_24h'),
+    ]);
+    expect(second).toBe(first);
+    expect(paths()).toEqual([`POST /v1/itineraries/${cart.id}/price-lock`]);
+    expect(db.collection('itinerary.locks').size).toBe(1);
+    expect(events('itinerary:locked')).toHaveLength(1);
+    expect(events('booking:created')).toHaveLength(1);
+    // another product, or a later call, is a request of its own
+    const other = await itinerary.lock('lock_72h');
+    expect(other.id).not.toBe(first.id);
+    expect(db.collection('itinerary.locks').size).toBe(2);
+  });
+
+  it('uses up one extension when extend() is called twice', async () => {
+    fakeClock();
+    const { itinerary, cart, paths, db } = await withCart();
+    const [first, second] = await Promise.all([itinerary.extend(), itinerary.extend()]);
+    expect(second).toBe(first);
+    expect(first.expiresAt).toBe('2027-06-01T10:30:00Z');
+    expect(paths()).toEqual([`POST /v1/itineraries/${cart.id}/extend`]);
+    expect(db.collection('itinerary.carts').get(cart.id).extensions).toBe(1);
+    // a failure is shared too, and does not block the next call
+    const denied = await withCart({ handlers: { scenarios: { extend: 'denied' } } });
+    const outcomes = await Promise.allSettled([
+      denied.itinerary.extend(),
+      denied.itinerary.extend(),
+    ]);
+    expect(outcomes.map((o) => o.reason?.code)).toEqual([
+      'EXTEND_NOT_ALLOWED',
+      'EXTEND_NOT_ALLOWED',
+    ]);
+    expect(denied.paths()).toHaveLength(1);
+    expect((await fails(denied.itinerary.extend())).code).toBe('EXTEND_NOT_ALLOWED');
+    expect(denied.paths()).toHaveLength(2);
+  });
+});
