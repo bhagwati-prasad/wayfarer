@@ -3,16 +3,18 @@
  * **real** client through `createTestClient` of `./ctx.js` (real store, events, i18n, auth; no
  * network) whose domain modules are the stubs a test hands in, so a builder is exercised against
  * the public client API only; `mountUI()` adds a ui from `src/ui/core.js` and a container in the
- * jsdom document. The rest is what a UI test needs and nothing more: user-like events (`click`,
- * `type`, `change`, `press`, `tab`), `flush()` to settle microtasks, batched renders and fake
- * animation frames, queries by ARIA role and accessible name (`within(el).getByRole('button',
- * { name: 'Search' })`), and `expectNoA11yBasics(el)` for the accessibility floor every builder
- * must meet. Test code only: never imported by `src/`, no `console.*`, no module-level mutable
- * state, no dependency beyond Vitest and the SDK, SDK error classes only. Every UI test file starts
- * with `// @vitest-environment jsdom`.
+ * jsdom document, and cleans both up when the test ends. The rest is what a UI test needs and
+ * nothing more: user-like events (`click`, `type`, `change`, `press`, `tab`), `flush()` to settle
+ * microtasks, batched renders and fake animation frames, queries by ARIA role and accessible name
+ * (`within(el).getByRole('button', { name: 'Search' })`), `expectNoA11yBasics(el)` for the
+ * accessibility floor every builder must meet, `trackListeners()` to prove that `destroy()` leaves
+ * no DOM listener, and `expectScopedCss(css)` for the rules every stylesheet partial follows. Test
+ * code only: never imported by `src/`, no `console.*`, no module-level mutable state, no
+ * dependency beyond Vitest and the SDK, SDK error classes only. Every UI test file starts with
+ * `// @vitest-environment jsdom`.
  */
 
-import { expect, vi } from 'vitest';
+import { expect, onTestFinished, vi } from 'vitest';
 import { createTestClient, TEST_TOKENS, TEST_USER } from './ctx.js';
 import { createUI, tabbable } from '../../src/ui/core.js';
 import { ConfigError, ValidationError } from '../../src/errors/index.js';
@@ -184,30 +186,54 @@ export function createUiTestClient(options = {}) {
  * client and a container `<div>` appended to `document.body`. The first argument is a client, or
  * the options of `createUiTestClient`. Builders are called directly
  * (`buildSearchForm(ui, container, options)`) or registered with `uiOptions.components`.
- * `cleanup()` destroys the ui and the client and removes the container; call it in `afterEach`.
+ * `cleanup()` destroys the ui (and with it every handle, the portal, the live regions and an
+ * injected stylesheet), destroys the client and removes the container. It is idempotent and runs
+ * by itself when the test that called `mountUI` finishes (also from a `beforeEach`), so calling it
+ * is only needed to tear down earlier, or when `mountUI` is used outside a test (`beforeAll`).
  * Effects: dom.
  * @param {(OtaClient & Record<string, any>)|UiTestClientOptions} [clientOrOptions]
  * @param {UIOptions} [uiOptions]
  * @returns {{ ui: UI & Record<string, any>, client: OtaClient & Record<string, any>, container: HTMLDivElement, cleanup: () => void }}
+ * @throws {ConfigError|ValidationError} as `createUiTestClient` and `createUI` do (nothing is left
+ *   behind then)
  */
 export function mountUI(clientOrOptions = {}, uiOptions = {}) {
   const given = /** @type {any} */ (clientOrOptions);
-  const client =
-    given && given.store && given.events && given.i18n ? given : createUiTestClient(given);
+  const own = !(given && given.store && given.events && given.i18n);
+  const client = own ? createUiTestClient(given) : given;
   const container = document.createElement('div');
   container.setAttribute('data-test-container', '');
   document.body.appendChild(container);
-  const ui = /** @type {UI & Record<string, any>} */ (
-    createUI(client, { injectStyles: false, ...uiOptions })
-  );
+  /** @type {UI & Record<string, any>} */
+  let ui;
+  try {
+    ui = /** @type {UI & Record<string, any>} */ (
+      createUI(client, { injectStyles: false, ...uiOptions })
+    );
+  } catch (error) {
+    container.remove();
+    if (own) client.destroy();
+    throw error;
+  }
   let done = false;
   const cleanup = () => {
     if (done) return;
     done = true;
-    ui.destroy();
-    client.destroy();
-    container.remove();
+    try {
+      ui.destroy();
+    } finally {
+      try {
+        client.destroy();
+      } finally {
+        container.remove();
+      }
+    }
   };
+  try {
+    onTestFinished(cleanup);
+  } catch {
+    // not inside a running test (a `beforeAll`, a plain script): the caller calls cleanup()
+  }
   return { ui, client, container, cleanup };
 }
 
@@ -215,9 +241,11 @@ export function mountUI(clientOrOptions = {}, uiOptions = {}) {
 
 /**
  * Settle everything a UI interaction leaves pending: promise chains (microtasks), the batched
- * re-render of builders, and animation frames. With real timers one macrotask turn is awaited;
- * with `vi.useFakeTimers()` nothing real is awaited and, when timers are pending, the fake clock
- * moves to the next animation frame (at most 16 ms, so shorter fake timers fire too). Use
+ * re-render of builders and, with fake timers, animation frames. With real timers one macrotask
+ * turn is awaited (enough for `setTimeout(fn, 0)`, not for a real animation frame or a debounce:
+ * use `vi.useFakeTimers()` for anything that waits); with `vi.useFakeTimers()` nothing real is
+ * awaited and, when timers are pending, the fake clock moves to the next animation frame (at most
+ * 16 ms, so shorter fake timers fire too; `vi.advanceTimersByTime(ms)` covers longer waits). Use
  * `flush(n)` to repeat for chains that schedule again.
  * @param {number} [rounds=1]
  * @returns {Promise<void>}
@@ -238,8 +266,9 @@ export async function flush(rounds = 1) {
 }
 
 /**
- * Click like a user: `mousedown`, focus (when the element can take it), `mouseup`, `click`. A
- * disabled control receives nothing.
+ * Click like a user: `pointerdown`, `mousedown`, focus (when the element can take it),
+ * `pointerup`, `mouseup`, `click` (which toggles a checkbox, follows a label, submits a form, as
+ * in a browser). A disabled control receives nothing.
  * @template {Element} T
  * @param {T|null|undefined} el
  * @param {MouseEventInit} [init]
@@ -249,9 +278,18 @@ export function click(el, init = {}) {
   const target = /** @type {any} */ (need(el, 'click'));
   if (target.disabled === true) return target;
   const base = { bubbles: true, cancelable: true, composed: true, ...init };
+  /** @param {string} kind */
+  const pointer = (kind) => {
+    if (typeof PointerEvent !== 'function') return;
+    target.dispatchEvent(
+      new PointerEvent(kind, { pointerId: 1, pointerType: 'mouse', isPrimary: true, ...base })
+    );
+  };
+  pointer('pointerdown');
   const down = new MouseEvent('mousedown', base);
   target.dispatchEvent(down);
   if (!down.defaultPrevented && typeof target.focus === 'function') target.focus();
+  pointer('pointerup');
   target.dispatchEvent(new MouseEvent('mouseup', base));
   target.dispatchEvent(new MouseEvent('click', base));
   return target;
@@ -261,7 +299,9 @@ export function click(el, init = {}) {
  * Type into a text control like a user: focuses it, then for every character fires `keydown`,
  * appends the character, fires `input` and `keyup`. Existing text is kept unless `replace` is set
  * (default `true`: the field is cleared first, with one `input` event when it had content).
- * `change` is not fired (browsers fire it on blur): use `change(el, value)` for that.
+ * `change` is not fired (browsers fire it on blur): use `change(el, value)` for that, and for
+ * controls whose value is not free text (`type="number"`, `date`, `time`, `range`, `<select>`): a
+ * half-typed number or date is not a value such a control can hold.
  * @template {HTMLInputElement|HTMLTextAreaElement} T
  * @param {T|null|undefined} input
  * @param {string} text
@@ -484,19 +524,33 @@ function squash(s) {
  * `true` when the element is not exposed to assistive technology: `hidden`, `aria-hidden="true"`,
  * `inert`, `display: none` or `visibility: hidden` on it or an ancestor.
  * @param {Element} el
+ * @param {Map<Element, boolean>} [cache]  Answers already known, shared by the checks of one
+ *   synchronous pass over a tree (computed styles are slow in jsdom); never keep it across renders.
  * @returns {boolean}
  */
-export function isInaccessible(el) {
+export function isInaccessible(el, cache) {
   const view = el.ownerDocument.defaultView;
+  /** @type {Element[]} */
+  const walked = [];
+  let hidden = false;
   for (let node = /** @type {Element|null} */ (el); node; node = node.parentElement) {
-    if (node.hasAttribute('hidden') || node.hasAttribute('inert')) return true;
-    if (node.getAttribute('aria-hidden') === 'true') return true;
-    if (view) {
-      const style = view.getComputedStyle(node);
-      if (style.display === 'none' || style.visibility === 'hidden') return true;
+    const known = cache ? cache.get(node) : undefined;
+    if (known !== undefined) {
+      hidden = known;
+      break;
     }
+    walked.push(node);
+    if (node.hasAttribute('hidden') || node.hasAttribute('inert')) hidden = true;
+    else if (node.getAttribute('aria-hidden') === 'true') hidden = true;
+    else if (view) {
+      const style = view.getComputedStyle(node);
+      hidden = style.display === 'none' || style.visibility === 'hidden';
+    }
+    if (hidden) break;
   }
-  return false;
+  // every element walked sits at or below the one that decided the answer
+  if (cache) for (const node of walked) cache.set(node, hidden);
+  return hidden;
 }
 
 /**
@@ -645,9 +699,11 @@ function findByRole(root, role, query) {
   /** @type {Element[]} */
   const out = [];
   const exact = query.exact !== false;
+  /** @type {Map<Element, boolean>} */
+  const hidden = new Map();
   for (const el of [root, ...Array.from(root.querySelectorAll('*'))]) {
     if (roleOf(el) !== role) continue;
-    if (query.hidden !== true && isInaccessible(el)) continue;
+    if (query.hidden !== true && isInaccessible(el, hidden)) continue;
     if (query.name !== undefined && !matches(accessibleName(el), query.name, exact)) continue;
     if (query.level !== undefined) {
       const level = Number(el.getAttribute('aria-level') || el.localName.slice(1));
@@ -684,9 +740,11 @@ function findByRole(root, role, query) {
 function describeRoles(root) {
   /** @type {string[]} */
   const lines = [];
+  /** @type {Map<Element, boolean>} */
+  const hidden = new Map();
   for (const el of Array.from(root.querySelectorAll('*'))) {
     const role = roleOf(el);
-    if (!role || role === 'presentation' || isInaccessible(el)) continue;
+    if (!role || role === 'presentation' || isInaccessible(el, hidden)) continue;
     lines.push(`  ${role} "${accessibleName(el)}"`);
     if (lines.length >= 40) break;
   }
@@ -840,6 +898,21 @@ const FOCUSABLE_ROLES = new Set([
   'combobox',
 ]);
 const NATIVELY_FOCUSABLE = 'a[href], button, input, select, textarea, summary';
+/** The state a role is meaningless without, when the element does not have it natively. */
+const REQUIRED_STATES = Object.freeze({
+  checkbox: 'aria-checked',
+  radio: 'aria-checked',
+  switch: 'aria-checked',
+  menuitemcheckbox: 'aria-checked',
+  menuitemradio: 'aria-checked',
+  combobox: 'aria-expanded',
+  slider: 'aria-valuenow',
+  scrollbar: 'aria-valuenow',
+  heading: 'aria-level',
+});
+/** Elements that carry such a state themselves (`checked`, the selected option, the heading level). */
+const NATIVE_STATE =
+  'input[type="checkbox"], input[type="radio"], input[type="range"], select, h1, h2, h3, h4, h5, h6';
 const ID_REFS = [
   'aria-labelledby',
   'aria-describedby',
@@ -862,9 +935,12 @@ function describe(el) {
  * a form control, button, link, image, dialog, tab, landmark … without an accessible name; a
  * password field without a label; duplicate `id`s; `aria-labelledby` / `aria-describedby` /
  * `aria-activedescendant` / `<label for>` pointing at nothing; a widget role on an element the
- * keyboard cannot reach; a positive `tabindex`; nested interactive elements; focusable content
- * inside `aria-hidden="true"`; and an `on*` attribute or a `javascript:` URL in the markup.
- * Elements hidden from assistive technology are not checked for names.
+ * keyboard cannot reach; a custom `checkbox` / `radio` / `switch` / `combobox` / `slider` /
+ * `heading` role without the state it exists for (`aria-checked`, `aria-expanded`,
+ * `aria-valuenow`, `aria-level`); a positive `tabindex`; nested interactive elements; a focusable
+ * element that is, or sits inside, `aria-hidden="true"`; and an `on*` attribute or a
+ * `javascript:` URL in the markup. Elements hidden from assistive technology are not checked for
+ * names.
  * @param {Element|null|undefined} [root]  Defaults to `document.body`.
  * @returns {string[]}
  */
@@ -876,6 +952,8 @@ export function a11yIssues(root) {
   const issues = [];
   /** @type {Map<string, number>} */
   const ids = new Map();
+  /** @type {Map<Element, boolean>} */
+  const hidden = new Map();
   const all = [scope, ...Array.from(scope.querySelectorAll('*'))];
 
   for (const el of all) {
@@ -905,10 +983,15 @@ export function a11yIssues(root) {
     if (tabindex !== null && Number(tabindex) > 0) {
       issues.push(`${describe(el)} has a positive tabindex (${tabindex})`);
     }
-    if (el.getAttribute('aria-hidden') === 'true' && tabbable(el).length > 0) {
-      issues.push(`${describe(el)} is aria-hidden but contains focusable elements`);
+    if (el.getAttribute('aria-hidden') === 'true') {
+      if (tabbable(el).length > 0) {
+        issues.push(`${describe(el)} is aria-hidden but contains focusable elements`);
+      }
+      if (el.parentElement && tabbable(el.parentElement).includes(/** @type {any} */ (el))) {
+        issues.push(`${describe(el)} is aria-hidden but focusable itself`);
+      }
     }
-    if (isInaccessible(el)) continue;
+    if (isInaccessible(el, hidden)) continue;
 
     const role = roleOf(el);
     const isPassword =
@@ -928,6 +1011,12 @@ export function a11yIssues(root) {
       el.getAttribute('aria-disabled') !== 'true'
     ) {
       issues.push(`${describe(el)} (role ${role}) cannot be reached by keyboard (no tabindex)`);
+    }
+    const state = Object.prototype.hasOwnProperty.call(REQUIRED_STATES, role)
+      ? /** @type {Record<string, string>} */ (REQUIRED_STATES)[role]
+      : null;
+    if (state && el.hasAttribute('role') && !el.matches(NATIVE_STATE) && !el.hasAttribute(state)) {
+      issues.push(`${describe(el)} (role ${role}) has no ${state}`);
     }
     if (role === 'button' || role === 'link') {
       const inner = el.querySelector(
@@ -955,4 +1044,265 @@ export function a11yIssues(root) {
  */
 export function expectNoA11yBasics(root) {
   expect(a11yIssues(root)).toEqual([]);
+}
+
+// ── leaks ───────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Record every DOM listener added from now on (on any element, the document, the window, a media
+ * query list …), so a test can prove that `handle.destroy()` leaves none: `live()` lists the event
+ * types still listening. A listener counts as gone once it is removed, has fired with `once: true`,
+ * or its `signal` aborted. `restore()` stops recording (Vitest's `restoreMocks` does it after the
+ * test anyway).
+ *
+ *     const tracker = trackListeners();
+ *     const handle = buildX(ui, container);
+ *     handle.destroy();
+ *     expect(tracker.live()).toEqual([]);
+ *
+ * @returns {{ live: () => string[], restore: () => void }}
+ */
+export function trackListeners() {
+  /** @type {Array<{ target: unknown, type: string, fn: unknown, capture: boolean }>} */
+  const entries = [];
+  /** @param {unknown} o @returns {boolean} */
+  const captureOf = (o) => o === true || (isObject(o) && o.capture === true);
+  /** @param {unknown} target @param {string} type @param {unknown} fn @param {boolean} capture */
+  const find = (target, type, fn, capture) =>
+    entries.findIndex(
+      (e) => e.target === target && e.type === type && e.fn === fn && e.capture === capture
+    );
+  /** @type {any[]} window methods are own, bound copies in the jsdom environment of Vitest */
+  const hosts = [EventTarget.prototype];
+  if (Object.prototype.hasOwnProperty.call(globalThis, 'addEventListener')) hosts.push(globalThis);
+  /** @type {Array<{ mockRestore: () => void }>} */
+  const spies = [];
+  /** `true` while the tracker adds a listener of its own, which is not one to report. */
+  let internal = false;
+  /** @param {any} target @param {string} type @param {() => void} fn */
+  const watch = (target, type, fn) => {
+    internal = true;
+    try {
+      target.addEventListener(type, fn, { once: true });
+    } finally {
+      internal = false;
+    }
+  };
+  for (const host of hosts) {
+    const add = host.addEventListener;
+    const remove = host.removeEventListener;
+    spies.push(
+      vi.spyOn(host, 'addEventListener').mockImplementation(function (type, fn, options) {
+        const target = this === undefined || this === null ? globalThis : this;
+        const capture = captureOf(options);
+        if (!internal && fn && find(target, type, fn, capture) === -1) {
+          const entry = { target, type, fn, capture };
+          entries.push(entry);
+          const drop = () => {
+            const at = entries.indexOf(entry);
+            if (at !== -1) entries.splice(at, 1);
+          };
+          // registered after the listener itself, so it runs after it
+          if (isObject(options) && options.once === true) {
+            add.call(target, type, fn, options);
+            add.call(target, type, drop, { capture, once: true });
+            return undefined;
+          }
+          if (isObject(options) && options.signal) watch(options.signal, 'abort', drop);
+        }
+        return add.call(target, type, fn, options);
+      }),
+      vi.spyOn(host, 'removeEventListener').mockImplementation(function (type, fn, options) {
+        const target = this === undefined || this === null ? globalThis : this;
+        const at = find(target, type, fn, captureOf(options));
+        if (at !== -1) entries.splice(at, 1);
+        return remove.call(target, type, fn, options);
+      })
+    );
+  }
+  return {
+    live: () => entries.map((e) => e.type),
+    restore: () => {
+      for (const spy of spies) spy.mockRestore();
+    },
+  };
+}
+
+// ── stylesheets ─────────────────────────────────────────────────────────────────────────────────
+
+/** Colour written out in a declaration instead of taken from a token. */
+const LITERAL_COLOUR_RE = /#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/i;
+const PHYSICAL_PROPERTY_RE =
+  /^(?:left|right|(?:margin|padding|border|inset|scroll-margin|scroll-padding)-(?:left|right)(?:-\w+)*|border-(?:top|bottom)-(?:left|right)-radius)$/;
+const PHYSICAL_VALUE_RE = /^(?:text-align|float|clear)$/;
+/** At-rules whose block holds rules again. */
+const GROUP_RULE_RE = /^@(?:media|supports|container|layer|scope|starting-style)\b/;
+
+/**
+ * Split on the commas (or semicolons) that are not inside brackets or quotes.
+ * @param {string} text @param {string} separator
+ * @returns {string[]}
+ */
+function splitTopLevel(text, separator) {
+  /** @type {string[]} */
+  const parts = [];
+  let depth = 0;
+  let quote = '';
+  let part = '';
+  for (const c of text) {
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '(' || c === '[') {
+      depth += 1;
+    } else if (c === ')' || c === ']') {
+      depth -= 1;
+    } else if (c === separator && depth === 0) {
+      parts.push(part);
+      part = '';
+      continue;
+    }
+    part += c;
+  }
+  parts.push(part);
+  return parts.map((p) => p.replace(/\s+/g, ' ').trim()).filter(Boolean);
+}
+
+/**
+ * The text inside the first pair of parentheses of `text` (`:where(a, b) c` → `a, b`).
+ * @param {string} text
+ * @returns {string}
+ */
+function leadingGroup(text) {
+  const open = text.indexOf('(');
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === '(') depth += 1;
+    else if (text[i] === ')') depth -= 1;
+    if (depth === 0) return text.slice(open + 1, i);
+  }
+  return text.slice(open + 1);
+}
+
+/**
+ * What a stylesheet partial of the UI layer gets wrong, as readable strings (empty when it follows
+ * the rules of docs/CONTRIBUTING.md §5): a selector that does not start with a `.wf-` class (so it
+ * could reach the host page) or uses an id, a nested rule, a custom property or `@keyframes` name
+ * outside the `--wf-` / `wf-` namespace, a physical left / right property or value where a logical
+ * one exists (right-to-left layouts), a colour written out instead of taken from a `--wf-*` token,
+ * `!important`, and anything loaded from elsewhere (`@import`, `url()`, `@font-face`).
+ * @param {string} css  The text of the partial.
+ * @param {{ prefix?: string, tokens?: boolean }} [options]  `prefix`: the class prefix (`'wf'`).
+ *   `tokens: true` for the partial that defines the tokens and the base rules (`styles/core.css`):
+ *   literal colours are then allowed in `--wf-*` definitions (and only there), and `!important`
+ *   where the base rules need it.
+ * @returns {string[]}
+ */
+export function cssIssues(css, options = {}) {
+  if (typeof css !== 'string') throw failure('cssIssues: the stylesheet text is required', 'css');
+  const prefix = typeof options.prefix === 'string' && options.prefix ? options.prefix : 'wf';
+  const code = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  /** @type {string[]} */
+  const issues = [];
+  if (/@import\b/i.test(code)) issues.push('@import loads another stylesheet');
+  if (/@font-face\b/i.test(code)) issues.push('@font-face loads a font');
+  if (/url\(/i.test(code)) issues.push('url() loads an external resource');
+
+  /**
+   * An alternative is scoped when it starts at a class of the UI layer: `.wf-card …`, or one
+   * attribute of an ancestor followed by such a class (`[dir='rtl'] .wf-root`,
+   * `[data-wf-theme='dark'] .wf-root`).
+   * @param {string} alt
+   */
+  const scoped = (alt) =>
+    alt.startsWith(`.${prefix}-`) ||
+    (/^\[[^\]]+\] /.test(alt) && alt.split('] ')[1].startsWith(`.${prefix}-`));
+  /** @param {string} selector @param {string} body */
+  const checkRule = (selector, body) => {
+    for (const part of splitTopLevel(selector, ',')) {
+      // `:where(.wf-a, .wf-b) …` starts wherever one of its alternatives starts
+      const group = part.startsWith(':where(') ? leadingGroup(part) : null;
+      const alternatives = group === null ? [part] : splitTopLevel(group, ',');
+      if (alternatives.length === 0 || !alternatives.every(scoped)) {
+        issues.push(`selector "${part}" does not start with a .${prefix}- class`);
+      }
+      if (/(^|[\s>+~,(])#[\w-]/.test(part.replace(/\[[^\]]*\]/g, ''))) {
+        issues.push(`selector "${part}" uses an id: use a .${prefix}- class`);
+      }
+    }
+    for (const declaration of splitTopLevel(body, ';')) {
+      const colon = declaration.indexOf(':');
+      if (colon === -1) continue;
+      const property = declaration.slice(0, colon).trim().toLowerCase();
+      const value = declaration.slice(colon + 1).trim();
+      const custom = property.startsWith('--');
+      if (custom && !property.startsWith(`--${prefix}-`)) {
+        issues.push(`custom property ${property} is outside the --${prefix}- namespace`);
+      }
+      if (PHYSICAL_PROPERTY_RE.test(property)) {
+        issues.push(`${property} is a physical property: use its logical counterpart`);
+      }
+      if (PHYSICAL_VALUE_RE.test(property) && /^(?:left|right)\b/i.test(value)) {
+        issues.push(
+          `${property}: ${value} is physical: use start / end (inline-start / inline-end)`
+        );
+      }
+      if (LITERAL_COLOUR_RE.test(value) && !(custom && options.tokens === true)) {
+        issues.push(`${property}: ${value} writes a colour out: use a --${prefix}-color-* token`);
+      }
+      if (/!\s*important/i.test(value) && options.tokens !== true) {
+        issues.push(`${property} is !important: a host could no longer override it`);
+      }
+    }
+  };
+
+  /** @param {string} block */
+  const walk = (block) => {
+    let at = 0;
+    while (at < block.length) {
+      const open = block.indexOf('{', at);
+      if (open === -1) break;
+      let depth = 1;
+      let close = open + 1;
+      while (close < block.length && depth > 0) {
+        if (block[close] === '{') depth += 1;
+        else if (block[close] === '}') depth -= 1;
+        close += 1;
+      }
+      // what precedes the block, minus the declarations of the enclosing rule
+      const prelude = block.slice(at, open).split(';').pop()?.replace(/\s+/g, ' ').trim() || '';
+      const body = block.slice(open + 1, close - 1);
+      const keyframes = /^@(?:-\w+-)?keyframes\s+(\S+)/.exec(prelude);
+      if (keyframes) {
+        if (!keyframes[1].startsWith(`${prefix}-`)) {
+          issues.push(`@keyframes ${keyframes[1]} is outside the ${prefix}- namespace`);
+        }
+      } else if (GROUP_RULE_RE.test(prelude)) {
+        walk(body);
+      } else if (prelude.startsWith('@')) {
+        issues.push(`${prelude.split(' ')[0]} is not expected in a UI stylesheet partial`);
+      } else if (prelude) {
+        checkRule(prelude, body.includes('{') ? body.slice(0, body.indexOf('{')) : body);
+        if (body.includes('{')) issues.push(`"${prelude}" nests rules: keep selectors flat`);
+      }
+      at = close;
+    }
+  };
+  walk(code);
+  return issues;
+}
+
+/**
+ * Assert that a stylesheet partial follows the rules of docs/CONTRIBUTING.md §5: `cssIssues(css,
+ * options)` must be empty. The failure lists every problem.
+ *
+ *     expectScopedCss(readFileSync('src/ui/styles/results.css', 'utf8'));
+ *
+ * @param {string} css
+ * @param {{ prefix?: string, tokens?: boolean }} [options]
+ * @returns {void}
+ */
+export function expectScopedCss(css, options) {
+  expect(cssIssues(css, options)).toEqual([]);
 }

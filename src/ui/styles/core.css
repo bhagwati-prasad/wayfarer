@@ -2,18 +2,21 @@
  * Core partial of the Wayfarer UI stylesheet (docs/api/10-ui.md §15): the design tokens, the root
  * scope and the few rules every builder relies on (base typography, focus ring, reduced motion,
  * visually-hidden, icons, the builder error region, the portal layer). A later build step
- * concatenates it with the other partials of src/ui/styles/ into src/ui/styles.css.
+ * concatenates it, first, with the other partials of src/ui/styles/ into src/ui/styles.css.
  * It must stay self-contained and host-safe: every token is a --wf-* custom property declared on
- * the root scope (.wf-root: each builder root, the portal container and an optional host wrapper
- * carry that class), every selector starts with a .wf- class or a data-wf-* attribute and is
- * wrapped in :where() so a single host class overrides it, no bare element selector may leak
- * into the host page, no external font, icon or image is loaded, physical left / right properties
- * are not used (logical properties only), and no component of another UI script is styled here.
+ * the two scopes (.wf-root: each builder root, the portal container and a ui.mount() container,
+ * i.e. markup the SDK rendered; .wf-scope: the host's own wrapper element, options.root), every
+ * selector starts with a .wf- class, the tokens and the element defaults are wrapped in :where()
+ * (no specificity: any host rule, even an element rule, replaces them) while a component rule is
+ * exactly one class, element rules apply inside .wf-root only (never to the host's markup inside
+ * its .wf-scope wrapper, never to the rest of the page), no external font, icon or image is
+ * loaded, physical left / right properties are not used (logical properties only), and no
+ * component of another UI script is styled here.
  */
 
 /* ── tokens: light defaults ─────────────────────────────────────────────────────────────────── */
 
-:where(.wf-root) {
+:where(.wf-root, .wf-scope) {
   /* colour */
   --wf-color-primary: #0b57d0;
   --wf-color-primary-hover: #0a4bb3;
@@ -101,13 +104,21 @@
   --wf-breakpoint-md: 768px;
   --wf-breakpoint-lg: 1024px;
   --wf-breakpoint-xl: 1280px;
+}
 
+/* native controls and scrollbars of SDK markup follow the theme; the host's own, inside its
+   .wf-scope wrapper, keep the page's colour scheme */
+:where(.wf-root) {
   color-scheme: light;
 }
 
 /* ── tokens: dark theme ─────────────────────────────────────────────────────────────────────── */
 
-:where(.wf-root[data-wf-theme='dark'], [data-wf-theme='dark'] .wf-root:not([data-wf-theme])) {
+:where(
+  .wf-root[data-wf-theme='dark'],
+  .wf-scope[data-wf-theme='dark'],
+  [data-wf-theme='dark'] .wf-root:not([data-wf-theme])
+) {
   --wf-color-primary: #8ab4f8;
   --wf-color-primary-hover: #a8c7fa;
   --wf-color-primary-soft: #1d2f4f;
@@ -134,12 +145,19 @@
   --wf-shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
   --wf-shadow: 0 2px 8px rgb(0 0 0 / 0.55);
   --wf-shadow-lg: 0 12px 32px rgb(0 0 0 / 0.65);
+}
+
+:where(.wf-root[data-wf-theme='dark'], [data-wf-theme='dark'] .wf-root:not([data-wf-theme])) {
   color-scheme: dark;
 }
 
 /* data-wf-theme="auto" follows the system setting */
 @media (prefers-color-scheme: dark) {
-  :where(.wf-root[data-wf-theme='auto'], [data-wf-theme='auto'] .wf-root:not([data-wf-theme])) {
+  :where(
+    .wf-root[data-wf-theme='auto'],
+    .wf-scope[data-wf-theme='auto'],
+    [data-wf-theme='auto'] .wf-root:not([data-wf-theme])
+  ) {
     --wf-color-primary: #8ab4f8;
     --wf-color-primary-hover: #a8c7fa;
     --wf-color-primary-soft: #1d2f4f;
@@ -166,6 +184,9 @@
     --wf-shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
     --wf-shadow: 0 2px 8px rgb(0 0 0 / 0.55);
     --wf-shadow-lg: 0 12px 32px rgb(0 0 0 / 0.65);
+  }
+
+  :where(.wf-root[data-wf-theme='auto'], [data-wf-theme='auto'] .wf-root:not([data-wf-theme])) {
     color-scheme: dark;
   }
 }
@@ -174,6 +195,7 @@
 
 :where(
   .wf-root[data-wf-density='compact'],
+  .wf-scope[data-wf-density='compact'],
   [data-wf-density='compact'] .wf-root:not([data-wf-density])
 ) {
   --wf-space-1: 2px;
@@ -189,7 +211,7 @@
   --wf-line-height: 1.4;
 }
 
-/* ── base: only inside the root ─────────────────────────────────────────────────────────────── */
+/* ── base: only on and inside a root of SDK markup (.wf-root), never the host's .wf-scope ───── */
 
 :where(.wf-root) {
   box-sizing: border-box;
@@ -311,7 +333,7 @@
 /* ── utilities ──────────────────────────────────────────────────────────────────────────────── */
 
 /* Read by assistive technology, invisible on screen (also used by the live regions in <body>). */
-:where(.wf-visually-hidden) {
+.wf-visually-hidden {
   position: absolute !important;
   inline-size: 1px !important;
   block-size: 1px !important;
@@ -325,11 +347,13 @@
 
 /* ── core components ────────────────────────────────────────────────────────────────────────── */
 
-:where(.wf-icon) {
+/* Component rules are one class each (specificity 0,1,0): they hold against the element rules of
+   a host reset (button, a, svg …), and one host class, or a token, still changes them. */
+
+/* the size comes from the width / height attributes ui.icon() writes, so its `size` option works */
+.wf-icon {
   display: inline-block;
   flex: none;
-  inline-size: 1.25em;
-  block-size: 1.25em;
   vertical-align: -0.2em;
 }
 
@@ -339,33 +363,33 @@
   }
 }
 
-:where(.wf-icon--spinner) {
+.wf-icon--spinner {
   animation: wf-spin 0.9s linear infinite;
 }
 
 /* the live region createBuilder renders for state.error */
-:where(.wf-builder-error) {
+.wf-builder-error {
   margin-block-end: var(--wf-space-3);
   padding: var(--wf-space-3) var(--wf-space-4);
   border: var(--wf-border-width) solid var(--wf-color-danger);
-  border-inline-start-width: 4px;
+  border-inline-start-width: var(--wf-space-1);
   border-radius: var(--wf-radius);
   background: var(--wf-color-danger-soft);
   color: var(--wf-color-text);
   font-size: var(--wf-font-size-sm);
 }
 
-:where(.wf-builder-error:empty) {
+.wf-builder-error:empty {
   display: none;
 }
 
-:where(.wf-builder-error__title) {
+.wf-builder-error__title {
   color: var(--wf-color-danger);
   font-weight: var(--wf-font-weight-bold);
 }
 
 /* ui.unavailable(): a module, function or the payments port is not there */
-:where(.wf-unavailable) {
+.wf-unavailable {
   padding: var(--wf-space-4);
   border: var(--wf-border-width) dashed var(--wf-color-border-strong);
   border-radius: var(--wf-radius);
@@ -381,7 +405,7 @@
 }
 
 /* overlay container (ui.portal): takes no space, sits above the page */
-:where(.wf-portal) {
+.wf-portal {
   position: relative;
   z-index: var(--wf-z-modal);
 }

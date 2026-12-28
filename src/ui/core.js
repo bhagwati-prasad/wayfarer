@@ -8,18 +8,28 @@
  * events, store / event subscriptions, timers and child handles in a controller that works without
  * a DOM, with the default DOM view as a replaceable layer on top) and the accessibility helpers
  * (`delegate`, `focusTrap`, `tabbable`, `announce`, `portal`, `resolveContainer`, `formatters`,
- * `safeUrl`, `classNames`, `toElement`). It must not import any other UI script (builders are handed in through
- * `options.components`), must only call the public client API (`client.<module>`, `client.store`,
- * `client.events`, `client.i18n`, `client.auth`, `client.payments`) and the public utils, must not
- * touch `window` / `document` at import time (every DOM access happens inside a function, so
- * importing it in Node is safe), must never set `innerHTML`, create `<script>` elements, write
- * inline event-handler attributes, use `eval` / `new Function`, or set presentational inline
- * styles (only `--wf-*` tokens and computed geometry go through the CSSOM; the clip of the two
- * screen-reader live regions is the one documented exception), never logs through `console` and
- * never throws anything but the classes of `src/errors/index.js`.
+ * `safeUrl`, `classNames`, `toElement`). It must not import any other UI script (builders are
+ * handed in through `options.components`), must only call the public client API
+ * (`client.<module>`, `client.store`, `client.events`, `client.i18n`, `client.auth`,
+ * `client.payments`, `client.logger`) and the public utils, must not touch `window` / `document`
+ * at import time (every DOM access happens inside a function, so importing it in Node is safe),
+ * must keep no state at module level beyond the renderer's weak per-node bookkeeping (what a ui
+ * or a builder owns lives in it, what a document shares lives on the document), must never set
+ * `innerHTML`, create `<script>` elements, write inline event-handler or `style` attributes, use
+ * `eval` / `new Function`, or set presentational inline styles (only `--wf-*` tokens and computed
+ * geometry go through the CSSOM; the clip of the two screen-reader live regions is the one
+ * documented exception), never logs through `console` and never throws anything but the classes
+ * of `src/errors/index.js`.
  */
 
-import { ConfigError, ValidationError, isSdkError, toUserMessage, wrap } from '../errors/index.js';
+import {
+  AbortError,
+  ConfigError,
+  ValidationError,
+  isSdkError,
+  toUserMessage,
+  wrap,
+} from '../errors/index.js';
 import { formatMoney } from '../utils/money.js';
 import {
   formatDate,
@@ -50,27 +60,32 @@ import { shallowEqual } from '../utils/object.js';
 
 /**
  * Props of a virtual element.
- * - `key`: identity among siblings for the keyed diff (string or number).
+ * - `key`: identity among siblings for the keyed diff (string or number; `1` and `'1'` are the
+ *   same key). Give one to every item of a list and to siblings that come and go, so that focus,
+ *   typed text and scroll stay with the element they belong to.
  * - `ref`: `(el | null) => void`, called with the element once it exists and with `null` when it
  *   is removed.
  * - `class` / `className`: string, array or `{ name: boolean }` map (see `classNames`).
- * - `style`: object of CSS properties (camelCase or kebab-case, `--custom` properties allowed),
- *   applied through the CSSOM so a strict CSP is honoured. Reserve it for tokens and computed
- *   geometry.
+ * - `style`: object of CSS properties (camelCase or kebab-case, `--custom` properties allowed), or
+ *   a declaration string, applied through the CSSOM (never as a `style` attribute) so a strict CSP
+ *   is honoured. Reserve it for tokens and computed geometry.
  * - `dataset`: `{ name: value }` written as `data-*` attributes.
  * - `onClick`, `onKeyDown`, `onInput`, …: `on` + capitalised DOM event name, attached with
  *   `addEventListener` (one stable listener per element and event; replacing the function never
  *   adds a second listener). A non-function value is ignored and no `on*` attribute is ever set.
  * - `value`, `checked`, `selected`, `indeterminate`: set as DOM properties and re-applied on
- *   every render only when they differ from the live value (a caret is never reset needlessly);
+ *   every render only when they differ from the live value (a caret is never reset needlessly, and
+ *   a number field that already holds the same number, typed as `1.` or `1.0`, is left alone);
  *   `value` is applied after every other prop, so `type` / `min` / `max` / `step` are in place.
- *   `defaultValue` / `defaultChecked` set the initial value of an uncontrolled field.
+ *   `defaultValue` / `defaultChecked` / `defaultSelected` set the initial value of an uncontrolled
+ *   field and never touch what the user did since.
  * - Listener options (`passive`, `capture`) are not supported here: use `ctx.onDom` / `delegate`.
  * - `aria-*`, `data-*`, `draggable`, `spellcheck`, `contenteditable`: `true` / `false` become the
  *   strings `"true"` / `"false"`; any other attribute is boolean (`true` → present, `false` /
  *   `null` / `undefined` → removed).
  * - URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `srcset`, `xlink:href`, …) are
- *   dropped unless `safeUrl` accepts them; `innerHTML`, `outerHTML`, `srcdoc` are never applied;
+ *   dropped unless `safeUrl` accepts them, and so is an SVG animation aimed at a link target
+ *   (`attributeName="href"`); `innerHTML`, `outerHTML`, `srcdoc` are never applied;
  *   `target="_blank"` gets `rel="noopener noreferrer"` when no `rel` is given.
  * @typedef {Record<string, any>} Props
  */
@@ -118,6 +133,7 @@ const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const EMPTY_PROPS = Object.freeze({});
 const EMPTY_LIST = Object.freeze([]);
 const noop = () => {};
+const hasOwn = Object.prototype.hasOwnProperty;
 
 /** Schemes a URL attribute may carry (relative URLs are always allowed). */
 const SAFE_SCHEMES = new Set(['http', 'https', 'mailto', 'tel']);
@@ -138,8 +154,13 @@ const URL_ATTRS = new Set([
   'xlink:href',
 ]);
 const IMAGE_TAGS = new Set(['img', 'image', 'source', 'video', 'input']);
-/** Elements that run code, load documents or restyle / re-base the host page: never created. */
+/**
+ * Elements that run code, load documents or restyle / re-base the host page: never created. The
+ * check is made on the local name, so a namespace prefix (`svg:script`) does not get around it.
+ */
 const BLOCKED_TAGS = new Set(['script', 'style', 'base', 'meta', 'link', 'object', 'embed']);
+/** Attributes an SVG animation may never target (`<set attributeName="href" to="javascript:…">`). */
+const LINK_ATTR_RE = /^(?:xlink:)?href$/i;
 /** Props that would parse markup or run code: never applied. */
 const BLOCKED_PROPS = new Set([
   'innerhtml',
@@ -151,6 +172,8 @@ const BLOCKED_PROPS = new Set([
 ]);
 /** Props written as DOM properties (the attribute only carries the default). */
 const BOOLEAN_DOM_PROPS = new Set(['checked', 'selected', 'indeterminate', 'muted']);
+/** Props the user changes by interacting: compared with the live element on every render. */
+const LIVE_PROPS = new Set(['checked', 'selected', 'indeterminate']);
 /** Attributes whose `false` must be written as the string "false". */
 const ENUMERATED_ATTRS = new Set(['draggable', 'spellcheck', 'contenteditable']);
 /** CSS properties whose numeric value is not a length (no `px` is appended). */
@@ -239,6 +262,12 @@ const ENTITIES = Object.freeze({
 const META = new WeakMap();
 /** Parsed `html` templates, keyed by the template strings object. @type {WeakMap<object, TemplateNode[]>} */
 const TEMPLATES = new WeakMap();
+/**
+ * Per render container, the element that had the focus when a render made it unfocusable (a button
+ * disabled while its action runs): it gets the focus back once it can take it again.
+ * @type {WeakMap<Node, Element>}
+ */
+const PARKED = new WeakMap();
 
 // ── small helpers ───────────────────────────────────────────────────────────────────────────────
 
@@ -309,21 +338,24 @@ function log(client, level, message, data) {
 }
 
 /**
- * Per-document bookkeeping shared by every copy of this script: the focus-trap stack and the id
- * slots of the live UIs (kept on the document under a symbol, so nothing is stored at module level).
+ * Per-document bookkeeping shared by every copy of this script: the focus-trap stack, the id slots
+ * of the live UIs and those UIs themselves (kept on the document under a symbol, so nothing is
+ * stored at module level).
  * @param {Document} doc
- * @returns {{ traps: Array<{ onKey: (e: any) => void, onFocus: (e: any) => void }>, ids: Set<number> }}
+ * @returns {{ traps: Array<{ onKey: (e: any) => void, onFocus: (e: any) => void }>, ids: Set<number>, uis: Set<any> }}
  */
 function docState(doc) {
   const host = /** @type {any} */ (doc);
   if (!host[DOC_STATE]) {
     Object.defineProperty(host, DOC_STATE, {
-      value: { traps: [], ids: new Set() },
+      value: { traps: [], ids: new Set(), uis: new Set() },
       configurable: true,
       enumerable: false,
     });
   }
-  return host[DOC_STATE];
+  const state = host[DOC_STATE];
+  if (!state.uis) state.uis = new Set(); // bookkeeping created by an older copy of this script
+  return state;
 }
 
 /**
@@ -460,8 +492,10 @@ function flattenChildren(input, out) {
 
 /**
  * Create a virtual node. `props` may be omitted (`h('p', 'text')`, `h('ul', items.map(...))`).
- * `tag` is an element name, `Fragment`, or a function component (called at once). Nothing touches
- * the DOM until `render`. Effects: none.
+ * `tag` is an element name, `Fragment`, or a function component (called at once; a `key` given to
+ * it becomes the key of the element it returns). The props object is kept as it is, not copied:
+ * build a new one for every render instead of mutating the last one, or the diff sees no change.
+ * Nothing touches the DOM until `render`. Effects: none.
  * @param {string|symbol|Component} tag
  * @param {Props|VChild|null} [props]
  * @param {...VChild} children
@@ -479,8 +513,14 @@ export function h(tag, props, ...children) {
 
   if (typeof tag === 'function') {
     const out = tag({ ...p, children: flat });
-    if (isVNode(out)) return out;
-    return makeVNode(Fragment, EMPTY_PROPS, flattenChildren(out, []), null);
+    if (!isVNode(out)) return makeVNode(Fragment, EMPTY_PROPS, flattenChildren(out, []), null);
+    // `h(Row, { key })`: the key names the element the component renders (a copy: the component
+    // may hand out one shared vnode), unless the component chose a key itself
+    const given = validKey(p.key);
+    if (given !== null && out.key === null && out.tag !== Fragment) {
+      return makeVNode(out.tag, out.props, out.children, given);
+    }
+    return out;
   }
   if (tag !== Fragment && (typeof tag !== 'string' || !TAG_RE.test(tag))) {
     throw invalid(
@@ -490,12 +530,17 @@ export function h(tag, props, ...children) {
     );
   }
   let key = null;
-  if (p !== EMPTY_PROPS && 'key' in p) {
+  if (p !== EMPTY_PROPS && hasOwn.call(p, 'key')) {
     const { key: k, ...rest } = p;
-    key = typeof k === 'string' || typeof k === 'number' ? k : null;
+    key = validKey(k);
     p = rest;
   }
   return makeVNode(tag, p, flat, key);
+}
+
+/** @param {unknown} k @returns {string|number|null} a usable sibling key, else `null` */
+function validKey(k) {
+  return typeof k === 'string' || (typeof k === 'number' && !Number.isNaN(k)) ? k : null;
 }
 
 /**
@@ -980,11 +1025,11 @@ function applyStyle(el, next, prev) {
   const before = isObject(prev) ? prev : EMPTY_PROPS;
   const after = isObject(next) ? next : EMPTY_PROPS;
   for (const key of Object.keys(before)) {
-    if (!(key in after)) style.removeProperty(cssName(key));
+    if (!hasOwn.call(after, key)) style.removeProperty(cssName(key));
   }
   for (const key of Object.keys(after)) {
     const value = after[key];
-    if (value === before[key]) continue;
+    if (hasOwn.call(before, key) && value === before[key]) continue;
     const name = cssName(key);
     if (value === null || value === undefined || value === false || value === '') {
       style.removeProperty(name);
@@ -1058,7 +1103,8 @@ function setProp(el, name, value, prev, svg) {
     setAttr(el, 'class', classNames(value) || null);
     return;
   }
-  if (name === 'style') {
+  if (lower === 'style') {
+    // whatever its case (`STYLE` from spread data), a style never becomes a `style` attribute
     applyStyle(el, value, prev);
     return;
   }
@@ -1066,7 +1112,7 @@ function setProp(el, name, value, prev, svg) {
     const before = isObject(prev) ? prev : EMPTY_PROPS;
     const after = isObject(value) ? value : EMPTY_PROPS;
     for (const key of Object.keys(before)) {
-      if (!(key in after)) setAttr(el, `data-${cssName(key)}`, null);
+      if (!hasOwn.call(after, key)) setAttr(el, `data-${cssName(key)}`, null);
     }
     for (const key of Object.keys(after)) {
       const v = after[key];
@@ -1079,7 +1125,7 @@ function setProp(el, name, value, prev, svg) {
   if (name === 'value' && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) {
     if (tag === 'SELECT') return; // applied after the options exist (applyValue)
     const text = value === null || value === undefined || value === false ? '' : String(value);
-    if (el.value !== text) {
+    if (el.value !== text && !sameNumber(el, text)) {
       try {
         el.value = text;
       } catch {
@@ -1093,18 +1139,27 @@ function setProp(el, name, value, prev, svg) {
     if (el[name] !== flag) el[name] = flag;
     return;
   }
-  if (!svg && (name === 'defaultValue' || name === 'defaultChecked') && name in el) {
+  if (
+    !svg &&
+    (name === 'defaultValue' || name === 'defaultChecked' || name === 'defaultSelected') &&
+    name in el
+  ) {
     // the initial value of an uncontrolled field: never touches what the user has typed since
     const initial =
-      name === 'defaultChecked'
-        ? value === true
-        : value === null || value === undefined
+      name === 'defaultValue'
+        ? value === null || value === undefined
           ? ''
-          : String(value);
+          : String(value)
+        : value === true;
     if (el[name] !== initial) el[name] = initial;
     return;
   }
   const attr = name === 'htmlFor' ? 'for' : name;
+  if (lower === 'attributename' && typeof value === 'string' && LINK_ATTR_RE.test(value.trim())) {
+    // an SVG animation that rewrites a link target would get around the URL allow-list
+    setAttr(el, attr, null);
+    return;
+  }
   if (URL_ATTRS.has(lower) || lower === 'srcset') {
     if (value === null || value === undefined || value === false) {
       setAttr(el, attr, null);
@@ -1133,22 +1188,39 @@ function setProp(el, name, value, prev, svg) {
 }
 
 /**
+ * `true` when a number field already shows the number `text` stands for, only written differently
+ * (`1.` or `1.0` while the state says `1`): rewriting it would take the characters the user is
+ * typing away.
+ * @param {any} el @param {string} text
+ * @returns {boolean}
+ */
+function sameNumber(el, text) {
+  if (el.type !== 'number' || text === '' || el.value === '') return false;
+  return Number(el.value) === Number(text);
+}
+
+/**
  * @param {Element} el @param {Props} prev @param {Props} next @param {boolean} svg
  */
 function applyProps(el, prev, next, svg) {
   for (const name of Object.keys(prev)) {
-    if (!(name in next)) setProp(el, name, undefined, prev[name], svg);
+    if (!hasOwn.call(next, name)) setProp(el, name, undefined, prev[name], svg);
   }
   for (const name of Object.keys(next)) {
     const value = next[name];
-    if (name !== 'value' && (value !== prev[name] || name === 'checked')) {
-      setProp(el, name, value, prev[name], svg);
+    const before = hasOwn.call(prev, name) ? prev[name] : undefined;
+    // `checked` and its like follow the user's clicks, so they are compared with the element
+    if (name !== 'value' && (value !== before || LIVE_PROPS.has(name))) {
+      setProp(el, name, value, before, svg);
     }
   }
   // last, once `type`, `min`, `max` and `step` are in place (they decide what a value may be),
   // and on every render: the live value may have moved away from the last rendered one
-  if ('value' in next) setProp(el, 'value', next.value, prev.value, svg);
-  if (next.target === '_blank' && (next.rel === null || next.rel === undefined)) {
+  if (hasOwn.call(next, 'value')) {
+    setProp(el, 'value', next.value, hasOwn.call(prev, 'value') ? prev.value : undefined, svg);
+  }
+  const blank = typeof next.target === 'string' && next.target.toLowerCase() === '_blank';
+  if (blank && (next.rel === null || next.rel === undefined)) {
     setAttr(el, 'rel', 'noopener noreferrer');
   }
 }
@@ -1158,7 +1230,7 @@ function applyProps(el, prev, next, svg) {
  * @param {any} el @param {Props} props
  */
 function applyValue(el, props) {
-  if (!('value' in props) || String(el.tagName).toUpperCase() !== 'SELECT') return;
+  if (!hasOwn.call(props, 'value') || String(el.tagName).toUpperCase() !== 'SELECT') return;
   const value = props.value;
   if (Array.isArray(value)) {
     const wanted = new Set(value.map(String));
@@ -1172,10 +1244,16 @@ function applyValue(el, props) {
   if (el.value !== text) el.value = text;
 }
 
-/** @param {string|VNode|Node} v @returns {ChildKey} */
+/**
+ * Sibling identity of a child: its key (a number and the same digits as a string are one key, as
+ * ids often arrive both ways), the DOM node itself, or none.
+ * @param {string|VNode|Node} v
+ * @returns {ChildKey}
+ */
 function keyOf(v) {
   if (typeof v === 'string') return null;
-  return isVNode(v) ? v.key : v;
+  if (!isVNode(v)) return v;
+  return typeof v.key === 'number' ? String(v.key) : v.key;
 }
 
 /**
@@ -1187,7 +1265,8 @@ function createNode(v, svg, doc) {
   if (!isVNode(v)) return v;
   const tag = /** @type {string} */ (v.tag);
   const lower = tag.toLowerCase();
-  if (BLOCKED_TAGS.has(lower)) {
+  // the local name decides what an element is: `svg:script` is a script
+  if (BLOCKED_TAGS.has(lower.slice(lower.lastIndexOf(':') + 1))) {
     throw invalid(
       `render: <${lower}> elements are never rendered by the UI layer`,
       'tag',
@@ -1396,12 +1475,26 @@ function move(parent, dom, anchor) {
 }
 
 /**
+ * The focused element as seen from `container`: inside a shadow tree the document only reports
+ * the shadow host, the shadow root knows the element itself.
+ * @param {Document} doc @param {any} container
+ * @returns {any}
+ */
+function activeElementFor(doc, container) {
+  const root = typeof container.getRootNode === 'function' ? container.getRootNode() : null;
+  if (root && root !== doc && root.nodeType === 11 && 'activeElement' in root) {
+    return root.activeElement;
+  }
+  return doc.activeElement;
+}
+
+/**
  * Remember the focused element inside `container` and its text selection.
  * @param {Document} doc @param {Node} container
  * @returns {{ el: any, start: number|null, end: number|null, direction: string|undefined }|null}
  */
 function captureFocus(doc, container) {
-  const el = /** @type {any} */ (doc.activeElement);
+  const el = activeElementFor(doc, container);
   if (!el || el === doc.body || el === container || !container.contains(el)) return null;
   let start = null;
   let end = null;
@@ -1419,17 +1512,44 @@ function captureFocus(doc, container) {
 }
 
 /**
+ * The element whose focus an earlier render of `container` had to give up, when it is still there
+ * and the focus went nowhere else in the meantime (the browser drops it to the page when the
+ * focused control is disabled; a user who moved on is left alone).
+ * @param {Document} doc @param {Node} container
+ * @returns {ReturnType<typeof captureFocus>}
+ */
+function parkedFocus(doc, container) {
+  const el = PARKED.get(container);
+  if (!el) return null;
+  const active = activeElementFor(doc, container);
+  const idle = !active || active === doc.body || active === doc.documentElement || active === el;
+  if (!idle || !container.contains(el)) {
+    PARKED.delete(container);
+    return null;
+  }
+  return { el, start: null, end: null, direction: undefined };
+}
+
+/**
  * Give the focus (and selection) back to an element that survived the render but lost them
- * because it was moved or its value was rewritten.
+ * because it was moved or its value was rewritten. When it cannot take the focus right now (the
+ * render disabled it), it is remembered for the render that makes it focusable again.
  * @param {Document} doc @param {Node} container @param {ReturnType<typeof captureFocus>} saved
  */
 function restoreFocus(doc, container, saved) {
-  if (!saved || !container.contains(saved.el)) return;
+  if (!saved || !container.contains(saved.el)) {
+    PARKED.delete(container);
+    return;
+  }
   const el = saved.el;
-  if (doc.activeElement !== el && typeof el.focus === 'function') {
+  const unfocusable =
+    el.disabled === true || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (unfocusable) PARKED.set(container, el);
+  else PARKED.delete(container);
+  if (activeElementFor(doc, container) !== el && typeof el.focus === 'function') {
     el.focus({ preventScroll: true });
   }
-  if (saved.start === null || doc.activeElement !== el) return;
+  if (saved.start === null || activeElementFor(doc, container) !== el) return;
   try {
     if (el.selectionStart !== saved.start || el.selectionEnd !== saved.end) {
       const max = typeof el.value === 'string' ? el.value.length : 0;
@@ -1449,7 +1569,9 @@ function restoreFocus(doc, container, saved) {
  * the content of `container`, diffing against what the previous `render` call put there: elements
  * are reused by `key` (or by position and tag), their props, listeners and children are patched
  * and only what changed is touched, so the focused element, its selection, form values and scroll
- * positions survive. Children of `container` that were not rendered by this function are left in
+ * positions survive; a focused control that a render disables (a button while its action runs)
+ * gets the focus back from the render that enables it again, unless the user moved on meanwhile.
+ * Children of `container` that were not rendered by this function are left in
  * place (new content is appended after them on the first render). `render(container, null)`
  * removes everything it rendered and releases listeners and refs. Effects: dom.
  * @param {Element|DocumentFragment} container
@@ -1466,7 +1588,7 @@ export function render(container, vnode) {
   const svg =
     /** @type {any} */ (container).namespaceURI === SVG_NS &&
     String(/** @type {any} */ (container).localName).toLowerCase() !== 'foreignobject';
-  const saved = captureFocus(doc, container);
+  const saved = captureFocus(doc, container) || parkedFocus(doc, container);
   reconcile(container, flattenChildren(vnode, []), svg, doc);
   restoreFocus(doc, container, saved);
 }
@@ -1535,22 +1657,58 @@ function storeOf(source) {
  */
 
 /**
+ * The one live ui of the document, for the short form of `bind`.
+ * @returns {UI}
+ * @throws {ConfigError} when the document has no live ui, or more than one
+ */
+function soleUi() {
+  const doc = globalDocument();
+  const live = doc ? Array.from(docState(doc).uis) : [];
+  if (live.length === 1) return live[0];
+  throw new ConfigError(
+    live.length === 0
+      ? 'bind(selector, renderFn): no ui to bind to; create one with createUI, or pass a store, a client or a ui first'
+      : 'bind(selector, renderFn): several uis are live; use ui.bind, or pass a store, a client or a ui first',
+    { details: { path: 'source', live: live.length } }
+  );
+}
+
+/**
  * Re-run `renderFn(value, previous)` whenever the value `selector(state)` picks from the store
- * changes. Runs are batched (several store commits in one tick produce one run with the latest
- * value), nothing runs when the selected value is equal to the previous one, and nothing ever runs
+ * changes. Two call forms:
+ *
+ * - `bind(selector, renderFn, options?)` (the form of docs/api/10-ui.md) binds to the store of the
+ *   document's ui and ends with it; it needs exactly one live ui in the document.
+ * - `bind(source, selector, renderFn, options?)` names the store, client or ui itself: use it with
+ *   several uis, without a DOM, or for a store of your own. `ui.bind(selector, renderFn, options?)`
+ *   is the same bound to that ui (and ends with `ui.destroy()`).
+ *
+ * Runs are batched (several store commits in one tick produce one run with the latest value),
+ * nothing runs when the selected value is equal to the one last rendered, and nothing ever runs
  * after the returned `off()`. With `options.container` the returned virtual node is rendered into
  * it (and removed again by `off()`). A selector that throws (for instance because an optional
- * module registered no slice) selects `undefined`. `ui.bind(selector, renderFn, options)` is the
- * same bound to the ui's client. Effects: dom (with `container`) · store subscription.
+ * module registered no slice) selects `undefined`. Effects: dom (with `container`) · store
+ * subscription.
  * @template T
- * @param {object} source  A store, a client or a `UI`.
- * @param {(state: Record<string, any>) => T} selector
- * @param {(value: T, previous: T|undefined) => VChild|void} renderFn
+ * @param {object|((state: Record<string, any>) => T)} source  A store, a client or a `UI`; or the
+ *   selector, in the short form (every following argument then moves up one place).
+ * @param {((state: Record<string, any>) => T)|((value: T, previous: T|undefined) => VChild|void)} selector
+ * @param {((value: T, previous: T|undefined) => VChild|void)|BindOptions} [renderFn]
  * @param {BindOptions} [options]
  * @returns {() => void} off (idempotent)
- * @throws {ConfigError} when `source` has no store or an argument is not a function
+ * @throws {ConfigError} when there is no store to bind to or an argument is not a function
  */
 export function bind(source, selector, renderFn, options = {}) {
+  if (
+    typeof source === 'function' &&
+    typeof (/** @type {any} */ (source).subscribe) !== 'function'
+  ) {
+    return soleUi().bind(
+      /** @type {any} */ (source),
+      /** @type {any} */ (selector),
+      /** @type {any} */ (renderFn)
+    );
+  }
   const store = storeOf(source);
   if (typeof selector !== 'function' || typeof renderFn !== 'function') {
     throw new ConfigError('bind: selector and renderFn must be functions', {
@@ -1572,19 +1730,23 @@ export function bind(source, selector, renderFn, options = {}) {
 
   let stopped = false;
   let scheduled = false;
+  let ran = false;
   /** @type {number|null} */
   let frame = null;
   let value = pick(store.getState());
-  /** @type {T|undefined} */
+  /** @type {any} */
   let rendered;
 
   const run = () => {
     scheduled = false;
     frame = null;
     if (stopped) return;
+    // the value may have gone there and back again since the run was scheduled
+    if (ran && equality(value, rendered)) return;
     const previous = rendered;
     rendered = value;
-    const out = renderFn(/** @type {T} */ (value), previous);
+    ran = true;
+    const out = /** @type {Function} */ (renderFn)(value, previous);
     if (container && !stopped) render(container, /** @type {VChild} */ (out));
   };
   const schedule = () => {
@@ -1712,7 +1874,7 @@ const TABBABLE_SELECTOR = [
 
 /**
  * `true` when `el` or one of its ancestors up to `root` is hidden (`hidden`, `inert`,
- * `display: none`, `visibility: hidden`).
+ * `display: none`, `visibility: hidden`, or the content of a closed `<details>`).
  * @param {any} el @param {Element} root
  * @returns {boolean}
  */
@@ -1720,6 +1882,12 @@ function isHidden(el, root) {
   const view = el.ownerDocument && el.ownerDocument.defaultView;
   for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
     if (node.hasAttribute('hidden') || node.hasAttribute('inert')) return true;
+    const parent = node.parentElement;
+    if (parent && node !== root && parent.localName === 'details' && !parent.hasAttribute('open')) {
+      // only the first <summary> of a closed <details> is shown
+      const summary = Array.from(parent.children).find((c) => c.localName === 'summary');
+      if (node !== summary) return true;
+    }
     if (view && typeof view.getComputedStyle === 'function') {
       const style = view.getComputedStyle(node);
       if (style && style.display === 'none') return true;
@@ -1739,7 +1907,8 @@ function isHidden(el, root) {
 /**
  * The elements inside `root` a user can reach with the Tab key, in document order: links, buttons,
  * form controls, `[tabindex]` ≥ 0 and editable content, minus everything disabled (also through a
- * disabled `fieldset`), `type="hidden"`, `tabindex="-1"`, `hidden`, `inert` or not displayed.
+ * disabled `fieldset`), `type="hidden"`, `tabindex="-1"`, `hidden`, `inert`, not displayed or
+ * folded away in a closed `<details>`.
  * Effects: none.
  * @param {Element} root
  * @returns {HTMLElement[]}
@@ -1964,9 +2133,10 @@ export function portal(node, target) {
  * @property {(m: Money|null|undefined, options?: { display?: 'symbol'|'code'|'narrow', fraction?: 'auto'|number, signDisplay?: string, locale?: string }) => string} money
  *   `{ amount, currency }` → `₹1,234.50`. `display` defaults to the ui's `currencyDisplay`.
  * @property {(dt: string|Date|number|null|undefined, options?: { hour12?: boolean, tz?: 'airport'|'local'|string, locale?: string }) => string} time
- *   Time of day. An ISO timestamp with an offset is shown as the wall clock at that offset
+ *   Time of day. An ISO string is shown as the wall clock it spells out, whatever its offset
  *   (the airport's local time), never converted to the viewer's zone; pass `tz: 'local'` only
- *   for instants that are not airport times (expiry, "booked at").
+ *   for instants that are not airport times (expiry, "booked at"). A `Date` or a timestamp is an
+ *   instant without a wall clock of its own and is always shown in the viewer's zone.
  * @property {(d: string|Date|number|null|undefined, options?: { style?: 'short'|'medium'|'long'|'weekday', locale?: string }) => string} date
  *   Calendar date, `style` defaulting to the ui's `dateFormat`. Reads the date as written (no zone shift).
  * @property {(dt: string|Date|number|null|undefined, options?: { style?: 'short'|'medium'|'long'|'weekday', hour12?: boolean, tz?: 'airport'|'local'|string, locale?: string }) => string} dateTime
@@ -2191,8 +2361,9 @@ const DIRECTIONAL_ICONS = new Set(['chevron-left', 'chevron-right', 'arrow-left'
  * @property {string} [classPrefix='wf']  Prefix of every class the UI writes (`wf-search-form`).
  *   The shipped stylesheet is written for `wf`; another prefix means the host styles everything.
  * @property {boolean} [injectStyles=true]  When `true` and `cssText` (or `stylesHref`) is given, add
- *   the stylesheet to the document once. With `false`, or without either, nothing is injected and
- *   the DOM stays fully functional (the host links `@wayfarer/sdk/styles.css` or styles it itself).
+ *   the stylesheet to the document once, as the first child of `<head>` so that the host's own
+ *   stylesheets override it. With `false`, or without either, nothing is injected and the DOM
+ *   stays fully functional (the host links `@wayfarer/sdk/styles.css` or styles it itself).
  * @property {string} [cssText]  Stylesheet text injected as one `<style data-wf-styles>`.
  * @property {string} [stylesHref]  Stylesheet URL injected as one `<link data-wf-styles>` (used
  *   when `cssText` is absent).
@@ -2210,8 +2381,11 @@ const DIRECTIONAL_ICONS = new Set(['chevron-left', 'chevron-right', 'arrow-left'
  *   every builder and `ui.mount`.
  * @property {HTMLElement} [portal]  Container overlays are appended to; default: a lazily created
  *   `<div data-wf-portal>` at the end of `<body>`.
- * @property {Element|string} [root]  An element (or selector) wrapping the host's whole flights UI:
- *   it gets the root class, theme, density and direction like every builder root.
+ * @property {Element|string} [root]  An element (or selector) of the host that wraps its whole
+ *   flights UI. It gets the scope class (`wf-scope`), theme, density, direction and tokens, so the
+ *   host's own markup inside can use the `--wf-*` tokens; unlike a builder root (`wf-root`) it
+ *   gets none of the stylesheet's element rules, so the host's headings, lists and links inside it
+ *   stay as they are.
  */
 
 /**
@@ -2230,8 +2404,11 @@ const DIRECTIONAL_ICONS = new Set(['chevron-left', 'chevron-right', 'arrow-left'
  *   string), else the English default registered with `addMessages`, else `opts.default`, else
  *   the key. ICU-lite syntax (`{name}`, plurals, select) as in `client.i18n.t`. Never throws.
  * @property {(map: Record<string, any>) => void} addMessages  Register default English strings.
- *   `map` is flat (`{ 'ui.searchForm.submit': 'Search flights' }`) or nested; registering the same
- *   object again is a no-op, so every builder may call it first thing. Effects: none.
+ *   `map` is flat (`{ 'components.searchForm.submit': 'Search flights' }`) or nested; registering
+ *   the same object again is a no-op, so every builder may call it first thing. Throws
+ *   `ConfigError` (and registers nothing) when a key would sit under, or on top of, another
+ *   message (`ui.filters.title` under the built-in `ui.filters`): a nested translation bundle
+ *   could not hold both. Effects: none.
  * @property {() => Record<string, string>} messages  Every registered default, flat (for translators).
  * @property {Formatters} fmt  `formatters(ui)`.
  * @property {(block: string, element?: string|null|Record<string, unknown>|unknown[], modifiers?: string|unknown[]|Record<string, unknown>) => string} cls
@@ -2245,7 +2422,8 @@ const DIRECTIONAL_ICONS = new Set(['chevron-left', 'chevron-right', 'arrow-left'
  *   returns the same id on every render.
  * @property {(name: string, props?: { label?: string, size?: number|string, class?: unknown }) => VChild} icon
  *   Inline SVG icon as a virtual node; decorative (`aria-hidden`) unless `label` is given
- *   (`role="img"` + `aria-label`). Unknown names render an empty icon. Built-in names: close,
+ *   (`role="img"` + `aria-label`). `size` becomes its `width` / `height` (a number is pixels;
+ *   default `1.25em`). Unknown names render an empty icon. Built-in names: close,
  *   check, plus, minus, chevron-down|up|left|right, arrow-left|right, swap, search, calendar, clock,
  *   user, plane, bag, seat, meal, filter, sort, edit, trash, download, share, external, copy,
  *   refresh, lock, shield, card, wallet, ticket, tag, bell, star, heart, phone, mail, globe,
@@ -2265,7 +2443,7 @@ const DIRECTIONAL_ICONS = new Set(['chevron-left', 'chevron-right', 'arrow-left'
  *   `available('alerts')`, `available('search.calendar')`; `available('payments')` is `false` for
  *   the null payments port. Builders use it to render `ui.unavailable()` instead of throwing.
  * @property {(feature?: string) => VChild} unavailable  The shared "not available" notice (partial
- *   `unavailable`, message `ui.core.unavailable`).
+ *   `unavailable`, message `components.core.unavailable`).
  * @property {(theme: string|Record<string, string|number|null>|null) => void} setTheme
  *   A string names the colour scheme written to `data-wf-theme` on every root (`'light'`, `'dark'`,
  *   `'auto'` to follow the system, or a custom name the host's stylesheet keys on). An object sets
@@ -2273,9 +2451,13 @@ const DIRECTIONAL_ICONS = new Set(['chevron-left', 'chevron-right', 'arrow-left'
  *   (`'color-primary'`, `colorPrimary`, `'--wf-color-primary'`); `null` / `''` removes a token and
  *   the key `scheme` sets the colour scheme. `null` clears everything. Effects: dom.
  * @property {(dir: 'ltr'|'rtl'|'auto') => void} setDirection  Write `dir` on every root; `'auto'`
- *   (default) follows the locale: `dir="rtl"` for right-to-left languages, no attribute otherwise.
+ *   (default) follows the locale: `dir="rtl"` for right-to-left languages, no attribute otherwise
+ *   (the roots then take the direction of the page around them).
  * @property {(density: 'comfortable'|'compact') => void} setDensity  `data-wf-density` on every root.
- * @property {() => 'ltr'|'rtl'} direction  The direction in effect (for arrow-key handling).
+ * @property {(el?: Element|null) => 'ltr'|'rtl'} direction  The direction in effect (for arrow-key
+ *   handling): the one set with `setDirection`, else `'rtl'` for a right-to-left locale, else the
+ *   direction the page gives `el` through a `dir` attribute on it or an ancestor (default: the
+ *   host wrapper, else `<html>`). Pass the builder's element when it may sit in a region of its own.
  * @property {() => 'comfortable'|'compact'} density
  * @property {() => boolean} reducedMotion  Whether the user asked for reduced motion: check it
  *   before any motion driven from script (smooth scrolling, auto-advancing content); CSS
@@ -2294,24 +2476,35 @@ const DIRECTIONAL_ICONS = new Set(['chevron-left', 'chevron-right', 'arrow-left'
  *   passes to `createBuilder` as its container.
  * @property {(message: string, politeness?: 'polite'|'assertive') => void} announce  As `announce`.
  * @property {<T>(selector: (state: Record<string, any>) => T, renderFn: (value: T, previous: T|undefined) => VChild|void, options?: BindOptions) => () => void} bind
- *   `bind` on this ui's store; the subscription also ends with `ui.destroy()`.
+ *   `bind` on this ui's store; the subscription also ends with `ui.destroy()`. Throws
+ *   `ConfigError` on a destroyed ui.
  * @property {(disposable: (() => void)|{ destroy: () => void }) => () => void} adopt  Tie something
  *   to the ui's lifetime: it is destroyed (or called) by `unmountAll()` / `destroy()`. Returns
  *   `release`. `createBuilder` adopts every handle; hand-written components must do the same.
- * @property {(el: Element) => () => void} adoptRoot  Make `el` a themed root (root class, theme,
- *   density, direction, tokens; kept up to date). Returns `release`, which undoes it.
+ * @property {(el: Element) => () => void} adoptRoot  Make `el` a themed root of SDK markup (root
+ *   class, theme, density, direction, tokens; kept up to date). Returns `release`, which undoes it.
  * @property {(fn: (reason: 'locale'|'messages'|'prefs'|'templates'|'icons') => void) => () => void} onRefresh
  *   Called when something every view depends on changed. `createBuilder` re-renders on it.
  * @property {RendererFn} draw  Render through the configured renderer (`options.renderer` or `render`).
  */
 
-/** Default English strings of this script (i18n key rule: `ui.<script>.<key>`). */
+/**
+ * Default English strings of this script. Key rule of the UI layer: `components.<script>.<key>`, a
+ * namespace of its own, because the client's built-in `ui.*` vocabulary has plain strings at
+ * `ui.filters`, `ui.results`, … that no script namespace could sit under.
+ */
 const CORE_MESSAGES = Object.freeze({
-  'ui.core.unavailable': 'This feature is not available right now.',
+  'components.core.unavailable': 'This feature is not available right now.',
 });
 
-/** Initial value of the `ui` store slice (docs/README.md §5, "UI layer only"). */
-const UI_SLICE = Object.freeze({ busy: {}, toasts: [], dialogs: [], forms: {} });
+/**
+ * Initial value of the `ui` store slice (docs/README.md §5, "UI layer only"): a fresh object for
+ * every client, so two clients never share the nested containers.
+ * @returns {{ busy: Record<string, any>, toasts: any[], dialogs: any[], forms: Record<string, any> }}
+ */
+function uiSlice() {
+  return { busy: {}, toasts: [], dialogs: [], forms: {} };
+}
 
 /**
  * Flatten a nested message tree into dotted keys.
@@ -2369,8 +2562,10 @@ function tokenName(key) {
  * Create the ui every builder is bound to (docs/api/10-ui.md §1). It wires `client.i18n` (plus
  * the English defaults UI scripts register), the formatters, BEM classes, icons, templates and
  * components, applies theme / direction / density to every root element, optionally injects the
- * stylesheet (once per document, with the CSP nonce) and tracks everything it creates so that
- * `ui.destroy()` leaves nothing behind. It registers the `ui` store slice
+ * stylesheet (once per document, with the CSP nonce; the text comes in as `options.cssText`, or a
+ * URL as `options.stylesHref`: the `@wayfarer/sdk/ui` entry supplies it, this script ships none)
+ * and tracks everything it creates so that `ui.destroy()` leaves nothing behind. It registers the
+ * `ui` store slice
  * (`{ busy, toasts, dialogs, forms }`) when the store has none, and re-renders every builder when
  * the locale, a message bundle or `prefs` change. Works without a DOM (headless builders only).
  * Effects: dom (`<style>` / `<link>`, root attributes) · state `ui` (initial) · store, i18n and
@@ -2425,7 +2620,9 @@ export function createUI(client, options = {}) {
 
   const doc = globalDocument();
   const rootClass = `${prefix}-root`;
+  const scopeClass = `${prefix}-scope`;
   let destroyed = false;
+  let closing = false;
   let seq = 0;
 
   /** Index of this ui among the live ones of the document: keeps generated ids unique. */
@@ -2439,6 +2636,8 @@ export function createUI(client, options = {}) {
 
   /** @type {Map<string, string>} default English messages, by dotted key */
   const defaults = new Map();
+  /** @type {Set<string>} every proper prefix of a default key (`a`, `a.b` for `a.b.c`) */
+  const branches = new Set();
   const registeredMaps = new WeakSet();
   /** @type {import('../utils/i18n.js').I18n|null} renders the defaults (ICU-lite) without touching the client's bundles */
   let own = null;
@@ -2450,7 +2649,12 @@ export function createUI(client, options = {}) {
   const components = new Map();
   /** @type {Set<(() => void)|{ destroy: () => void }>} */
   const disposables = new Set();
-  /** @type {Map<Element, { count: number, addedClass: boolean, attrs: Map<string, string|null>, tokens: Set<string> }>} */
+  /**
+   * Every element this ui themes. `full` counts the adoptions as a root of SDK markup; an element
+   * adopted only as the host's wrapper (`options.root`) carries the scope class instead of the
+   * root class, so the stylesheet gives it tokens but none of its element rules.
+   * @type {Map<Element, { count: number, full: number, hadRoot: boolean, hadScope: boolean, hadClass: boolean, hadStyle: boolean, attrs: Map<string, string|null>, tokens: Set<string> }>}
+   */
   const roots = new Map();
   /** @type {Map<Element|DocumentFragment, () => void>} mounted container → release of its root */
   const mounts = new Map();
@@ -2469,6 +2673,8 @@ export function createUI(client, options = {}) {
   let density = 'comfortable';
   /** @type {'ltr'|'rtl'|null} */
   let explicitDir = null;
+  /** @type {Element|null} the host's wrapper element (`options.root`) */
+  let wrapperEl = null;
   /** @type {HTMLElement|null} */
   let portalEl = null;
   let portalOwned = false;
@@ -2516,18 +2722,50 @@ export function createUI(client, options = {}) {
       });
     }
     if (destroyed || registeredMaps.has(map)) return;
-    registeredMaps.add(map);
     /** @type {Map<string, string>} */
     const flat = new Map();
     flattenMessages(map, '', flat);
+    for (const key of flat.keys()) {
+      const clash = messageClash(key, flat);
+      if (clash) {
+        throw new ConfigError(
+          `ui.addMessages: '${key}' and the message '${clash}' cannot both exist (one is a string where the other needs a group); UI scripts keep their strings under components.<script>.<key>`,
+          { details: { path: key, clash } }
+        );
+      }
+    }
+    registeredMaps.add(map);
     if (flat.size === 0) return;
     /** @type {Record<string, string>} */
     const bundle = {};
     for (const [key, value] of flat) {
       defaults.set(key, value);
       bundle[key] = value;
+      const segments = key.split('.');
+      for (let i = 1; i < segments.length; i++) branches.add(segments.slice(0, i).join('.'));
     }
     ownI18n().addMessages('en', bundle);
+  }
+
+  /**
+   * The message a new default key cannot live next to, if any: a string where the key needs a
+   * group (`ui.filters` for `ui.filters.title`; among the client's messages, the registered
+   * defaults or the same map), or a group where the key is a string.
+   * @param {string} key @param {Map<string, string>} incoming
+   * @returns {string|null}
+   */
+  function messageClash(key, incoming) {
+    const segments = key.split('.');
+    for (let i = 1; i < segments.length; i++) {
+      const above = segments.slice(0, i).join('.');
+      if (defaults.has(above) || incoming.has(above)) return above;
+      try {
+        if (c.i18n.hasKey(above)) return above;
+      } catch {
+        // a key the client's i18n rejects is not a message of it
+      }
+    }
+    return branches.has(key) ? `${key}.*` : null;
   }
 
   /** @type {UI['t']} */
@@ -2574,6 +2812,29 @@ export function createUI(client, options = {}) {
   }
 
   /**
+   * The direction the page gives `el` (default: the host wrapper, else the document element): the
+   * nearest `dir="rtl"` / `dir="ltr"` on it or an ancestor. This is what the stylesheet sees when
+   * the ui writes no `dir` of its own, so script (arrow keys) and style agree.
+   * @param {unknown} el
+   * @returns {'ltr'|'rtl'}
+   */
+  function inheritedDir(el) {
+    /** @type {any} */
+    let node = isElement(el) ? el : wrapperEl || (doc ? doc.documentElement : null);
+    for (; node && node.nodeType === 1; node = node.parentElement) {
+      const value = String(node.getAttribute('dir') || '').toLowerCase();
+      if (value === 'rtl' || value === 'ltr') return value;
+    }
+    return 'ltr';
+  }
+
+  /** @type {UI['direction']} */
+  function direction(el) {
+    if (explicitDir) return explicitDir;
+    return localeDir() === 'rtl' ? 'rtl' : inheritedDir(el);
+  }
+
+  /**
    * Write an attribute this ui owns on a root, remembering what was there before.
    * @param {Element} el @param {Map<string, string|null>} saved @param {string} name @param {string|null} value
    */
@@ -2615,45 +2876,82 @@ export function createUI(client, options = {}) {
     for (const el of roots.keys()) paintRoot(el);
   }
 
-  /** @type {UI['adoptRoot']} */
-  function adoptRoot(el) {
+  /**
+   * Give a themed element the class its adoptions call for: the root class while at least one of
+   * them is a root of SDK markup, else the scope class of a host wrapper. A class the host had put
+   * there itself is never taken away.
+   * @param {Element} el
+   */
+  function classRoot(el) {
+    const record = roots.get(el);
+    if (!record) return;
+    const full = record.full > 0;
+    if (full || record.hadRoot) el.classList.add(rootClass);
+    else el.classList.remove(rootClass);
+    if (!full || record.hadScope) el.classList.add(scopeClass);
+    else el.classList.remove(scopeClass);
+  }
+
+  /**
+   * @param {Element} el @param {boolean} wrapper  `true` for the host's own wrapper element.
+   * @returns {() => void} release (idempotent)
+   */
+  function themeRoot(el, wrapper) {
     if (destroyed || !isElement(el)) return noop;
     let record = roots.get(el);
-    if (record) {
-      record.count += 1;
-    } else {
+    if (!record) {
       record = {
-        count: 1,
-        addedClass: !el.classList.contains(rootClass),
+        count: 0,
+        full: 0,
+        hadRoot: el.classList.contains(rootClass),
+        hadScope: el.classList.contains(scopeClass),
+        hadClass: el.hasAttribute('class'),
+        hadStyle: el.hasAttribute('style'),
         attrs: new Map(),
         tokens: new Set(),
       };
       roots.set(el, record);
-      if (record.addedClass) el.classList.add(rootClass);
-      paintRoot(el);
     }
+    record.count += 1;
+    if (!wrapper) record.full += 1;
+    classRoot(el);
+    if (record.count === 1) paintRoot(el);
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      releaseRoot(el);
+      releaseRoot(el, wrapper);
     };
   }
 
-  /** @param {Element} el @param {boolean} [force] */
-  function releaseRoot(el, force) {
+  /** @type {UI['adoptRoot']} */
+  function adoptRoot(el) {
+    return themeRoot(el, false);
+  }
+
+  /** @param {Element} el @param {boolean} wrapper @param {boolean} [force] */
+  function releaseRoot(el, wrapper, force) {
     const record = roots.get(el);
     if (!record) return;
     record.count -= 1;
-    if (record.count > 0 && !force) return;
+    if (!wrapper) record.full -= 1;
+    if (record.count > 0 && !force) {
+      classRoot(el);
+      return;
+    }
     roots.delete(el);
-    if (record.addedClass) el.classList.remove(rootClass);
+    if (!record.hadRoot) el.classList.remove(rootClass);
+    if (!record.hadScope) el.classList.remove(scopeClass);
+    if (!record.hadClass && el.getAttribute('class') === '') el.removeAttribute('class');
     for (const [name, before] of record.attrs) {
       if (before === null) el.removeAttribute(name);
       else el.setAttribute(name, before);
     }
     const style = /** @type {any} */ (el).style;
-    if (style) for (const name of record.tokens) style.removeProperty(name);
+    if (style) {
+      for (const name of record.tokens) style.removeProperty(name);
+      if (!record.hadStyle && el.getAttribute('style') === '') el.removeAttribute('style');
+    }
   }
 
   /** @type {UI['setTheme']} */
@@ -2799,7 +3097,7 @@ export function createUI(client, options = {}) {
     if (isVNode(def)) return def;
     const paths = typeof def === 'string' ? [def] : Array.isArray(def) ? def : [];
     const label = typeof p.label === 'string' && p.label ? p.label : null;
-    const size = typeof p.size === 'number' || typeof p.size === 'string' ? p.size : '1em';
+    const size = typeof p.size === 'number' || typeof p.size === 'string' ? p.size : '1.25em';
     return h(
       'svg',
       {
@@ -2857,7 +3155,9 @@ export function createUI(client, options = {}) {
     /** @type {any} */
     let node = c;
     for (const segment of segments) {
-      if (UNSAFE_KEYS.has(segment) || node === null || node === undefined) return false;
+      // what every object inherits (`toString`, `constructor`, …) is not something the client offers
+      if (UNSAFE_KEYS.has(segment) || segment in Object.prototype) return false;
+      if (node === null || node === undefined) return false;
       if (typeof node !== 'object' && typeof node !== 'function') return false;
       node = node[segment];
     }
@@ -2867,7 +3167,7 @@ export function createUI(client, options = {}) {
   /** @type {UI['unavailable']} */
   function unavailable(feature) {
     return template('unavailable', { feature: feature || null }, () =>
-      h('div', { class: cls('unavailable'), role: 'note' }, t('ui.core.unavailable'))
+      h('div', { class: cls('unavailable'), role: 'note' }, t('components.core.unavailable'))
     );
   }
 
@@ -3020,7 +3320,9 @@ export function createUI(client, options = {}) {
       el.setAttribute('rel', 'stylesheet');
       el.setAttribute('href', /** @type {string} */ (href));
     }
-    (doc.head || doc.documentElement).appendChild(el);
+    // first in <head>: the host's own stylesheets come later and win every tie
+    const parent = doc.head || doc.documentElement;
+    parent.insertBefore(el, parent.firstChild);
     styleEl = el;
   }
 
@@ -3037,7 +3339,9 @@ export function createUI(client, options = {}) {
 
   /** @type {UI['destroy']} */
   function destroy() {
-    if (destroyed) return;
+    // `closing`: a handle torn down by unmountAll() may call ui.destroy() again
+    if (destroyed || closing) return;
+    closing = true;
     unmountAll();
     destroyed = true;
     while (offs.length) safely(/** @type {() => void} */ (offs.pop()));
@@ -3054,11 +3358,12 @@ export function createUI(client, options = {}) {
     }
     portalNodes.clear();
     portalEl = null;
-    for (const el of Array.from(roots.keys())) releaseRoot(el, true);
+    for (const el of Array.from(roots.keys())) releaseRoot(el, true, true);
     removeStyles();
     if (doc) {
       const taken = docState(doc).ids;
       taken.delete(slot);
+      docState(doc).uis.delete(ui);
       if (taken.size === 0) {
         for (const region of Array.from(doc.querySelectorAll('[data-wf-live]'))) {
           if (region.parentNode) region.parentNode.removeChild(region);
@@ -3115,7 +3420,7 @@ export function createUI(client, options = {}) {
     setTheme,
     setDirection,
     setDensity,
-    direction: () => explicitDir || localeDir(),
+    direction,
     density: () => density,
     reducedMotion: () => {
       try {
@@ -3150,12 +3455,13 @@ export function createUI(client, options = {}) {
   });
   const reserved = new Set(Object.keys(ui));
   /** @type {any} */ (ui).fmt = formatters(ui);
+  if (doc) docState(doc).uis.add(ui);
 
   // ── wiring ──
 
   try {
     if (typeof c.store.registerSlice === 'function' && typeof c.store.hasSlice === 'function') {
-      if (!c.store.hasSlice('ui')) c.store.registerSlice('ui', { initial: UI_SLICE });
+      if (!c.store.hasSlice('ui')) c.store.registerSlice('ui', { initial: uiSlice() });
     }
     addMessages(CORE_MESSAGES);
     if (o.messages) addMessages(o.messages);
@@ -3174,7 +3480,8 @@ export function createUI(client, options = {}) {
     if (o.root !== undefined && o.root !== null) {
       const rootEl = resolveContainer(o.root, doc || undefined);
       if (isElement(rootEl)) {
-        adoptRoot(rootEl);
+        themeRoot(rootEl, true);
+        wrapperEl = rootEl;
         /** @type {any} */ (ui).options = Object.freeze({ ...ui.options, root: rootEl });
       }
     }
@@ -3220,8 +3527,10 @@ export function createUI(client, options = {}) {
  * @property {ValidationIssue[]} issues  Field issues of a `ValidationError` (else empty).
  * @property {boolean} retryable  `SdkError.retryable`.
  * @property {string} [action]  Suggested next step from `toUserMessage`, when it has one.
- * @property {string|null} source  Name of the action (or `'view'`, `'watch'`, `'listen'`,
- *   `'timer'`, `'update'`) that failed; `null` when set through `setError`.
+ * @property {string|null} source  Name of the action (or `'view'`, `'afterRender'`, `'watch'`,
+ *   `'listen'`, `'timer'`, `'update'`, `'refresh'`, `'setValue'`, `'focus'`) that failed; `null`
+ *   when set through `setError`. An error of the view or of `afterRender` clears itself as soon as
+ *   that step works again; an action's error clears when the action runs again.
  * @property {SdkError|null} error  The normalised error, `null` for a plain string.
  */
 
@@ -3268,18 +3577,23 @@ export function createUI(client, options = {}) {
  *   `undefined`); calls after `destroy()` do nothing. Exposed as `handle.actions` and, when the
  *   name is free, as `handle.<name>`. Once `setup` has returned, the functions of this very
  *   object are replaced by their guarded versions (called with the object as `this`), so
- *   `actions.save` is guarded wherever the builder refers to it; an action that needs another
- *   one's error should share a plain helper function instead of calling the action.
+ *   `actions.save` is guarded wherever the builder refers to it afterwards; an action that needs
+ *   another one's error should share a plain helper function instead of calling the action.
+ *   Inside `setup` itself they are still the plain functions: what `setup` starts (a first load)
+ *   is guarded there with `ctx.action(fn, 'load')`, and may be returned as an action too.
  * @property {() => any} [getValue]  Value of a form-like builder.
  * @property {(value: any) => void} [setValue]
  * @property {() => ValidationResult} [validate]  Validate and show field errors.
- * @property {() => void} [focus]  Focus the builder's first field (default: first tabbable element).
+ * @property {() => void} [focus]  Focus the builder's first field (default: first tabbable
+ *   element). Never called for a headless builder.
  * @property {(next: Readonly<Record<string, any>>, prev: Readonly<Record<string, any>>) => void} [onUpdate]
  *   Called by `handle.update(options)` before the re-render, to move option changes into state.
  * @property {(reason: 'locale'|'messages'|'prefs'|'templates'|'icons') => void} [onRefresh]  Called
  *   before the re-render the ui triggers when locale, messages, prefs, templates or icons change.
  * @property {(el: HTMLElement, state: BuilderState) => void} [afterRender]  Called after every DOM
- *   render: the place for computed geometry (measuring, positioning a thumb, virtual lists).
+ *   render that drew the view: the place for computed geometry (measuring, positioning a thumb,
+ *   virtual lists). Read and write the DOM here, not the state: a failure is shown as the error
+ *   state (source `'afterRender'`) and cleared by the next run that succeeds.
  * @property {Record<string, any>} [methods]  Extra members copied onto the handle as they are
  *   (`open`, `close`, …); they cannot replace a member of the contract.
  */
@@ -3324,7 +3638,8 @@ export function createUI(client, options = {}) {
  *   autosave). Built on `timers`: a pending call is dropped by `destroy()`, a failing one becomes
  *   the error state. `cancel()` drops the pending call, `flush()` runs it now.
  * @property {<T>(child: T) => T} track  Tie a nested builder's handle (or any `{ destroy }` /
- *   function) to this builder: it is destroyed first when this one is.
+ *   function) to this builder: it is destroyed first when this one is. A handle that is destroyed
+ *   on its own is dropped from the list.
  * @property {(child: unknown) => void} untrack
  * @property {() => DocumentFragment|null} childContainer  The container to create a nested builder
  *   with: a detached fragment (place the child's `handle.el` in the view as a child node), or
@@ -3332,13 +3647,20 @@ export function createUI(client, options = {}) {
  * @property {(fn: () => void) => () => void} onDestroy  Run `fn` on `destroy()` (last registered first).
  * @property {(target: EventTarget|null|undefined, type: string, fn: (event: any) => void, options?: boolean|AddEventListenerOptions) => () => void} onDom
  *   Listen on something outside the view (`document`, `window`, a media query list); removed on `destroy()`.
+ * @property {(el: HTMLElement, options?: FocusTrapOptions) => () => void} focusTrap  `focusTrap`
+ *   tied to the builder: an overlay that is destroyed while open releases its trap (and gives the
+ *   focus back) instead of leaving the document's Tab key captured. Returns `release`.
  * @property {(flag: boolean) => void} setBusy  As `handle.setBusy`.
  * @property {(error: unknown) => void} setError  As `handle.setError`.
  * @property {<T>(promise: Promise<T>|(() => Promise<T>|T)) => Promise<T>} busy  Keep the builder
  *   busy (`aria-busy`, `state.busy`) until the promise settles; calls may overlap. Returns the
- *   promise's own outcome.
+ *   promise's own outcome, except that it rejects with an `AbortError` once the builder is
+ *   destroyed (before or while waiting): the code after `await ctx.busy(…)` then never runs for a
+ *   dead builder, so no `options.on…` callback fires after `destroy()`. Inside an action that
+ *   rejection is swallowed like any abort; anywhere else, catch it.
  * @property {<F extends (...args: any[]) => any>(fn: F, name?: string) => F} action  Guard an ad-hoc
- *   function the way `actions` are guarded.
+ *   function the way `actions` are guarded (`name` is the `source` of its error; default
+ *   `'action'`). Usable at once, also inside `setup`: `ctx.action(load, 'load')()` for a first load.
  * @property {UI['t']} t
  * @property {ViewHelpers['cls']} cls
  * @property {ViewHelpers['id']} id
@@ -3362,8 +3684,9 @@ export function createUI(client, options = {}) {
  * @property {(value: any) => void} setValue
  * @property {() => ValidationResult} validate  `{ valid: true, issues: [] }` when the builder has nothing to validate.
  * @property {(flag: boolean) => void} setBusy  Sets `state.busy` and `aria-busy` on `el`.
- * @property {(error: unknown) => void} setError  `null` clears. A string is shown as it is; an
- *   error is shown through `toUserMessage` (never its raw message) in the builder's live region.
+ * @property {(error: unknown) => void} setError  `null` clears. A string is shown as it is (pass a
+ *   translated one); an error is shown through `toUserMessage` (never its raw message) in the
+ *   builder's live region.
  * @property {(event: string, fn: (payload: any) => void) => () => void} on  Builder-local events:
  *   `'change'`, `'submit'`, `'error'` (`{ error, title, message, source }`), `'destroy'` and custom
  *   ones. Returns `off`.
@@ -3418,10 +3741,11 @@ const HANDLE_MEMBERS = new Set([
  *   gives the default markup back; a `render` that throws is logged and the default view is used),
  *   `options.templates` overrides partials for this instance, `options.className` adds classes to
  *   the root element.
- * - A failing action, view, watcher, listener or timer never throws into the page: the error
- *   becomes `state.error` (shown in a `role="alert"` live region through `toUserMessage`), is
- *   emitted as `'error'`, and is cleared when the action that caused it runs again. An aborted
- *   request (`AbortError`) is not an error.
+ * - A failing action, view, `afterRender`, watcher, listener or timer never throws into the page
+ *   and never makes the builder render in a loop: the error becomes `state.error` (shown in a
+ *   `role="alert"` live region through `toUserMessage`), is emitted as `'error'`, and is cleared
+ *   when the action that caused it runs again (or the view renders again). An aborted request
+ *   (`AbortError`) is not an error.
  * - `handle.destroy()` (also run by `ui.unmountAll()` / `ui.destroy()`) releases everything.
  *
  * Effects: dom (root element, unless headless) · store and event subscriptions made through `ctx`.
@@ -3471,6 +3795,7 @@ export function createBuilder(ui, name, container, options, setup) {
   /** @type {BuilderState} */
   let state = Object.freeze({ busy: false, error: null });
   let destroyed = false;
+  let closing = false;
   let ready = false;
   let scheduled = false;
   let manualBusy = false;
@@ -3504,8 +3829,11 @@ export function createBuilder(ui, name, container, options, setup) {
 
   // ── state ──
 
-  /** @param {BuilderState} prev */
-  function changed(prev) {
+  /**
+   * Tell the subscribers about a new snapshot.
+   * @param {BuilderState} prev
+   */
+  function notify(prev) {
     if (el) el.setAttribute('aria-busy', state.busy ? 'true' : 'false');
     for (const fn of Array.from(subscribers)) {
       try {
@@ -3514,7 +3842,24 @@ export function createBuilder(ui, name, container, options, setup) {
         log(client, 'warn', `${name}: a subscriber threw`, { error });
       }
     }
+  }
+
+  /** @param {BuilderState} prev */
+  function changed(prev) {
+    notify(prev);
     schedule();
+  }
+
+  /**
+   * Replace part of the state from inside a render pass: subscribers hear about it, but no further
+   * render is asked for (the pass that is running draws it), so a failure that repeats on every
+   * render can never keep the builder rendering in a loop.
+   * @param {Record<string, any>} delta
+   */
+  function patchInRender(delta) {
+    const prev = state;
+    state = Object.freeze({ ...prev, ...delta });
+    notify(prev);
   }
 
   /** @param {Record<string, any>} delta */
@@ -3557,9 +3902,18 @@ export function createBuilder(ui, name, container, options, setup) {
     syncBusy();
   }
 
+  /** @returns {AbortError} what awaiting code gets once the builder is gone */
+  function gone() {
+    return new AbortError(`${name}: the builder was destroyed`, { reason: 'destroyed' });
+  }
+
   /** @type {BuilderContext['busy']} */
   function busy(promise) {
-    if (destroyed) return Promise.resolve(typeof promise === 'function' ? undefined : promise);
+    if (destroyed) {
+      // nothing is started for a dead builder; work that was handed in is left to finish unobserved
+      if (typeof promise !== 'function') Promise.resolve(promise).then(noop, noop);
+      return Promise.reject(gone());
+    }
     pendingBusy += 1;
     syncBusy();
     const done = () => {
@@ -3575,6 +3929,9 @@ export function createBuilder(ui, name, container, options, setup) {
     return pending.then(
       (value) => {
         done();
+        // destroyed while waiting: the code after `await ctx.busy(…)` must not go on (it would call
+        // the host's callbacks for a builder that no longer exists)
+        if (destroyed) throw gone();
         return value;
       },
       (error) => {
@@ -3636,7 +3993,9 @@ export function createBuilder(ui, name, container, options, setup) {
    */
   function fail(e, source) {
     if (destroyed || isAbort(e)) return;
-    const uiError = /** @type {UiError} */ (toUiError(e || 'Unknown error', source));
+    // wrapped first: whatever was thrown (also a bare string or nothing at all) is shown through
+    // the user-safe copy, never as it is
+    const uiError = /** @type {UiError} */ (toUiError(wrap(e), source));
     log(client, 'debug', `${name}: ${source} failed`, { error: uiError.error || uiError.message });
     commit({ error: uiError });
     emit('error', {
@@ -3865,7 +4224,8 @@ export function createBuilder(ui, name, container, options, setup) {
       timer = undefined;
       const args = pending;
       pending = null;
-      if (args) fn(...args);
+      // returned, so the guard around a timer also catches the rejection of an async `fn`
+      return args ? fn(...args) : undefined;
     };
     /** @param {...any} args */
     const debounced = (...args) => {
@@ -3916,7 +4276,10 @@ export function createBuilder(ui, name, container, options, setup) {
 
   /** @type {ViewHelpers['template']} */
   function template(partial, data, fallback) {
-    const local = isObject(opts.templates) ? opts.templates[partial] : undefined;
+    const local =
+      isObject(opts.templates) && hasOwn.call(opts.templates, partial)
+        ? opts.templates[partial]
+        : undefined;
     if (typeof local === 'function') {
       try {
         const out = local(data, h, ui);
@@ -3954,9 +4317,31 @@ export function createBuilder(ui, name, container, options, setup) {
     );
   }
 
-  function renderNow() {
-    scheduled = false;
-    if (destroyed || !el || !def) return;
+  /**
+   * A failure met while rendering (the view, the draw, `afterRender`): it becomes the error state
+   * and the `'error'` event without asking for another render.
+   * @param {unknown} error @param {'view'|'afterRender'} source
+   */
+  function renderFault(error, source) {
+    if (isAbort(error)) return;
+    const uiError = /** @type {UiError} */ (toUiError(wrap(error), source));
+    log(client, 'error', `${name}: ${source === 'view' ? 'the view' : 'afterRender'} failed`, {
+      error: uiError.error,
+    });
+    patchInRender({ error: uiError });
+    emit('error', {
+      error: uiError.error,
+      title: uiError.title,
+      message: uiError.message,
+      source,
+    });
+  }
+
+  /**
+   * Run the view (the host's `options.render`, else the builder's own) on the current state.
+   * @returns {{ content: VChild[], failed: boolean }} what to draw, and whether the view threw
+   */
+  function compose() {
     let placed = false;
     /** @type {ViewHelpers} */
     const helpers = {
@@ -3977,32 +4362,9 @@ export function createBuilder(ui, name, container, options, setup) {
       },
       defaultView: () => /** @type {BuilderDefinition} */ (def).view(state, actions, helpers),
     };
-    /**
-     * The view (or the draw) failed: make it the error state without asking for another render.
-     * @param {unknown} error
-     */
-    const viewFailed = (error) => {
-      if (isAbort(error)) return;
-      const uiError = /** @type {UiError} */ (toUiError(error || 'Unknown error', 'view'));
-      log(client, 'error', `${name}: the view failed`, { error: uiError.error });
-      const prev = state;
-      state = Object.freeze({ ...prev, error: uiError });
-      for (const fn of Array.from(subscribers)) {
-        try {
-          fn(state, prev);
-        } catch {
-          // already reported for regular changes
-        }
-      }
-      emit('error', {
-        error: uiError.error,
-        title: uiError.title,
-        message: uiError.message,
-        source: 'view',
-      });
-    };
     /** @type {VChild} */
     let tree = null;
+    let failed = false;
     let custom = typeof opts.render === 'function';
     if (custom) {
       try {
@@ -4019,25 +4381,83 @@ export function createBuilder(ui, name, container, options, setup) {
       } catch (error) {
         tree = null;
         placed = false;
-        viewFailed(error);
+        failed = true;
+        renderFault(error, 'view');
       }
     }
-    if (destroyed) return;
+    return { content: placed ? [tree] : [errorRegion(), tree], failed };
+  }
+
+  /**
+   * @param {VChild[]} content
+   * @returns {boolean} `false` when the renderer refused the tree (the error region is drawn instead)
+   */
+  function paint(content) {
+    if (!el) return false;
     try {
-      ui.draw(el, placed ? [tree] : [errorRegion(), tree]);
+      ui.draw(el, content);
+      return true;
     } catch (error) {
       // e.g. an element the renderer refuses: show the error instead of a half-drawn view
-      viewFailed(error);
+      renderFault(error, 'view');
       try {
         ui.draw(el, [errorRegion()]);
       } catch (again) {
         log(client, 'error', `${name}: the error region could not be drawn`, { error: again });
       }
+      return false;
     }
-    if (def.afterRender) {
-      const hook = def.afterRender;
-      guarded('view', () => hook(el, state));
+  }
+
+  /**
+   * Draw the current state. `hook: false` skips `afterRender` (used for the pass that only shows
+   * or clears what `afterRender` itself reported).
+   * @param {boolean} [hook=true]
+   */
+  function renderNow(hook = true) {
+    scheduled = false;
+    if (destroyed || !el || !def) return;
+    let pass = compose();
+    if (destroyed) return;
+    let drawn = paint(pass.content);
+    if (drawn && !pass.failed && state.error && state.error.source === 'view') {
+      // the view works again: what an earlier pass reported is over, draw once more without it
+      patchInRender({ error: null });
+      pass = compose();
+      if (destroyed) return;
+      drawn = paint(pass.content);
     }
+    if (hook && drawn && !pass.failed && def.afterRender && !destroyed)
+      afterRender(def.afterRender);
+  }
+
+  /**
+   * Run the `afterRender` hook. Its failure is shown like a failing view, by one more draw that
+   * does not run the hook again; its next success clears that error the same way.
+   * @param {(el: HTMLElement, state: BuilderState) => any} hook
+   */
+  function afterRender(hook) {
+    /** @param {unknown} error */
+    const failed = (error) => {
+      if (destroyed || isAbort(error)) return;
+      renderFault(error, 'afterRender');
+      renderNow(false);
+    };
+    const passed = () => {
+      if (destroyed || !state.error || state.error.source !== 'afterRender') return;
+      patchInRender({ error: null });
+      renderNow(false);
+    };
+    /** @type {any} */
+    let out;
+    try {
+      out = hook(/** @type {HTMLElement} */ (el), state);
+    } catch (error) {
+      failed(error);
+      return;
+    }
+    if (out && typeof out.then === 'function') out.then(passed, failed);
+    else passed();
   }
 
   function schedule() {
@@ -4074,13 +4494,13 @@ export function createBuilder(ui, name, container, options, setup) {
 
   /** @type {Handle['focus']} */
   function focus() {
-    if (destroyed) return;
+    // nothing to focus without a DOM: a headless builder's hook is not asked to find an element
+    if (destroyed || !el) return;
     if (def && def.focus) {
       const hook = def.focus;
       guarded('focus', () => hook());
       return;
     }
-    if (!el) return;
     flush();
     const first = tabbable(el)[0];
     if (first) {
@@ -4093,7 +4513,10 @@ export function createBuilder(ui, name, container, options, setup) {
 
   /** @type {Handle['destroy']} */
   function destroy() {
-    if (destroyed) return;
+    // `closing`: a 'destroy' listener may destroy this builder again (two builders that take each
+    // other down), which must not start the teardown a second time
+    if (destroyed || closing) return;
+    closing = true;
     emit('destroy', {});
     destroyed = true;
     scheduled = false;
@@ -4191,8 +4614,20 @@ export function createBuilder(ui, name, container, options, setup) {
     timers,
     debounce,
     track: (/** @type {any} */ child) => {
-      if (destroyed) disposeChild(child);
-      else if (child) children.add(child);
+      if (destroyed) {
+        disposeChild(child);
+      } else if (child) {
+        children.add(child);
+        // a child that is destroyed on its own is forgotten, so a long-lived parent keeps no list
+        // of dead handles
+        if (typeof child.on === 'function' && typeof child.destroy === 'function') {
+          try {
+            child.on('destroy', () => children.delete(child));
+          } catch (error) {
+            log(client, 'debug', `${name}: a tracked child has no 'destroy' event`, { error });
+          }
+        }
+      }
       return child;
     },
     untrack: (/** @type {any} */ child) => {
@@ -4201,6 +4636,8 @@ export function createBuilder(ui, name, container, options, setup) {
     childContainer: () => (doc ? doc.createDocumentFragment() : null),
     onDestroy: (/** @type {() => void} */ fn) => (typeof fn === 'function' ? own(fn) : noop),
     onDom,
+    focusTrap: (/** @type {HTMLElement} */ target, /** @type {FocusTrapOptions} */ trapOptions) =>
+      destroyed ? noop : own(focusTrap(target, trapOptions)),
     setBusy,
     setError,
     busy,

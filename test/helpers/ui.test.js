@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
-// Tests for test/helpers/ui.js: the stub-module test client, mountUI, the user-like events, flush,
-// the role / name queries and the accessibility floor that every UI test file builds on. They use
-// the real src/ui/core.js and never the network.
-import { afterEach, describe, expect, it, vi } from 'vitest';
+// Tests for test/helpers/ui.js: the stub-module test client, mountUI and its automatic cleanup, the
+// user-like events, flush, the role / name queries, the accessibility floor, the listener tracker
+// and the stylesheet check that every UI test file builds on. They use the real src/ui/core.js and
+// never the network.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   a11yIssues,
   accessibleName,
   change,
   click,
   createUiTestClient,
+  cssIssues,
   expectNoA11yBasics,
+  expectScopedCss,
   flush,
   isInaccessible,
   mountUI,
@@ -17,11 +20,12 @@ import {
   roleOf,
   stubPaymentsPort,
   tab,
+  trackListeners,
   type,
   within,
 } from './ui.js';
 import { TEST_USER } from './ctx.js';
-import { createBuilder, h, html, render } from '../../src/ui/core.js';
+import { announce, createBuilder, focusTrap, h, html, render } from '../../src/ui/core.js';
 import { ConfigError, UnsupportedError, ValidationError } from '../../src/errors/index.js';
 
 /** @type {Array<() => void>} */
@@ -178,6 +182,64 @@ describe('mountUI', () => {
     mounted.cleanup();
     expect(document.querySelectorAll('style[data-wf-styles]')).toHaveLength(0);
   });
+
+  it('leaves nothing behind when the ui cannot be created', () => {
+    const before = document.body.childNodes.length;
+    expect(() => mountUI({}, { root: '#missing' })).toThrow(ValidationError);
+    expect(() => mountUI({}, { classPrefix: '1 bad' })).toThrow(ConfigError);
+    expect(() => mountUI({ modules: /** @type {any} */ ([]) })).toThrow(ConfigError);
+    expect(document.body.childNodes).toHaveLength(before);
+    // a client the test owns is not destroyed for it
+    const client = createUiTestClient();
+    cleanups.push(() => client.destroy());
+    expect(() => mountUI(client, { root: '#missing' })).toThrow(ValidationError);
+    expect(client.isDestroyed()).toBe(false);
+  });
+
+  describe('automatic cleanup', () => {
+    /** What earlier tests of this block mounted and never cleaned up themselves. */
+    const mounted = [];
+    /** @type {ReturnType<typeof mountUI>} */
+    let fromHook;
+    beforeEach(() => {
+      fromHook = mountUI();
+    });
+
+    it('mounts without cleaning up (the next test looks at what is left)', () => {
+      const own = mountUI({}, { injectStyles: true, cssText: '.wf-root{}' });
+      const handle = createBuilder(own.ui, 'left', own.container, {}, () => ({
+        view: () => h('button', { type: 'button' }, 'x'),
+      }));
+      own.ui.portal(document.createElement('div'));
+      announce('left behind?');
+      mounted.push({ ...own, handle }, fromHook);
+      expect(document.querySelectorAll('[data-test-container]')).toHaveLength(2);
+      expect(document.querySelector('[data-wf-portal], [data-wf-live], [data-wf-styles]')).not.toBe(
+        null
+      );
+    });
+
+    it('has destroyed and removed everything of the previous test', () => {
+      expect(mounted).toHaveLength(2);
+      for (const { ui, client, container, handle } of mounted) {
+        expect(ui.destroyed).toBe(true);
+        expect(client.isDestroyed()).toBe(true);
+        expect(container.isConnected).toBe(false);
+        if (handle) expect(handle.destroyed).toBe(true);
+      }
+      // only what this test's own beforeEach mounted is in the document
+      expect(document.querySelectorAll('[data-test-container]')).toHaveLength(1);
+      expect(
+        document.querySelector(
+          '[data-wf-portal], [data-wf-live], [data-wf-styles], [data-wf-builder]'
+        )
+      ).toBeNull();
+      expect(fromHook.ui.destroyed).toBe(false);
+      // calling cleanup oneself stays possible, and harmless when the automatic one follows
+      fromHook.cleanup();
+      expect(fromHook.container.isConnected).toBe(false);
+    });
+  });
 });
 
 describe('events', () => {
@@ -196,10 +258,24 @@ describe('events', () => {
     const a = el.querySelector('#a');
     expect(click(a)).toBe(a);
     expect(log).toEqual(['mousedown', 'focus', 'mouseup', 'click']);
+    // pointer events come with it, in the order a browser fires them
+    const sequence = [];
+    for (const kind of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      el.addEventListener(kind, (e) => sequence.push(`${e.type}:${e.constructor.name}`));
+    }
+    click(a, { shiftKey: true });
+    expect(sequence).toEqual([
+      'pointerdown:PointerEvent',
+      'mousedown:MouseEvent',
+      'pointerup:PointerEvent',
+      'mouseup:MouseEvent',
+      'click:MouseEvent',
+    ]);
+    log.length = 0;
     expect(document.activeElement).toBe(a);
     click(el.querySelector('#b'));
     click(el.querySelector('#c'), { ctrlKey: true });
-    expect(log).toEqual(['mousedown', 'focus', 'mouseup', 'click', 'click']);
+    expect(log).toEqual(['click']);
     expect(document.activeElement).toBe(a);
     expect(() => click(null)).toThrow(ValidationError);
     expect(() => click(el.querySelector('#nope'))).toThrow(/an element is required/);
@@ -473,6 +549,16 @@ describe('queries', () => {
       true
     );
     expect(isInaccessible(/** @type {Element} */ (el.querySelector('h1')))).toBe(false);
+
+    // with a cache, one pass over a tree computes the style of every element once
+    const computed = vi.spyOn(window, 'getComputedStyle');
+    const cache = new Map();
+    const all = Array.from(el.querySelectorAll('*'));
+    const answers = all.map((node) => isInaccessible(node, cache));
+    expect(computed.mock.calls.length).toBeLessThanOrEqual(all.length + 3);
+    computed.mockRestore();
+    expect(answers).toEqual(all.map((node) => isInaccessible(node)));
+    expect(answers.filter(Boolean).length).toBeGreaterThan(2);
   });
 
   it('finds elements by role, name and state', () => {
@@ -560,6 +646,10 @@ describe('a11y floor', () => {
           <button type="button" role="tab" aria-selected="false" tabindex="-1">Cheapest</button>
         </div>
         <div hidden><input /></div>
+        <div role="switch" tabindex="0" aria-checked="false" aria-label="Direct only"></div>
+        <input role="combobox" aria-expanded="false" aria-label="From" />
+        <div role="heading" aria-level="2">Results</div>
+        <span aria-hidden="true" tabindex="-1">decorative</span>
       </form>`
     );
     expect(a11yIssues(el)).toEqual([]);
@@ -587,6 +677,12 @@ describe('a11y floor', () => {
         <section aria-label="ok">
           <div role="checkbox" aria-checked="false" aria-label="x"></div>
         </section>
+        <div role="switch" tabindex="0" aria-label="Direct only"></div>
+        <input role="combobox" aria-label="From" />
+        <div role="slider" tabindex="0" aria-label="Max price"></div>
+        <div role="heading">Results</div>
+        <input type="checkbox" role="switch" aria-label="Native state is enough" />
+        <button type="button" aria-hidden="true">Hidden yet focusable</button>
       </div>`
     );
     // attributes a renderer bug could let through (never produced by core.js itself)
@@ -608,6 +704,12 @@ describe('a11y floor', () => {
     expect(has(/\(role button\) cannot be reached by keyboard/)).toBe(true);
     expect(has(/\(role checkbox\) cannot be reached by keyboard/)).toBe(true);
     expect(issues.filter((issue) => /cannot be reached by keyboard/.test(issue))).toHaveLength(2);
+    expect(has(/\(role switch\) has no aria-checked/)).toBe(true);
+    expect(has(/<input> \(role combobox\) has no aria-expanded/)).toBe(true);
+    expect(has(/\(role slider\) has no aria-valuenow/)).toBe(true);
+    expect(has(/\(role heading\) has no aria-level/)).toBe(true);
+    expect(issues.filter((issue) => /has no aria-/.test(issue))).toHaveLength(4);
+    expect(has(/<button> is aria-hidden but focusable itself/)).toBe(true);
     expect(has(/positive tabindex \(3\)/)).toBe(true);
     expect(has(/aria-hidden but contains focusable/)).toBe(true);
     expect(has(/\(role button\) contains interactive <a>/)).toBe(true);
@@ -620,5 +722,150 @@ describe('a11y floor', () => {
       a11yIssues(el).some((issue) => /id "hint" is used more than once in the document/.test(issue))
     ).toBe(true);
     expect(() => a11yIssues(/** @type {any} */ (7))).toThrow(ValidationError);
+  });
+});
+
+describe('trackListeners', () => {
+  it('lists the listeners that are still attached, wherever they were added', () => {
+    const el = show(html`<button type="button">x</button>`);
+    const button = /** @type {HTMLButtonElement} */ (el.querySelector('button'));
+    const tracker = trackListeners();
+    const fn = vi.fn();
+    const other = vi.fn();
+    button.addEventListener('click', fn);
+    button.addEventListener('click', fn); // the DOM ignores a second identical registration
+    button.addEventListener('click', fn, true); // … but a capturing one is another listener
+    document.addEventListener('keydown', fn, { capture: true });
+    window.addEventListener('resize', other, { passive: true });
+    const media = window.matchMedia ? window.matchMedia('(min-width: 1px)') : null;
+    if (media) media.addEventListener('change', fn);
+    expect(tracker.live().sort()).toEqual(
+      ['click', 'click', 'keydown', 'resize', ...(media ? ['change'] : [])].sort()
+    );
+
+    button.removeEventListener('click', other); // not the listener that was added
+    button.removeEventListener('click', fn);
+    document.removeEventListener('keydown', fn); // not capturing: a different listener
+    expect(tracker.live().sort()).toEqual(
+      ['click', 'keydown', 'resize', ...(media ? ['change'] : [])].sort()
+    );
+    button.removeEventListener('click', fn, { capture: true });
+    document.removeEventListener('keydown', fn, true);
+    window.removeEventListener('resize', other);
+    if (media) media.removeEventListener('change', fn);
+    expect(tracker.live()).toEqual([]);
+    click(button);
+    expect(fn).not.toHaveBeenCalled();
+
+    // `once` listeners leave when they fire, `signal` listeners when the signal aborts
+    const controller = new AbortController();
+    button.addEventListener('click', fn, { once: true });
+    button.addEventListener('focus', fn, { signal: controller.signal });
+    expect(tracker.live().sort()).toEqual(['click', 'focus']);
+    click(button); // (already focused: only the click listener runs)
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(tracker.live()).toEqual(['focus']);
+    click(button);
+    expect(fn).toHaveBeenCalledTimes(1);
+    controller.abort();
+    expect(tracker.live()).toEqual([]);
+
+    tracker.restore();
+    button.addEventListener('blur', fn);
+    expect(tracker.live()).toEqual([]);
+  });
+
+  it('finds the listener a component forgot, and none after a clean destroy', () => {
+    const { ui, container } = mountUI();
+    const tracker = trackListeners();
+    const handle = createBuilder(ui, 'tracked', container, {}, (ctx) => {
+      ctx.onDom(document, 'scroll', () => {});
+      ctx.onDom(window, 'resize', () => {});
+      return { view: () => h('button', { type: 'button', onClick: () => {} }, 'x') };
+    });
+    const forgotten = focusTrap(/** @type {HTMLElement} */ (handle.el));
+    expect(tracker.live().sort()).toEqual(['click', 'focusin', 'keydown', 'resize', 'scroll']);
+    handle.destroy();
+    expect(tracker.live().sort()).toEqual(['focusin', 'keydown']);
+    forgotten();
+    expect(tracker.live()).toEqual([]);
+  });
+});
+
+describe('cssIssues', () => {
+  it('accepts a partial that follows the rules', () => {
+    const css = `
+      /* a comment with a { brace } and a url(x) */
+      .wf-card { display: grid; gap: var(--wf-space-3); padding-inline: var(--wf-space-4);
+        border: var(--wf-border-width) solid var(--wf-color-border); border-start-start-radius: var(--wf-radius);
+        color: var(--wf-color-text); background: var(--wf-color-surface); text-align: start; inset-inline-start: 0; }
+      .wf-card__title, .wf-card--open .wf-card__title:hover { font-weight: var(--wf-font-weight-bold); }
+      :where(.wf-card) :where(a) { color: var(--wf-color-primary); }
+      [dir='rtl'] .wf-card__chevron { transform: scaleX(-1); }
+      @media (min-width: 768px) { .wf-card { --wf-card-columns: 2; } }
+      @supports (container-type: inline-size) { @container (min-width: 480px) { .wf-card { gap: 0; } } }
+      @keyframes wf-card-in { from { opacity: 0; } to { opacity: 1; } }
+      .wf-card--new { animation: wf-card-in var(--wf-duration) var(--wf-easing); }
+    `;
+    expect(cssIssues(css)).toEqual([]);
+    expect(() => expectScopedCss(css)).not.toThrow();
+    expect(cssIssues('.acme-card { color: var(--acme-color-text); }', { prefix: 'acme' })).toEqual(
+      []
+    );
+  });
+
+  it('reports what would reach the host page, break right-to-left or bypass the tokens', () => {
+    const issues = cssIssues(`
+      @import 'other.css';
+      @font-face { font-family: X; src: url(x.woff2); }
+      button, .wf-card button, .card, :where(a, .wf-x) { margin-left: 4px; }
+      [data-wf-theme] p { padding-right: 0; left: 0; }
+      :root { --brand: red; }
+      .wf-card { color: #1a1d23; background: rgb(0 0 0 / 0.5); border-top-left-radius: 4px;
+        text-align: left; float: right; --card-gap: 4px; border-left-width: 1px; }
+      .wf-card { .wf-card__title { margin: 0; } }
+      .wf-card #total, #app .wf-card { display: none !important; }
+      .wf-card[data-id='#1'] { margin: 0; }
+      @keyframes spin { to { transform: rotate(1turn); } }
+      @media print { p { display: none; } }
+      @page { margin: 1cm; }
+    `);
+    const has = (/** @type {RegExp} */ re) => issues.some((issue) => re.test(issue));
+    expect(has(/^@import/)).toBe(true);
+    expect(has(/^@font-face/)).toBe(true);
+    expect(has(/^url\(\)/)).toBe(true);
+    expect(has(/selector "button" does not start with a \.wf- class/)).toBe(true);
+    expect(has(/selector "\.card" does not start/)).toBe(true);
+    expect(has(/selector ":where\(a, \.wf-x\)" does not start/)).toBe(true);
+    expect(has(/selector "\[data-wf-theme\] p" does not start/)).toBe(true);
+    expect(has(/selector ":root" does not start/)).toBe(true);
+    expect(has(/selector "p" does not start/)).toBe(true);
+    expect(has(/selector "\.wf-card button"/)).toBe(false);
+    expect(has(/custom property --brand is outside the --wf- namespace/)).toBe(true);
+    expect(has(/custom property --card-gap is outside/)).toBe(true);
+    expect(has(/^margin-left is a physical property/)).toBe(true);
+    expect(has(/^padding-right is a physical property/)).toBe(true);
+    expect(has(/^left is a physical property/)).toBe(true);
+    expect(has(/^border-left-width is a physical property/)).toBe(true);
+    expect(has(/^border-top-left-radius is a physical property/)).toBe(true);
+    expect(has(/^text-align: left is physical/)).toBe(true);
+    expect(has(/^float: right is physical/)).toBe(true);
+    expect(has(/^color: #1a1d23 writes a colour out/)).toBe(true);
+    expect(has(/^background: rgb\(0 0 0 \/ 0\.5\) writes a colour out/)).toBe(true);
+    expect(has(/"\.wf-card" nests rules/)).toBe(true);
+    expect(has(/selector "\.wf-card #total" uses an id/)).toBe(true);
+    expect(has(/selector "#app \.wf-card" uses an id/)).toBe(true);
+    expect(issues.filter((issue) => /uses an id/.test(issue))).toHaveLength(2);
+    expect(has(/^display is !important/)).toBe(true);
+    expect(has(/@keyframes spin is outside the wf- namespace/)).toBe(true);
+    expect(has(/^@page is not expected/)).toBe(true);
+    expect(() => expectScopedCss('p { margin: 0 }')).toThrow();
+    // the partial that defines the tokens may write colours, in the definitions only
+    const tokens = '.wf-root { --wf-color-x: #fff; color: #000; }';
+    expect(cssIssues(tokens, { tokens: true })).toEqual([
+      'color: #000 writes a colour out: use a --wf-color-* token',
+    ]);
+    expect(cssIssues(tokens)).toHaveLength(2);
+    expect(() => cssIssues(/** @type {any} */ (null))).toThrow(ValidationError);
   });
 });
