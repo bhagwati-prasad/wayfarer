@@ -3,7 +3,9 @@
 // handlers, are answered inline from the order fixtures) — happy paths, local validation, problem
 // documents mapped to SdkError subclasses, events, slice transitions, quote expiry timers, sibling
 // delegation (booking, search, ancillaries, payments port), access gating, session changes and
-// destroy().
+// destroy() — plus what must never happen: a superseded read taking over the store, a confirm sent
+// or paid twice, a confirm without the money, an order change reported as done that was not sent,
+// a trip reaching the HTTP cache, anything stored or announced after destroy / a change of user.
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { http, HttpResponse, delay, getResponse } from 'msw';
 import { server } from '../setup.js';
@@ -1103,15 +1105,15 @@ describe('trips.flightStatus, checkIn, boardingPasses', () => {
       perSegment: [
         {
           segmentId: `${TKT}:1:2`,
-          opensAt: '2027-11-18T07:00:00Z',
-          closesAt: '2027-11-20T06:00:00Z',
+          opensAt: '2027-11-18T07:00:00',
+          closesAt: '2027-11-20T06:00:00',
           url: 'https://checkin.airindia.example/web-checkin?pnr=Q8ZX4M&lastName=SHARMA',
           status: 'not_open',
         },
         {
           segmentId: `${TKT}:1:11`,
-          opensAt: '2027-11-25T18:00:00Z',
-          closesAt: '2027-11-27T17:00:00Z',
+          opensAt: '2027-11-25T18:00:00',
+          closesAt: '2027-11-27T17:00:00',
           url: 'https://checkin.airindia.example/web-checkin?pnr=Q8ZX4M&lastName=SHARMA',
           status: 'not_open',
         },
@@ -1245,13 +1247,13 @@ describe('trips.changes.options', () => {
         sliceId: `${TKT}:1:0`,
         changeable: true,
         penalty: { amount: '3000.00', currency: 'INR' },
-        deadline: '2027-11-20T05:00:00Z',
+        deadline: '2027-11-20T05:00:00',
       },
       {
         sliceId: `${TKT}:1:1`,
         changeable: true,
         penalty: { amount: '3000.00', currency: 'INR' },
-        deadline: '2027-11-27T16:00:00Z',
+        deadline: '2027-11-27T16:00:00',
       },
     ]);
     expect(options.passengers).toHaveLength(4);
@@ -1644,31 +1646,151 @@ describe('trips.changes.confirm', () => {
   it('rejects an expired quote with OfferExpiredError, locally and from the backend', async () => {
     const payments = paymentsPort();
     const { trips, state, log, clock } = setup({ payments });
-    const quote = await trips.changes.quote(TKT, { offerId: 'srch_1:7' });
+    const quote = await trips.changes.quote(TKT, { offerId: 'srch_1:even' });
     // the backend says so (its clock, or the scenario header)
     const remote = await rejection(() =>
-      trips.changes.confirm(quote.id, { payment: CARD }, undefined, {
+      trips.changes.confirm(quote.id, {}, undefined, {
         headers: { 'X-Mock-Scenario': 'quote_expired' },
       })
     );
     expect(remote).toBeInstanceOf(OfferExpiredError);
-    expect(remote).toMatchObject({ code: 'OFFER_EXPIRED', status: 410, offerId: 'srch_1:7' });
+    expect(remote).toMatchObject({ code: 'OFFER_EXPIRED', status: 410, offerId: 'srch_1:even' });
     expect(state().changeQuote).toEqual({ ...quote, expired: true });
     // from then on the module does not even ask
     const requests = log.length;
-    const local = await rejection(() => trips.changes.confirm(quote.id, { payment: CARD }));
+    const local = await rejection(() => trips.changes.confirm(quote.id));
     expect(local).toBeInstanceOf(OfferExpiredError);
     expect(local.details).toEqual({ quoteId: quote.id, bookingId: TKT });
     expect(log).toHaveLength(requests);
-    expect(payments.pay).toHaveBeenCalledTimes(1);
 
-    // by the clock, without any timer having fired
+    // by the clock, without any timer having fired — and before any money is taken
     const next = await trips.changes.quote(TKT, { offerId: 'srch_1:8' });
     clock.t += 15 * MINUTE;
     const late = await rejection(() => trips.changes.confirm(next.id, { payment: CARD }));
     expect(late).toBeInstanceOf(OfferExpiredError);
     expect(state().changeQuote.expired).toBe(true);
+    expect(payments.pay).not.toHaveBeenCalled();
+  });
+
+  it('collects the money once per quote, however often the confirm is tried', async () => {
+    const payments = paymentsPort();
+    const { trips, state, log, emitted } = setup({ payments });
+    const quote = await trips.changes.quote(TKT, { offerId: 'srch_1:7' });
+    // the payment goes through, the confirm does not
+    const failed = await rejection(() =>
+      trips.changes.confirm(quote.id, { payment: CARD }, undefined, {
+        headers: { 'X-Mock-Scenario': 'error' },
+        retries: 0,
+      })
+    );
+    expect(failed).toBeInstanceOf(ApiError);
+    expect(failed.status).toBe(500);
     expect(payments.pay).toHaveBeenCalledTimes(1);
+    expect(state().changeQuote).toBe(quote);
+    // an expiry reported for a paid quote names the payment, so the host can tell the customer
+    const expired = await rejection(() =>
+      trips.changes.confirm(quote.id, { payment: CARD }, undefined, {
+        headers: { 'X-Mock-Scenario': 'quote_expired' },
+      })
+    );
+    expect(expired).toBeInstanceOf(OfferExpiredError);
+    expect(expired.details).toEqual({ quoteId: quote.id, bookingId: TKT, paymentIntentId: 'pi_1' });
+    expect(expired.cause).toBeInstanceOf(OfferExpiredError);
+    // trying again confirms with the payment already taken: no second charge, no `payment` needed,
+    // and the backend — not the flag or the clock of this device — decides about the paid quote
+    const result = await trips.changes.confirm(quote.id);
+    expect(payments.pay).toHaveBeenCalledTimes(1);
+    expect(result.intent.id).toBe('pi_1');
+    const confirms = log.filter((e) => e.path.endsWith('/confirm'));
+    expect(confirms.map((e) => e.body)).toEqual([
+      { paymentIntentId: 'pi_1' },
+      { paymentIntentId: 'pi_1' },
+      { paymentIntentId: 'pi_1' },
+    ]);
+    // one idempotency key for the three attempts of the same confirm
+    expect(new Set(confirms.map((e) => e.headers['idempotency-key'])).size).toBe(1);
+    expect(state().changeQuote).toBeNull();
+    expect(emitted('trip:changed')).toHaveLength(1);
+    // a later quote is a new purchase
+    const next = await trips.changes.quote(TKT, { offerId: 'srch_1:9' });
+    await trips.changes.confirm(next.id, { payment: CARD });
+    expect(payments.pay).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares a confirm that is submitted twice', async () => {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const payments = paymentsPort(async (bookingId) => {
+      await gate;
+      return { intent: { id: 'pi_once', bookingId, status: 'succeeded' } };
+    });
+    const { trips, log, emitted } = setup({ payments });
+    const quote = await trips.changes.quote(TKT, { offerId: 'srch_1:7' });
+    const first = trips.changes.confirm(quote.id, { payment: CARD });
+    const second = trips.changes.confirm(quote.id, { payment: CARD });
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(b).toBe(a);
+    expect(payments.pay).toHaveBeenCalledTimes(1);
+    expect(log.filter((e) => e.path.endsWith('/confirm'))).toHaveLength(1);
+    expect(emitted('trip:changed')).toHaveLength(1);
+    // the quote is spent: a third call is told so
+    expect(issues(await rejection(() => trips.changes.confirm(quote.id)))).toEqual([
+      'quoteId:unknown_quote',
+    ]);
+  });
+
+  it('confirms nothing for a payment that did not go through', async () => {
+    const outcome = { intent: { id: 'pi_open', status: 'requires_action' }, booking: null };
+    const payments = paymentsPort(async () => outcome);
+    const { trips, state, log, emitted } = setup({ payments });
+    const quote = await trips.changes.quote(TKT, { offerId: 'srch_1:7' });
+    // a full-page redirect to the bank is under way: as payments.pay, nothing is booked yet
+    expect(await trips.changes.confirm(quote.id, { payment: CARD })).toEqual({
+      booking: null,
+      intent: outcome.intent,
+    });
+    expect(state().changeQuote).toBe(quote);
+    // a failed or cancelled payment is an error of its own
+    outcome.intent = {
+      id: 'pi_failed',
+      status: 'failed',
+      failure: { code: 'card_declined', message: 'Card declined', retryable: true },
+    };
+    const declined = await rejection(() => trips.changes.confirm(quote.id, { payment: CARD }));
+    expect(declined).toBeInstanceOf(PaymentError);
+    expect(declined).toMatchObject({ reason: 'declined', message: 'Card declined' });
+    expect(declined.details).toEqual({ intentId: 'pi_failed', status: 'failed' });
+    outcome.intent = { id: 'pi_cancelled', status: 'cancelled' };
+    expect(await rejection(() => trips.changes.confirm(quote.id, { payment: CARD }))).toMatchObject(
+      { name: 'PaymentError', reason: 'cancelled' }
+    );
+    // a port that answers without an intent is not trusted with a confirm either
+    outcome.intent = undefined;
+    expect(await rejection(() => trips.changes.confirm(quote.id, { payment: CARD }))).toMatchObject(
+      { code: 'INVALID_RESPONSE' }
+    );
+    expect(payments.pay).toHaveBeenCalledTimes(4);
+    expect(log.filter((e) => e.path.endsWith('/confirm'))).toEqual([]);
+    expect(emitted('trip:changed')).toEqual([]);
+    expect(state().changeQuote).toBe(quote);
+  });
+
+  it('keeps sold-out flights apart from an expired quote', async () => {
+    const { trips, state } = setup();
+    const quote = await trips.changes.quote(TKT, { offerId: 'srch_1:even' });
+    server.use(
+      http.post(`${BASE}/v1/bookings/:id/changes/:quoteId/confirm`, () =>
+        problem(410, 'SOLD_OUT', { offerId: 'srch_1:even', reason: 'sold_out' })
+      )
+    );
+    const error = await rejection(() => trips.changes.confirm(quote.id));
+    expect(error).toBeInstanceOf(OfferUnavailableError);
+    expect(error.reason).toBe('sold_out');
+    // the quote is dead all the same
+    expect(state().changeQuote.expired).toBe(true);
   });
 
   it('maps any "quote expired" answer of a backend to the documented error', async () => {
@@ -3029,6 +3151,379 @@ describe('trips.invalidate', () => {
   });
 });
 
+/** A promise settled from outside. */
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+/**
+ * An order route whose answer for the ids of `held` waits until the matching gate is released
+ * (each gate holds one request back, then lets the following ones through).
+ */
+function gatedOrders(held) {
+  return http.get(`${BASE}${ORDERS}/:id`, async ({ params }) => {
+    const id = String(params.id);
+    const gate = held[id];
+    if (gate) {
+      delete held[id];
+      await gate.promise;
+    }
+    return HttpResponse.json(orderEnvelope(id));
+  });
+}
+
+describe('trips — races and double submits', () => {
+  it('lets only the latest get choose trips.current', async () => {
+    const held = { [HLD]: deferred() };
+    const slow = held[HLD];
+    const { trips, state } = setup({ extra: [gatedOrders(held)] });
+    const first = trips.get(HLD);
+    const second = await trips.get(TKT);
+    expect(trips.current()).toBe(second);
+    slow.resolve();
+    const late = await first;
+    // the older read is stored, but it does not take the selection back
+    expect(late.id).toBe(HLD);
+    expect(state().byId[HLD]).toBe(late);
+    expect(trips.current()).toBe(second);
+    // the same holds for a cached hit chosen while a read is in flight
+    const again = deferred();
+    held[HLD] = again;
+    const refresh = trips.get(HLD, { fresh: true });
+    expect((await trips.get(TKT)).id).toBe(TKT);
+    again.resolve();
+    await refresh;
+    expect(trips.current().id).toBe(TKT);
+    // … and for a selection that was dropped meanwhile
+    const last = deferred();
+    held[HLD] = last;
+    const dropped = trips.get(HLD, { fresh: true });
+    await delay(10);
+    trips.invalidate();
+    last.resolve();
+    await dropped;
+    expect(trips.current()).toBeNull();
+  });
+
+  it('does not let a read asked for before a cancellation overwrite its result', async () => {
+    const held = {};
+    const { trips, state, log } = setup({ extra: [gatedOrders(held)] });
+    await trips.list();
+    await trips.get(TKT);
+    // a refresh is in flight when the customer cancels
+    held[TKT] = deferred();
+    const gate = held[TKT];
+    const refresh = trips.get(TKT, { fresh: true });
+    await delay(10);
+    const quote = await trips.cancellation.quote(TKT);
+    await trips.cancellation.confirm(quote.id, { refundMethod: 'original', acknowledge: true });
+    const cancelled = state().byId[TKT];
+    expect(cancelled).toMatchObject({ status: 'cancelled', phase: 'cancelled' });
+    // its answer still says "ticketed, upcoming": it predates the cancellation
+    gate.resolve();
+    expect(await refresh).toBe(cancelled);
+    expect(state().byId[TKT]).toBe(cancelled);
+    expect(state().byPhase.upcoming.ids).not.toContain(TKT);
+    // the booking stays flagged: the next read asks the backend again
+    const reads = log.filter((e) => e.method === 'GET' && e.path.startsWith(ORDERS)).length;
+    await trips.get(TKT);
+    expect(log.filter((e) => e.method === 'GET' && e.path.startsWith(ORDERS))).toHaveLength(
+      reads + 1
+    );
+  });
+
+  it('keeps a listing asked for before a servicing action from bringing the old trip back', async () => {
+    const gate = deferred();
+    let hold = false;
+    const { trips, state } = setup({
+      extra: [
+        http.get(`${BASE}/v1/me/trips`, async () => {
+          if (!hold) return undefined;
+          hold = false;
+          // the page was put together before the booking was voided
+          const body = {
+            data: { items: [{ id: HLD, status: 'on_hold', itinerary: { offers: [] } }] },
+          };
+          await gate.promise;
+          return HttpResponse.json(body);
+        }),
+      ],
+    });
+    await trips.list();
+    hold = true;
+    const page = trips.list();
+    await delay(10);
+    await trips.void(HLD);
+    gate.resolve();
+    const items = (await page).items;
+    expect(items.map((t) => t.status)).toEqual(['cancelled']);
+    expect(state().byId[HLD]).toMatchObject({ status: 'cancelled', phase: 'cancelled' });
+    expect(state().byPhase.upcoming.ids).toEqual([]);
+  });
+
+  it('shares a cancellation submitted twice and never announces one that failed', async () => {
+    const { trips, state, log, emitted } = setup();
+    await trips.get(TKT);
+    const quote = await trips.cancellation.quote(TKT);
+    const params = { refundMethod: 'original', acknowledge: true };
+    const [a, b] = await Promise.all([
+      trips.cancellation.confirm(quote.id, params),
+      trips.cancellation.confirm(quote.id, params),
+    ]);
+    expect(b).toBe(a);
+    expect(log.filter((e) => e.path.endsWith('/confirm'))).toHaveLength(1);
+    expect(emitted('trip:cancelled')).toHaveLength(1);
+    expect(state().refunds[TKT]).toHaveLength(1);
+
+    // a backend that reports the cancellation as failed cancelled nothing
+    const other = setup({
+      extra: [
+        http.post(`${BASE}/v1/bookings/:id/cancellations/:quoteId/confirm`, () =>
+          HttpResponse.json({ data: { id: 'cxl_failed', status: 'failed' } })
+        ),
+      ],
+    });
+    await other.trips.get(HLD);
+    const second = await other.trips.cancellation.quote(HLD);
+    const failed = await other.trips.cancellation.confirm(second.id, params);
+    expect(failed).toEqual({ id: 'cxl_failed', bookingId: HLD, status: 'failed' });
+    expect(other.state().byId[HLD]).toMatchObject({ status: 'on_hold', phase: 'upcoming' });
+    expect(other.emitted('trip:cancelled')).toEqual([]);
+    // what the booking looks like now is for the backend to say
+    await other.trips.get(HLD);
+    expect(other.log.filter((e) => e.method === 'GET')).toHaveLength(2);
+    // a reason has a length limit here as it has on the quote
+    const third = await other.trips.cancellation.quote(HLD);
+    expect(
+      issues(
+        await rejection(() =>
+          other.trips.cancellation.confirm(third.id, { ...params, reason: 'x'.repeat(2001) })
+        )
+      )
+    ).toEqual(['reason:maxLength']);
+  });
+
+  it('answers a disruption, voids and pays once when asked twice', async () => {
+    const gate = deferred();
+    const paid = { id: HLD, status: 'ticketed', itinerary: { offers: [] }, availableActions: [] };
+    const payments = paymentsPort(async () => {
+      await gate.promise;
+      return { intent: { id: 'pi_hold', status: 'succeeded' }, booking: paid };
+    });
+    const { trips, log, emitted } = setup({ payments });
+    await trips.list();
+    const pays = [trips.payNow(HLD, CARD), trips.payNow(HLD, CARD)];
+    gate.resolve();
+    const [p1, p2] = await Promise.all(pays);
+    expect(p2).toBe(p1);
+    expect(payments.pay).toHaveBeenCalledTimes(1);
+
+    await trips.disruptions('bkg_disrupted');
+    const [t1, t2] = await Promise.all([
+      trips.disruptions.respond('bkg_disrupted', 'dsr_0001', { optionId: 'opt_accept' }),
+      trips.disruptions.respond('bkg_disrupted', 'dsr_0001', { optionId: 'opt_accept' }),
+    ]);
+    expect(t2).toBe(t1);
+    expect(log.filter((e) => e.path.endsWith('/respond'))).toHaveLength(1);
+    expect(emitted('trip:changed')).toHaveLength(1);
+
+    const other = setup();
+    await other.trips.list();
+    const [v1, v2] = await Promise.all([other.trips.void(HLD), other.trips.void(HLD)]);
+    expect(v2).toBe(v1);
+    expect(other.log.filter((e) => e.method === 'DELETE')).toHaveLength(1);
+    expect(other.emitted('trip:cancelled')).toHaveLength(1);
+  });
+
+  it('takes a paid order through quote and confirm even when no ticket was issued', async () => {
+    // paid, waiting for its tickets: deleting the order would leave no refund record
+    const ledger = { paid: { amount: '18250.00', currency: 'INR' } };
+    const { trips, log } = setup({
+      backend: { voidable: [HLD] },
+      orders: {
+        meta: (id) => (id === HLD ? { status: 'confirmed', payment: ledger } : undefined),
+      },
+    });
+    const cancellation = await trips.void(HLD);
+    expect(log.map((e) => `${e.method} ${e.path}`)).toEqual([
+      `GET ${ORDERS}/${enc(HLD)}`,
+      `POST /v1/bookings/${enc(HLD)}/cancellations/quote`,
+      `POST /v1/bookings/${enc(HLD)}/cancellations/cnq_1/confirm`,
+    ]);
+    expect(cancellation.status).toBe('cancelled');
+  });
+
+  it('hands back the cached trip when the re-read after an action fails', async () => {
+    const { trips, state, emitted } = setup({
+      extra: [
+        // the backend applies the answer but does not send the booking along …
+        http.post(`${BASE}/v1/bookings/:id/disruptions/:did/respond`, () =>
+          HttpResponse.json({ data: { accepted: true } })
+        ),
+      ],
+    });
+    const before = await trips.get('bkg_disrupted');
+    // … and the read that follows fails
+    server.use(http.get(`${BASE}${ORDERS}/:id`, () => problem(503, 'UNAVAILABLE')));
+    const trip = await trips.disruptions.respond(
+      'bkg_disrupted',
+      'dsr_0001',
+      { optionId: 'opt_accept' },
+      { retries: 0 }
+    );
+    // the action went through: it is not reported as failed
+    expect(trip).toBe(before);
+    expect(emitted('trip:changed')).toHaveLength(1);
+    expect(state().byId.bkg_disrupted).toBe(before);
+  });
+
+  it('pays for an amendment once and confirms nothing without the money', async () => {
+    const outcome = { intent: { id: 'pi_open', status: 'processing' }, booking: null };
+    const payments = paymentsPort(async () => outcome);
+    const { trips, state, log } = setup({
+      payments,
+      seed: (db) => db.collection('selections').set(TKT, [SEAT]),
+    });
+    await trips.amendment.quote(TKT);
+    const pending = state().pendingAmendment;
+    expect(await trips.amendment.confirm(TKT, { payment: CARD })).toEqual({
+      booking: null,
+      intent: outcome.intent,
+    });
+    expect(state().pendingAmendment).toBe(pending);
+    expect(log.filter((e) => e.path.endsWith('/amendments/confirm'))).toEqual([]);
+    // the payment goes through, the confirm fails, the customer tries again
+    outcome.intent = { id: 'pi_paid', status: 'succeeded' };
+    const failed = await rejection(() =>
+      trips.amendment.confirm(TKT, { payment: CARD }, undefined, {
+        headers: { 'X-Mock-Scenario': 'error' },
+        retries: 0,
+      })
+    );
+    expect(failed.status).toBe(500);
+    const result = await trips.amendment.confirm(TKT);
+    expect(result.intent.id).toBe('pi_paid');
+    expect(payments.pay).toHaveBeenCalledTimes(2);
+    expect(log.filter((e) => e.path.endsWith('/amendments/confirm')).map((e) => e.body)).toEqual([
+      { quoteId: 'amq_1', paymentIntentId: 'pi_paid' },
+      { quoteId: 'amq_1', paymentIntentId: 'pi_paid' },
+    ]);
+    expect(state().pendingAmendment).toBeNull();
+  });
+});
+
+describe('trips — order changes that the order route cannot carry', () => {
+  it('refuses them instead of reporting an empty PATCH as done', async () => {
+    const { trips, log, emitted } = setup();
+    await trips.get(TKT);
+    const requests = log.length;
+    const doc = { number: 'DL-0420110012345', issuingCountry: 'IN', expiry: '2034-05-01' };
+    for (const [call, expected] of [
+      [
+        () =>
+          trips.requests.updateContact(TKT, {
+            emergency: { name: 'Vikram', phone: { countryCode: '91', number: '9811099887' } },
+          }),
+        ['contact.emergency:unsupported'],
+      ],
+      [
+        () => trips.requests.updateContact(TKT, { address: 'Lodhi Road', language: '' }),
+        ['contact.address:type', 'contact.language:type'],
+      ],
+      // nothing of it is something the order route can take
+      [() => trips.requests.updateContact(TKT, { purpose: 'invoice' }), ['contact:unsupported']],
+      [
+        () =>
+          trips.requests.updateDocuments(TKT, {
+            passengerId: '1',
+            documents: [
+              { ...doc, type: 'driving_licence' },
+              { ...doc, type: 'other' },
+              { ...doc, type: 'visa' },
+            ],
+          }),
+        ['documents[0].type:unsupported', 'documents[1].type:unsupported'],
+      ],
+      // valid today, but not on the day the trip ends (November 2027)
+      [
+        () =>
+          trips.requests.updateDocuments(TKT, {
+            passengerId: '1',
+            documents: [{ ...doc, type: 'passport', expiry: '2027-06-30' }],
+          }),
+        ['documents[0].expiry:documentExpiry'],
+      ],
+      // a traveler the cached trip does not have is refused without asking
+      [
+        () =>
+          trips.requests.updateDocuments(TKT, {
+            passengerId: '9',
+            documents: [{ ...doc, type: 'passport' }],
+          }),
+        ['passengerId:unknown'],
+      ],
+    ]) {
+      const error = await rejection(call);
+      expect(error).toBeInstanceOf(ValidationError);
+      expect(issues(error)).toEqual(expected);
+    }
+    expect(log).toHaveLength(requests);
+    expect(emitted('trip:requestSubmitted')).toEqual([]);
+  });
+
+  it('patches another contact of the order with the fields given only', async () => {
+    const { trips, log } = setup();
+    await trips.requests.updateContact(TKT, { purpose: 'invoice', email: 'billing@example.com' });
+    const patch = log[log.length - 1].body.data;
+    // not the phone and the address of the booking contact
+    expect(patch.contacts).toEqual([{ purpose: 'INVOICE', emailAddress: 'billing@example.com' }]);
+    // naming the booking contact's own purpose changes nothing of the merge
+    await trips.requests.updateContact(TKT, { purpose: 'STANDARD', email: 'me@example.com' });
+    const own = log[log.length - 1].body.data.contacts;
+    expect(own).toHaveLength(1);
+    expect(own[0]).toMatchObject({ purpose: 'STANDARD', emailAddress: 'me@example.com' });
+    expect(own[0].phones).toHaveLength(1);
+  });
+
+  it('checks the dates of a reshop before the trip is read', async () => {
+    const create = vi.fn();
+    const { trips, log } = setup({ modules: { search: { create } } });
+    const A = `${TKT}:1:0`;
+    const error = await rejection(() =>
+      trips.changes.search(TKT, { sliceIds: [A], dates: { [A]: '2026-12-01' } })
+    );
+    expect(issues(error)).toEqual([`dates.${A}:past`]);
+    expect(log).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('reports an unusable refund preview as a backend fault, not as bad input', async () => {
+    const order = structuredClone(ticketedOrder);
+    const preview = (currencyCode) => ({
+      category: 'REFUND',
+      refundingPreview: {
+        totalRefund: { amount: '100.00', currencyCode },
+        farePaid: { amount: '200.00', currencyCode },
+      },
+    });
+    order.data.flightOffers[0].fareRules = { rules: [preview('INR'), preview('EUR')] };
+    const { trips, state } = setup({
+      extra: [
+        http.post(`${BASE}/v1/bookings/:id/cancellations/quote`, () => HttpResponse.json(order)),
+      ],
+    });
+    const error = await rejection(() => trips.cancellation.quote(TKT));
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).not.toBeInstanceOf(ValidationError);
+    expect(error.code).toBe('INVALID_RESPONSE');
+    expect(state().cancelQuote).toBeNull();
+  });
+});
+
 describe('trips — session', () => {
   it('forgets the trips of a user who signs out, and of a previous user', async () => {
     const { trips, state, auth, authenticateAs } = setup();
@@ -3044,8 +3539,8 @@ describe('trips — session', () => {
     expect(state().byId).toEqual({});
   });
 
-  it('keeps an answer that arrives after the user changed out of the store', async () => {
-    const { trips, state, authenticateAs } = setup();
+  it('stops what is in flight when the user changes, whatever tag the request carries', async () => {
+    const { trips, state, authenticateAs, emitted, http: client } = setup();
     let release;
     const gate = new Promise((resolve) => {
       release = resolve;
@@ -3054,15 +3549,95 @@ describe('trips — session', () => {
       http.get(`${BASE}/v1/bookings/:id/disruptions`, async () => {
         await gate;
         return HttpResponse.json({ data: [{ id: 'dsr_late', type: 'cancellation', options: [] }] });
+      }),
+      http.get(`${BASE}/v1/me/trips`, async () => {
+        await gate;
+        return HttpResponse.json({ data: { items: [{ id: 'ord_late', status: 'ticketed' }] } });
       })
     );
-    const pending = trips.disruptions('bkg_disrupted', { tag: 'kept' });
+    // a tag of the caller's own keeps the request out of http.abort('trips') — not out of this
+    const tagged = rejection(() => trips.disruptions('bkg_disrupted', { tag: 'mine' }));
+    const listed = rejection(() => trips.list({}, { tag: 'mine' }));
     await delay(20);
+    expect(client.inflight('mine')).toBe(2);
     authenticateAs({ ...TEST_USER, id: 'u_other' });
     release();
-    const list = await pending;
-    expect(list.map((d) => d.id)).toEqual(['dsr_late']);
+    for (const error of [await tagged, await listed]) {
+      expect(error).toBeInstanceOf(AbortError);
+      expect(error.reason).toBe('session_changed');
+    }
+    expect(client.inflight()).toBe(0);
+    // nothing of the previous user is stored or announced to the next one
     expect(state().disruptions).toEqual({});
+    expect(state().byId).toEqual({});
+    expect(emitted('trip:disruption')).toEqual([]);
+    expect(emitted('trips:loaded')).toEqual([]);
+  });
+
+  it('keeps an answer of a sibling that arrives after the user changed out of the store', async () => {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const found = { id: 'bkg_ref', status: 'ticketed', itinerary: { offers: [] } };
+    const retrieve = vi.fn(async () => {
+      await gate;
+      return found;
+    });
+    const { trips, state, authenticateAs } = setup({ modules: { booking: { retrieve } } });
+    const pending = trips.byReference({ reference: 'Q8ZX4M', lastName: 'Sharma' });
+    authenticateAs({ ...TEST_USER, id: 'u_other' });
+    release();
+    expect((await pending).id).toBe('bkg_ref');
+    expect(state().byId).toEqual({});
+    expect(state().current).toBeNull();
+  });
+
+  it("runs every request under the caller's signal as well as its own", async () => {
+    const { trips, log } = setup();
+    const bad = await rejection(() => trips.checkIn(TKT, { signal: 'now' }));
+    expect(bad).toBeInstanceOf(ValidationError);
+    expect(log).toEqual([]);
+    const controller = new AbortController();
+    controller.abort();
+    expect(await rejection(() => trips.get(TKT, {}, { signal: controller.signal }))).toBeInstanceOf(
+      AbortError
+    );
+    expect(log).toEqual([]);
+    // an abort of the caller's stops that request only
+    const mine = new AbortController();
+    const stopped = rejection(() => trips.list({ phase: 'past' }, { signal: mine.signal }));
+    const kept = trips.list();
+    mine.abort();
+    expect(await stopped).toBeInstanceOf(AbortError);
+    expect((await kept).items).toHaveLength(3);
+  });
+
+  it('never lets the HTTP layer cache or share a request about a booking', async () => {
+    const { trips, log, storage } = setup();
+    // the caller asks for both: a trip carries traveler documents and must not reach storage
+    const opts = { cache: { ttlMs: 60000 }, dedupe: true };
+    const [a, b] = await Promise.all([trips.get(TKT, {}, opts), trips.get(TKT, {}, opts)]);
+    expect(a.id).toBe(TKT);
+    expect(b.id).toBe(TKT);
+    await trips.get(TKT, { fresh: true }, opts);
+    // three reads, three requests: nothing was answered by a cache or by a request in flight
+    expect(log.filter((e) => e.method === 'GET')).toHaveLength(3);
+    await trips.list({}, opts);
+    await trips.list({}, opts);
+    expect(log.filter((e) => e.path === '/v1/me/trips')).toHaveLength(2);
+    expect(storage.keys('cache:')).toEqual([]);
+    // a flight looked up by its designator is public: there the caller's choice stands
+    const flight = { carrier: 'AI', flightNumber: '865', date: '2027-11-20' };
+    await trips.flightStatus(flight, opts);
+    await trips.flightStatus(flight, opts);
+    expect(log.filter((e) => e.path === '/v1/flights/status')).toHaveLength(1);
+    expect(storage.keys('cache:')).toHaveLength(1);
+    // … but not for the flights of a booking
+    await trips.flightStatus(TKT, opts);
+    await trips.flightStatus(TKT, opts);
+    expect(log.filter((e) => e.path === '/v1/flights/status')).toHaveLength(3);
+    expect(storage.keys('cache:')).toHaveLength(1);
   });
 
   it('sends the scoped token of a booking a guest retrieved', async () => {
@@ -3157,6 +3732,7 @@ describe('trips.destroy', () => {
       trips,
       state,
       events,
+      emitted,
       clock,
       timers,
       http: client,
@@ -3179,12 +3755,19 @@ describe('trips.destroy', () => {
     await trips.amendment.quote(TKT);
     expect(timers()).toBe(3);
     const pending = rejection(() => trips.checkIn(TKT));
+    // a tag of the caller's own does not keep a request alive either
+    const tagged = rejection(() => trips.checkIn(HLD, { tag: 'mine' }));
     await vi.advanceTimersByTimeAsync(0);
     expect(client.inflight('trips')).toBe(1);
+    expect(client.inflight('mine')).toBe(1);
     const before = state();
+    const announced = emitted().length;
     trips.destroy();
     release();
-    expect(await pending).toBeInstanceOf(AbortError);
+    for (const error of [await pending, await tagged]) {
+      expect(error).toBeInstanceOf(AbortError);
+      expect(error.reason).toBe('destroyed');
+    }
     expect(client.inflight()).toBe(0);
     expect(timers()).toBe(0);
     expect(events.listenerCount('ancillaries:changed')).toBe(onAncillaries - 1);
@@ -3195,6 +3778,13 @@ describe('trips.destroy', () => {
     await vi.advanceTimersByTimeAsync(HOUR);
     events.emit('ancillaries:changed', { context: { bookingId: TKT }, selected: [] });
     expect(state()).toBe(before);
+    // … and nothing of the module is announced (the test's own event and http:* aside)
+    expect(
+      emitted()
+        .slice(announced)
+        .map((e) => e.type)
+        .filter((type) => type.startsWith('trip'))
+    ).toEqual([]);
     for (const call of [
       () => trips.list(),
       () => trips.get(TKT),

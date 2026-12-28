@@ -10,13 +10,21 @@
  * passes, documents, invoices, alerts, pay‑now, void and rating. It owns the `trips` slice `{ byId,
  * byPhase, current, changeOptions, changeQuote, cancelQuote, refunds, disruptions,
  * pendingAmendment }`, which is memory‑only and flagged `secret` because a trip carries traveler
- * documents. It must not: reach the network other than through `ctx.http` and the endpoint keys of
- * `core/endpoints.js`, import another domain module (siblings — `booking`, `search`, `ancillaries` —
- * are reached lazily through `ctx.modules`, payments only through the `ctx.payments` port), build
- * or parse Amadeus payloads itself (that is the adapters' job), keep module‑level mutable state,
- * start a timer outside `ctx.timers` (the only timers are the quote expiries, cleared by
- * `destroy()`), persist anything, log through `console` or throw anything but the classes of
- * `errors/index.js`.
+ * documents. Safety rules it keeps: every request runs under an abort handle of the module (so
+ * `destroy()` and a change of the signed‑in user stop it whatever tag the caller gave it, and an
+ * answer that still arrives is never stored or announced), is never cached nor answered by an
+ * identical request in flight; a read that was asked for before a servicing action changed the
+ * booking does not overwrite its result; only the latest `get` / `byReference` chooses
+ * `trips.current`; a confirm (change, cancellation, amendment, disruption answer, void, pay‑now)
+ * called twice while it runs is sent once; money is collected once per quote and a confirm is only
+ * sent for a payment that went through. It must not: reach the network other than through
+ * `ctx.http` and the endpoint keys of `core/endpoints.js`, import another domain module (siblings —
+ * `booking`, `search`, `ancillaries` — are reached lazily through `ctx.modules`, payments only
+ * through the `ctx.payments` port), build or parse Amadeus payloads itself (that is the adapters'
+ * job), report an order change as done that the order route cannot carry, keep module‑level
+ * mutable state, start a timer outside `ctx.timers` (the only timers are the quote expiries,
+ * cleared by `destroy()`), persist anything, log through `console` or throw anything but the
+ * classes of `errors/index.js`.
  */
 
 import {
@@ -24,6 +32,8 @@ import {
   ApiError,
   NotFoundError,
   OfferExpiredError,
+  OfferUnavailableError,
+  PaymentError,
   ServicingError,
   UnsupportedError,
   ValidationError,
@@ -38,6 +48,7 @@ import {
   toTrip,
 } from '../adapters/amadeus/orders.js';
 import { fromFlightOffer } from '../adapters/amadeus/search.js';
+import { combineSignals } from '../utils/async.js';
 import { addDays, diffDays, today as todayIn } from '../utils/datetime.js';
 import { isNegative, isZero, money } from '../utils/money.js';
 import { isPlainObject } from '../utils/object.js';
@@ -302,10 +313,10 @@ const DOCUMENT_TYPES = Object.freeze([
 /** Traveler fields a name correction may carry. */
 const NAME_FIELDS = Object.freeze(['firstName', 'middleName', 'lastName', 'secondLastName']);
 const CORRECTION_FIELDS = Object.freeze([...NAME_FIELDS, 'title', 'gender', 'dob']);
+/** Contact fields the order route can carry (the emergency contact is not one of them, C‑26). */
 const CONTACT_FIELDS = Object.freeze([
   'email',
   'phone',
-  'emergency',
   'address',
   'gst',
   'language',
@@ -821,6 +832,18 @@ export function createTripsModule(ctx) {
   const stale = new Set();
   /** Bookings whose whole refund list was fetched (a refund learnt on the way does not count). @type {Set<string>} */
   const refundsLoaded = new Set();
+  /** Abort handles of the requests in flight (see `send`). @type {Set<AbortController>} */
+  const inflight = new Set();
+  /** Counts the calls that choose `trips.current`: only the latest of them may set it. */
+  let selection = 0;
+  /** Counts the servicing actions that changed a booking; `written` keeps the count each booking was last changed at. */
+  let writes = 0;
+  /** @type {Map<string, number>} */
+  const written = new Map();
+  /** Confirms in flight by what they confirm: a second call (a double submit) shares the first. @type {Map<string, Promise<any>>} */
+  const running = new Map();
+  /** Payments that went through for a quote whose confirm has not succeeded yet, by quote. @type {Map<string, PaymentIntent>} */
+  const collected = new Map();
   /**
    * Facade fields an order answer did not state, by trip read from it (Amadeus has no source for
    * them): what the cached trip says about them stays valid — see `putTrips`.
@@ -852,12 +875,41 @@ export function createTripsModule(ctx) {
     if (next === owner) return;
     owner = next;
     generation += 1;
+    // what the previous user had running is not something the next one can share
+    running.clear();
+    written.clear();
+    abortInflight('session_changed');
     try {
       ctx.http.abort(TAG, 'session_changed');
     } catch {
       // nothing in flight to abort
     }
     forgetAll('trips/session');
+  }
+
+  /** @param {'destroyed'|'session_changed'} reason @returns {AbortError} */
+  function aborted(reason) {
+    return new AbortError(
+      reason === 'destroyed'
+        ? 'The trips module was destroyed'
+        : 'The signed-in user changed while the trips request was running',
+      { reason }
+    );
+  }
+
+  /**
+   * Abort every request of the module in flight, each with an `AbortError` carrying `reason`.
+   * @param {'destroyed'|'session_changed'} reason
+   */
+  function abortInflight(reason) {
+    for (const controller of [...inflight]) {
+      inflight.delete(controller);
+      try {
+        controller.abort(aborted(reason));
+      } catch {
+        // a listener of the signal failed: the request is aborted all the same
+      }
+    }
   }
 
   // ── state ──
@@ -916,6 +968,14 @@ export function createTripsModule(ctx) {
   /** @param {number} gen @returns {boolean} whether an answer started at `gen` may still be stored */
   function isCurrent(gen) {
     return !destroyed && gen === generation;
+  }
+
+  /**
+   * Announce something on the client's event bus — never once the module is destroyed.
+   * @param {string} event @param {Record<string, unknown>} payload
+   */
+  function emit(event, payload) {
+    if (!destroyed) ctx.events.emit(event, payload);
   }
 
   /** @param {string} id @returns {TripRecord|undefined} the cached trip */
@@ -982,18 +1042,29 @@ export function createTripsModule(ctx) {
    * Store trips: `byId`, the phase buckets, and `current` when it is one of them (or `select`ed).
    * What only the cached trip knows survives a re‑read that does not carry it (`inherit`). `how.page`
    * records a page of `trips.list` in the bucket of its phase: the first page replaces the ids
-   * listed so far, a page asked with a cursor is appended.
+   * listed so far, a page asked with a cursor is appended. `how.since` marks a read (the value of
+   * `writes` when it was asked for): a booking a servicing action changed since then keeps its
+   * cached trip — the read predates the change — and one that is not cached is stored but stays
+   * flagged for a re‑read.
    * @param {TripRecord[]} trips @param {string} action
-   * @param {{ select?: boolean, page?: { phase: Phase, append: boolean, cursor?: string, hasMore: boolean, total?: number } }} [how]
+   * @param {{ select?: boolean, since?: number, page?: { phase: Phase, append: boolean, cursor?: string, hasMore: boolean, total?: number } }} [how]
    * @returns {TripRecord[]} the trips as stored
    */
   function putTrips(trips, action, how = {}) {
     /** @type {TripRecord[]} */
     let stored = trips;
+    /** @type {Set<string>} */
+    const outdated = new Set();
     commit((s) => {
       const byId = { ...s.byId };
+      outdated.clear();
       stored = trips.map((trip) => {
-        const keep = inherit(trip, own(s.byId, trip.id));
+        const cached = own(s.byId, trip.id);
+        if (how.since !== undefined && (written.get(trip.id) || 0) > how.since) {
+          outdated.add(trip.id);
+          if (isPlainObject(cached)) return /** @type {TripRecord} */ (cached);
+        }
+        const keep = inherit(trip, cached);
         byId[trip.id] = keep;
         return keep;
       });
@@ -1015,8 +1086,21 @@ export function createTripsModule(ctx) {
       }
       return { ...s, byId, byPhase: rebucket(byPhase, stored), current };
     }, action);
-    for (const trip of stored) stale.delete(trip.id);
+    for (const trip of stored) {
+      if (outdated.has(trip.id)) stale.add(trip.id);
+      else stale.delete(trip.id);
+    }
     return stored;
+  }
+
+  /**
+   * A servicing action changed this booking on the backend: whatever read of it is in flight was
+   * asked for before that and must not overwrite what the action leaves in the store.
+   * @param {string} id
+   */
+  function touch(id) {
+    writes += 1;
+    written.set(id, writes);
   }
 
   /**
@@ -1085,6 +1169,9 @@ export function createTripsModule(ctx) {
     for (const key of [...timers.keys()]) disarm(key);
     stale.clear();
     refundsLoaded.clear();
+    collected.clear();
+    // a `get` still in flight must not bring back a selection that was dropped
+    selection += 1;
     commit((s) => {
       const empty =
         Object.keys(s.byId).length === 0 &&
@@ -1104,9 +1191,75 @@ export function createTripsModule(ctx) {
 
   /** @throws {AbortError} once the module is destroyed */
   function alive() {
-    if (destroyed) {
-      throw new AbortError('The trips module was destroyed', { reason: 'destroyed' });
+    if (destroyed) throw aborted('destroyed');
+  }
+
+  /**
+   * @param {number} gen  the generation a piece of work started in
+   * @throws {AbortError} when the module was destroyed or the signed‑in user changed since
+   */
+  function belongs(gen) {
+    alive();
+    if (gen !== generation) throw aborted('session_changed');
+  }
+
+  /**
+   * Send one request and hand its outcome back only while it still belongs. The request runs under
+   * an abort handle of the module next to the caller's `opts.signal`, so `destroy()` and a change of
+   * the signed‑in user stop it whatever tag it carries (even before it reaches the network — it
+   * would otherwise leave with the next user's credentials); an answer or a failure that still
+   * arrives afterwards is replaced by an `AbortError`, so nothing of it is stored or announced.
+   * @param {'get'|'post'|'patch'|'delete'|'upload'|'download'} method
+   * @param {string} path
+   * @param {...any} rest  as the `http` method takes them: `(options)` for `get` / `delete` /
+   *   `download`, `(body, options)` for the others
+   * @returns {Promise<any>}
+   * @throws {AbortError}
+   * @throws {ValidationError} when `options.signal` is not an abort signal
+   */
+  async function send(method, path, ...rest) {
+    alive();
+    const gen = generation;
+    const bodiless = method === 'get' || method === 'delete' || method === 'download';
+    const options = /** @type {Record<string, any>} */ ((bodiless ? rest[0] : rest[1]) || {});
+    const controller = new AbortController();
+    const signal = combineSignals(options.signal, controller.signal);
+    const request = { ...options, signal };
+    const client = /** @type {Record<string, any>} */ (ctx.http);
+    inflight.add(controller);
+    try {
+      const res = bodiless
+        ? await client[method](path, request)
+        : await client[method](path, rest[0], request);
+      belongs(gen);
+      return res;
+    } catch (e) {
+      if (!(e instanceof AbortError)) belongs(gen);
+      throw e;
+    } finally {
+      inflight.delete(controller);
+      // settled: aborting the handle only releases what the combined signal holds on the caller's
+      controller.abort();
     }
+  }
+
+  /**
+   * Run a confirm once: while the one registered under `key` is in flight, a second call for the
+   * same thing (a double click) gets its outcome instead of confirming — and paying — again.
+   * @template T
+   * @param {string} key @param {() => Promise<T>} run
+   * @returns {Promise<T>}
+   */
+  function once(key, run) {
+    const shared = running.get(key);
+    if (shared) return shared;
+    const promise = run();
+    running.set(key, promise);
+    const done = () => {
+      if (running.get(key) === promise) running.delete(key);
+    };
+    promise.then(done, done);
+    return promise;
   }
 
   /**
@@ -1149,7 +1302,10 @@ export function createTripsModule(ctx) {
   /**
    * Options of one request: the module tag, then the caller's `RequestOpts`, then what the call
    * fixes; for a request about one booking, the guest's scoped token of that booking (the caller's
-   * headers win).
+   * headers win). Never cached and never answered by an identical request in flight, whatever the
+   * caller asks: the HTTP cache is backed by storage and, like the in‑flight dedupe, keyed without
+   * the user — a trip carries traveler documents and must neither be persisted nor be answered to
+   * the next user, and a `fresh` read must not be handed the answer of an older request.
    * @param {RequestOpts|undefined} opts @param {Record<string, unknown>} [extra]
    * @param {string} [bookingId]
    * @returns {Record<string, any>}
@@ -1157,7 +1313,7 @@ export function createTripsModule(ctx) {
   function requestOpts(opts, extra, bookingId) {
     const given = isPlainObject(opts) ? opts : {};
     /** @type {Record<string, any>} */
-    const out = { tag: TAG, ...given, ...(extra || {}) };
+    const out = { tag: TAG, ...given, ...(extra || {}), cache: false, dedupe: false };
     const scoped = scopedHeaders(bookingId);
     if (Object.keys(scoped).length) {
       out.headers = { ...scoped, ...(isPlainObject(given.headers) ? given.headers : {}) };
@@ -1236,6 +1392,56 @@ export function createTripsModule(ctx) {
     return { ...given, metadata };
   }
 
+  /**
+   * Collect what a quote costs through `payments.pay` — once: the intent of a payment that went
+   * through stays on file under `key` until its confirm succeeded, so a confirm that is tried
+   * again after a failure does not charge the customer twice. The intent is handed back whatever
+   * its status; only a `'succeeded'` one may be confirmed (`unpaid`).
+   * @param {string} key @param {string} bookingId @param {Record<string, any>|undefined} payment
+   * @param {string} purpose @param {{ id?: string, total?: Money }} quote
+   * @param {PaymentUiOptions|undefined} ui @param {number} gen
+   * @returns {Promise<PaymentIntent>}
+   * @throws {ApiError} when the port answers without an intent
+   * @throws {AbortError} when the module was destroyed or the user changed while paying
+   */
+  async function collect(key, bookingId, payment, purpose, quote, ui, gen) {
+    const settled = collected.get(key);
+    if (settled) return settled;
+    const paid = await paymentsPort().pay(
+      bookingId,
+      /** @type {any} */ (payParams(payment, purpose, quote)),
+      ui
+    );
+    const intent = isPlainObject(paid) && isPlainObject(paid.intent) ? paid.intent : undefined;
+    if (!intent || !str(intent.id)) throw malformed('payment result');
+    if (intent.status === 'succeeded' && !destroyed && gen === generation) {
+      collected.set(key, /** @type {PaymentIntent} */ (intent));
+    }
+    belongs(gen);
+    return /** @type {PaymentIntent} */ (intent);
+  }
+
+  /**
+   * What a confirm does with a payment that did not go through: a failed or cancelled one is an
+   * error; one that is still open (a full‑page redirect to the bank is under way) is handed back
+   * with `booking: null`, as `payments.pay` does — nothing is confirmed without the money.
+   * @param {PaymentIntent} intent
+   * @returns {{ booking: any, intent: PaymentIntent }|undefined} `undefined` when it succeeded
+   * @throws {PaymentError} for a failed or cancelled payment
+   */
+  function unpaid(intent) {
+    if (intent.status === 'succeeded') return undefined;
+    if (intent.status === 'failed' || intent.status === 'cancelled') {
+      const failure = isPlainObject(intent.failure) ? intent.failure : {};
+      throw new PaymentError(str(failure.message) || 'The payment did not go through', {
+        reason: intent.status === 'cancelled' ? 'cancelled' : 'declined',
+        retryable: failure.retryable !== false,
+        details: { intentId: intent.id, status: intent.status },
+      });
+    }
+    return { booking: null, intent };
+  }
+
   /** Conversion context of the order adapter. */
   function orderCtx() {
     return { now: ctx.now() };
@@ -1293,20 +1499,24 @@ export function createTripsModule(ctx) {
   }
 
   /**
-   * Read a trip from the order route and store it.
-   * @param {string} id @param {RequestOpts|undefined} opts @param {{ select?: boolean }} [how]
+   * Read a trip from the order route and store it. With `how.selection` (the value `selection`
+   * had when the caller chose this trip) it becomes `trips.current` — unless a later call chose
+   * another one meanwhile.
+   * @param {string} id @param {RequestOpts|undefined} opts @param {{ selection?: number }} [how]
    * @returns {Promise<TripRecord>}
    */
   async function fetchTrip(id, opts, how = {}) {
     const gen = generation;
-    const res = await ctx.http.get(
+    const since = writes;
+    const res = await send(
+      'get',
       ctx.endpoints.get('trips.get', { id }),
       requestOpts(opts, undefined, id)
     );
     const trip = tripFromOrder(res);
     if (!trip) throw malformed('flight order');
     if (!isCurrent(gen)) return trip;
-    return putTrips([trip], 'trips/get', { select: how.select === true })[0];
+    return putTrips([trip], 'trips/get', { select: how.selection === selection, since })[0];
   }
 
   /**
@@ -1322,18 +1532,27 @@ export function createTripsModule(ctx) {
   }
 
   /**
-   * The trip after a servicing action: the one the backend answered with, else a fresh read.
+   * The trip after a servicing action: the one the backend answered with, else a fresh read. The
+   * action went through either way: when that read fails, the cached trip is handed back (it stays
+   * flagged for a re‑read) rather than failing an action that cannot be repeated.
    * @param {Record<string, any>} res @param {string} id @param {RequestOpts|undefined} opts
    * @param {number} gen @param {string} action
    * @returns {Promise<TripRecord>}
    */
   async function settleTrip(res, id, opts, gen, action) {
+    touch(id);
     const answered = tripFromAnswer(res);
     if (answered && answered.id === id) {
       return isCurrent(gen) ? putTrips([answered], action)[0] : answered;
     }
     stale.add(id);
-    return fetchTrip(id, opts);
+    try {
+      return await fetchTrip(id, opts);
+    } catch (e) {
+      const known = cachedTrip(id);
+      if (e instanceof AbortError || !known) throw e;
+      return known;
+    }
   }
 
   /**
@@ -1369,7 +1588,7 @@ export function createTripsModule(ctx) {
   /** @param {{ refund: Refund, previous?: Refund }[]} changes */
   function emitRefunds(changes) {
     for (const { refund, previous } of changes) {
-      ctx.events.emit(
+      emit(
         'trip:refundUpdated',
         previous
           ? { bookingId: refund.bookingId, refund, previous }
@@ -1390,7 +1609,7 @@ export function createTripsModule(ctx) {
       }),
       'trips/request'
     );
-    ctx.events.emit('trip:requestSubmitted', { bookingId, request, ...(extra || {}) });
+    emit('trip:requestSubmitted', { bookingId, request, ...(extra || {}) });
   }
 
   // ── listing and reading ──
@@ -1444,7 +1663,8 @@ export function createTripsModule(ctx) {
     if (typeof p.includeLocks === 'boolean') query.includeLocks = p.includeLocks;
 
     const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('trips.list'), withQuery(opts, query));
+    const since = writes;
+    const res = await send('get', ctx.endpoints.get('trips.list'), withQuery(opts, query));
     const meta = isPlainObject(res.meta) ? res.meta : {};
     const body = /** @type {Record<string, any>} */ (isPlainObject(res.data) ? res.data : {});
     const now = ctx.now();
@@ -1477,6 +1697,7 @@ export function createTripsModule(ctx) {
         'trips/list',
         listed
           ? {
+              since,
               page: {
                 phase: listed,
                 append: Boolean(cursor),
@@ -1485,14 +1706,14 @@ export function createTripsModule(ctx) {
                 total: totalValue,
               },
             }
-          : {}
+          : { since }
       );
     }
     /** @type {import('../types.js').Page<Trip>} */
     const page = { items: stored, hasMore };
     if (next) page.cursor = next;
     if (totalValue !== undefined) page.total = totalValue;
-    ctx.events.emit('trips:loaded', {
+    emit('trips:loaded', {
       phase,
       trips: stored,
       ids: stored.map((trip) => trip.id),
@@ -1518,14 +1739,17 @@ export function createTripsModule(ctx) {
     alive();
     const id = requireId(bookingId, 'bookingId');
     const o = objectArg(options, 'options');
+    // the latest call chooses `trips.current`: a slower, older read must not take it back
+    selection += 1;
+    const chosen = selection;
     const hit = o.fresh === true || stale.has(id) ? undefined : cachedTrip(id);
     if (hit) {
       commit((s) => (s.current === hit ? s : { ...s, current: hit }), 'trips/current');
-      ctx.events.emit('trip:loaded', { bookingId: id, trip: hit, fromCache: true });
+      emit('trip:loaded', { bookingId: id, trip: hit, fromCache: true });
       return hit;
     }
-    const trip = await fetchTrip(id, opts, { select: true });
-    ctx.events.emit('trip:loaded', { bookingId: id, trip, fromCache: false });
+    const trip = await fetchTrip(id, opts, { selection: chosen });
+    emit('trip:loaded', { bookingId: id, trip, fromCache: false });
     return trip;
   }
 
@@ -1570,6 +1794,9 @@ export function createTripsModule(ctx) {
     if (email) lookup.email = email;
 
     const gen = generation;
+    const since = writes;
+    selection += 1;
+    const chosen = selection;
     const booking = sibling('booking');
     /** @type {TripRecord|undefined} */
     let trip;
@@ -1578,7 +1805,8 @@ export function createTripsModule(ctx) {
       if (!isDomainBooking(found)) throw malformed('booking');
       trip = toTripRecord(found, ctx.now());
     } else {
-      const res = await ctx.http.get(
+      const res = await send(
+        'get',
         ctx.endpoints.get('trips.byReference'),
         withQuery(opts, { ...lookup, originSystemCode: 'GDS' })
       );
@@ -1592,7 +1820,7 @@ export function createTripsModule(ctx) {
       keepScopedToken(trip.id, str(meta.accessToken) || str(meta.scopedToken) || str(meta.token));
     }
     if (!isCurrent(gen)) return trip;
-    return putTrips([trip], 'trips/byReference', { select: true })[0];
+    return putTrips([trip], 'trips/byReference', { select: chosen === selection, since })[0];
   }
 
   // ── pure view helpers ──
@@ -1858,10 +2086,16 @@ export function createTripsModule(ctx) {
       query = { bookingId };
     }
     const gen = generation;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('trips.flightStatus'),
-      withQuery(opts, query, bookingId)
-    );
+    const options = withQuery(opts, query, bookingId);
+    if (!bookingId) {
+      // a flight looked up by its designator is public data: the caller's cache / dedupe stand
+      const given = /** @type {Record<string, any>} */ (isPlainObject(opts) ? opts : {});
+      for (const key of ['cache', 'dedupe']) {
+        if (hasOwn(given, key)) options[key] = given[key];
+        else delete options[key];
+      }
+    }
+    const res = await send('get', ctx.endpoints.get('trips.flightStatus'), options);
     const statuses = objects(rowsOf(res.data, 'flight status')).map(asFlightStatus);
     if (bookingId && isCurrent(gen)) {
       patchTrip(bookingId, () => ({ flightStatuses: statuses }), 'trips/flightStatus');
@@ -1879,7 +2113,8 @@ export function createTripsModule(ctx) {
   async function checkIn(bookingId, opts = {}) {
     alive();
     const id = requireId(bookingId, 'bookingId');
-    const res = await ctx.http.get(
+    const res = await send(
+      'get',
       ctx.endpoints.get('trips.checkIn', { id }),
       requestOpts(opts, undefined, id)
     );
@@ -1896,7 +2131,8 @@ export function createTripsModule(ctx) {
   async function boardingPasses(bookingId, opts = {}) {
     alive();
     const id = requireId(bookingId, 'bookingId');
-    const res = await ctx.http.get(
+    const res = await send(
+      'get',
       ctx.endpoints.get('trips.boardingPasses', { id }),
       requestOpts(opts, undefined, id)
     );
@@ -1918,7 +2154,8 @@ export function createTripsModule(ctx) {
     const id = requireId(bookingId, 'bookingId');
     const booking = sibling('booking');
     if (booking && typeof booking.documents === 'function') return booking.documents(id, opts);
-    const res = await ctx.http.get(
+    const res = await send(
+      'get',
       ctx.endpoints.get('booking.documents', { id }),
       requestOpts(opts, undefined, id)
     );
@@ -1941,7 +2178,8 @@ export function createTripsModule(ctx) {
     const kind = requireId(type, 'type');
     const booking = sibling('booking');
     if (booking && typeof booking.download === 'function') return booking.download(id, kind, opts);
-    return ctx.http.download(
+    return send(
+      'download',
       ctx.endpoints.get('booking.download', { id, type: kind }),
       requestOpts(opts, undefined, id)
     );
@@ -1989,7 +2227,8 @@ export function createTripsModule(ctx) {
       } else body.email = String(p.email).trim();
     }
     assertValid(issues, 'invoice request');
-    const res = await ctx.http.post(
+    const res = await send(
+      'post',
       ctx.endpoints.get('trips.invoice.request', { id }),
       body,
       requestOpts(opts, undefined, id)
@@ -2004,7 +2243,7 @@ export function createTripsModule(ctx) {
       status: invoiceDoc.available ? 'done' : 'submitted',
       createdAt: isoOf(ctx.now()),
     };
-    ctx.events.emit('trip:requestSubmitted', { bookingId: id, request, document: invoiceDoc });
+    emit('trip:requestSubmitted', { bookingId: id, request, document: invoiceDoc });
     return invoiceDoc;
   }
 
@@ -2023,7 +2262,8 @@ export function createTripsModule(ctx) {
     alive();
     const id = requireId(bookingId, 'bookingId');
     const gen = generation;
-    const res = await ctx.http.get(
+    const res = await send(
+      'get',
       ctx.endpoints.get('trips.changes.options', { id }),
       requestOpts(opts, undefined, id)
     );
@@ -2107,6 +2347,24 @@ export function createTripsModule(ctx) {
     if (p.cabin !== undefined && p.cabin !== null && !CABINS.includes(p.cabin)) {
       issues.push(issue('cabin', 'enum', 'cabin is not a known cabin class', { allowed: CABINS }));
     }
+    // the dates are checked before the trip is read (which may need the network); whether the
+    // slices and travelers named belong to the booking can only be told once it is known
+    const today = todayIn(undefined, ctx.now());
+    const wanted = sliceIds || [];
+    if (isPlainObject(p.dates)) {
+      for (const sliceId of wanted) {
+        const date = own(p.dates, sliceId);
+        if (date === undefined || date === null || date === '') {
+          issues.push(
+            issue(`dates.${sliceId}`, 'required', `a new date is required for ${sliceId}`)
+          );
+        } else if (!isDateStr(date)) {
+          issues.push(issue(`dates.${sliceId}`, 'date', 'dates must be YYYY-MM-DD dates'));
+        } else if (date < today) {
+          issues.push(issue(`dates.${sliceId}`, 'past', 'the new date must not be in the past'));
+        }
+      }
+    }
     assertValid(issues, 'change search');
     const search = sibling('search');
     if (!search || typeof search.create !== 'function') {
@@ -2114,23 +2372,12 @@ export function createTripsModule(ctx) {
     }
 
     const trip = await loadTrip(id, opts);
-    const today = todayIn(undefined, ctx.now());
     const slices = slicesOf(trip);
-    const wanted = /** @type {string[]} */ (sliceIds);
     wanted.forEach((sliceId, i) => {
       if (!slices.some((slice) => slice.id === sliceId)) {
         issues.push(
           issue(`sliceIds[${i}]`, 'unknown', `${sliceId} is not a slice of this booking`)
         );
-        return;
-      }
-      const date = own(p.dates, sliceId);
-      if (date === undefined || date === null || date === '') {
-        issues.push(issue(`dates.${sliceId}`, 'required', `a new date is required for ${sliceId}`));
-      } else if (!isDateStr(date)) {
-        issues.push(issue(`dates.${sliceId}`, 'date', 'dates must be YYYY-MM-DD dates'));
-      } else if (date < today) {
-        issues.push(issue(`dates.${sliceId}`, 'past', 'the new date must not be in the past'));
       }
     });
     const travelers = objects(trip.travelers);
@@ -2219,7 +2466,8 @@ export function createTripsModule(ctx) {
       undefined;
     if (searchSessionId) body.searchSessionId = searchSessionId;
     const gen = generation;
-    const res = await ctx.http.post(
+    const res = await send(
+      'post',
       ctx.endpoints.get('trips.changes.quote', { id }),
       body,
       requestOpts(opts, undefined, id)
@@ -2259,7 +2507,7 @@ export function createTripsModule(ctx) {
       commit((s) => ({ ...s, changeQuote: /** @type {any} */ (quote) }), 'trips/changeQuote');
       armExpiry('changeQuote', quote);
     }
-    ctx.events.emit('trip:changeQuoted', { bookingId: id, quote });
+    emit('trip:changeQuoted', { bookingId: id, quote });
     return /** @type {ChangeQuote} */ (quote);
   }
 
@@ -2300,6 +2548,8 @@ export function createTripsModule(ctx) {
    */
   function isQuoteExpiry(e) {
     if (e instanceof OfferExpiredError) return true;
+    // sold out / withdrawn flights are gone for another reason than time: not an expiry
+    if (e instanceof OfferUnavailableError) return false;
     if (e instanceof ServicingError) return e.reason === 'quote_expired';
     return e instanceof ApiError && (e.code === 'QUOTE_EXPIRED' || e.status === 410);
   }
@@ -2307,27 +2557,32 @@ export function createTripsModule(ctx) {
   /**
    * The documented error of a confirm whose quote expired (docs/api/08-trips.md): `OfferExpiredError`
    * for a change, `ServicingError{ reason: 'quote_expired' }` for a cancellation or an amendment.
-   * A backend error that already is the documented one is handed back as it is.
+   * A backend error that already is the documented one is handed back as it is — unless a payment
+   * was collected for the quote: the error then names it (`details.paymentIntentId`), so the host
+   * can tell the customer what happens to the money.
    * @param {'changeQuote'|'cancelQuote'|'pendingAmendment'} key
-   * @param {Record<string, any>} quote @param {unknown} [cause]
+   * @param {Record<string, any>} quote @param {unknown} [cause] @param {string} [intentId]
    * @returns {ApiError}
    */
-  function quoteExpiredError(key, quote, cause) {
+  function quoteExpiredError(key, quote, cause, intentId) {
     /** @type {Record<string, any>} */
-    const options = { details: { quoteId: quote.id, bookingId: quote.bookingId } };
+    const details = { quoteId: quote.id, bookingId: quote.bookingId };
+    if (intentId) details.paymentIntentId = intentId;
+    /** @type {Record<string, any>} */
+    const options = { details };
     if (cause instanceof ApiError) {
       options.cause = cause;
       options.requestId = cause.requestId;
       options.problem = cause.problem;
     }
     if (key === 'changeQuote') {
-      if (cause instanceof OfferExpiredError) return cause;
+      if (cause instanceof OfferExpiredError && !intentId) return cause;
       return new OfferExpiredError('The change quote expired; request a new one', {
         ...options,
         offerId: isPlainObject(quote.newOffer) ? quote.newOffer.id : undefined,
       });
     }
-    if (cause instanceof ServicingError) return cause;
+    if (cause instanceof ServicingError && !intentId) return cause;
     if (key === 'pendingAmendment') {
       return new ServicingError('The amendment quote expired; request a new one', {
         ...options,
@@ -2345,18 +2600,20 @@ export function createTripsModule(ctx) {
 
   /**
    * Send the confirm of a quote; a backend that reports the quote expired flags it on file and
-   * rejects with the documented error.
+   * rejects with the documented error. Flights that sold out meanwhile end the quote as well, but
+   * keep their own error (`OfferUnavailableError`).
    * @param {'changeQuote'|'cancelQuote'|'pendingAmendment'} key @param {Record<string, any>} quote
    * @param {string} path @param {Record<string, unknown>} body @param {Record<string, any>} options
    * @returns {Promise<Record<string, any>>}
    */
   async function postConfirm(key, quote, path, body, options) {
     try {
-      return await ctx.http.post(path, body, options);
+      return await send('post', path, body, options);
     } catch (e) {
+      if (e instanceof OfferUnavailableError) expireQuote(key, quote.id);
       if (!isQuoteExpiry(e)) throw e;
       expireQuote(key, quote.id);
-      throw quoteExpiredError(key, quote, e);
+      throw quoteExpiredError(key, quote, e, str(body.paymentIntentId));
     }
   }
 
@@ -2371,7 +2628,12 @@ export function createTripsModule(ctx) {
 
   /**
    * Apply a quoted change. A total above zero is paid first through `payments.pay` (the payment
-   * intent is handed to the backend); a negative one comes back with a refund record.
+   * intent is handed to the backend); a negative one comes back with a refund record. Money is
+   * collected once per quote: when the confirm fails after the payment went through, calling it
+   * again confirms with that payment instead of charging a second time, and a second call while
+   * one is running (a double submit) shares it. Nothing is confirmed without the money: a payment
+   * that is still open when `payments.pay` hands it back (a full‑page redirect to the bank is under
+   * way) resolves `{ booking: null, intent }`, the quote staying on file.
    * Effects: net `POST /v1/bookings/{id}/changes/{quoteId}/confirm` (+ payments) · state
    * `trips.byId`, `trips.changeQuote` (cleared), `trips.refunds`, `booking.current` · emit
    * `trip:changed`.
@@ -2383,6 +2645,7 @@ export function createTripsModule(ctx) {
    * @throws {ValidationError} when the quote is not the one on file, or money is due and no
    *   `payment` is given
    * @throws {OfferExpiredError} when the quote expired
+   * @throws {PaymentError} when the payment failed or was cancelled
    * @throws {UnsupportedError} when money is due and no payments package is configured
    */
   async function changeConfirm(quoteId, options = {}, ui, opts = {}) {
@@ -2395,55 +2658,61 @@ export function createTripsModule(ctx) {
     }
     const quote = heldQuote('changeQuote', quoteId);
     const bookingId = /** @type {string} */ (quote.bookingId);
-    if (hasExpired(quote)) {
-      expireQuote('changeQuote', quote.id);
-      throw quoteExpiredError('changeQuote', quote);
-    }
-    /** @type {{ intent?: PaymentIntent }|undefined} */
-    let paid;
-    if (isPositive(quote.total)) {
-      const port = paymentsPort();
-      requirePayment(o.payment, quote.total);
-      paid = await port.pay(
-        bookingId,
-        /** @type {any} */ (payParams(o.payment, 'change', quote)),
-        ui
-      );
-      alive();
+    const key = `change:${quote.id}`;
+    const due = isPositive(quote.total);
+    // a payment already taken for this quote is confirmed, whatever the clock of this device says
+    if (!collected.has(key)) {
+      if (hasExpired(quote)) {
+        expireQuote('changeQuote', quote.id);
+        throw quoteExpiredError('changeQuote', quote);
+      }
+      if (due) {
+        paymentsPort();
+        requirePayment(o.payment, quote.total);
+      }
     }
     const gen = generation;
-    /** @type {Record<string, unknown>} */
-    const body = {};
-    const intent = paid && isPlainObject(paid.intent) ? paid.intent : undefined;
-    if (intent && str(intent.id)) body.paymentIntentId = intent.id;
-    const res = await postConfirm(
-      'changeQuote',
-      quote,
-      ctx.endpoints.get('trips.changes.confirm', { id: bookingId, quoteId: quote.id }),
-      body,
-      onceOpts(opts, bookingId)
-    );
-    dropQuote('changeQuote', quote.id);
-    const trip = await settleTrip(res, bookingId, opts, gen, 'trips/changed');
-    const refund = isPlainObject(res.data) ? toRefund(res.data.refund, bookingId) : undefined;
-    if (isCurrent(gen)) {
-      syncBookingSlice(trip);
-      if (refund) emitRefunds(putRefunds(bookingId, [refund]));
-    }
-    /** @type {{ booking: Booking, intent?: PaymentIntent, refund?: Refund }} */
-    const result = { booking: trip };
-    if (intent) result.intent = intent;
-    if (refund) result.refund = refund;
-    ctx.events.emit('trip:changed', {
-      bookingId,
-      reason: 'change',
-      trip,
-      booking: trip,
-      quote,
-      ...(intent ? { intent } : {}),
-      ...(refund ? { refund } : {}),
+    return once(key, async () => {
+      /** @type {Record<string, unknown>} */
+      const body = {};
+      /** @type {PaymentIntent|undefined} */
+      let intent;
+      if (due) {
+        intent = await collect(key, bookingId, o.payment, 'change', quote, ui, gen);
+        const open = unpaid(intent);
+        if (open) return open;
+        body.paymentIntentId = intent.id;
+      }
+      const res = await postConfirm(
+        'changeQuote',
+        quote,
+        ctx.endpoints.get('trips.changes.confirm', { id: bookingId, quoteId: quote.id }),
+        body,
+        onceOpts(opts, bookingId)
+      );
+      collected.delete(key);
+      dropQuote('changeQuote', quote.id);
+      const trip = await settleTrip(res, bookingId, opts, gen, 'trips/changed');
+      const refund = isPlainObject(res.data) ? toRefund(res.data.refund, bookingId) : undefined;
+      if (isCurrent(gen)) {
+        syncBookingSlice(trip);
+        if (refund) emitRefunds(putRefunds(bookingId, [refund]));
+      }
+      /** @type {{ booking: Booking, intent?: PaymentIntent, refund?: Refund }} */
+      const result = { booking: trip };
+      if (intent) result.intent = intent;
+      if (refund) result.refund = refund;
+      emit('trip:changed', {
+        bookingId,
+        reason: 'change',
+        trip,
+        booking: trip,
+        quote,
+        ...(intent ? { intent } : {}),
+        ...(refund ? { refund } : {}),
+      });
+      return result;
     });
-    return result;
   }
 
   /**
@@ -2525,7 +2794,8 @@ export function createTripsModule(ctx) {
     if (reason) body.reason = reason;
 
     const gen = generation;
-    const res = await ctx.http.post(
+    const res = await send(
+      'post',
       ctx.endpoints.get('trips.cancellation.quote', { id }),
       body,
       requestOpts(opts, undefined, id)
@@ -2535,11 +2805,17 @@ export function createTripsModule(ctx) {
     /** @type {Record<string, any>|undefined} */
     let quote;
     if (isWireOrder(data)) {
-      quote = fromRefundPreview(res.raw || data, {
-        bookingId: id,
-        id: str(meta.quoteId),
-        expiresAt: str(meta.expiresAt),
-      });
+      try {
+        quote = fromRefundPreview(res.raw || data, {
+          bookingId: id,
+          id: str(meta.quoteId),
+          expiresAt: str(meta.expiresAt),
+        });
+      } catch (e) {
+        // figures in several currencies: the answer is unusable, the caller's input is not at fault
+        if (e instanceof ValidationError) throw malformed('refund preview');
+        throw e;
+      }
       if (!quote) {
         throw new ServicingError('This booking has no refund preview to quote from', {
           action: partial ? 'cancel_partial' : 'cancel',
@@ -2581,23 +2857,25 @@ export function createTripsModule(ctx) {
       commit((s) => ({ ...s, cancelQuote: /** @type {any} */ (held) }), 'trips/cancelQuote');
       armExpiry('cancelQuote', held);
     }
-    ctx.events.emit('trip:cancelQuoted', { bookingId: id, quote: held });
+    emit('trip:cancelQuoted', { bookingId: id, quote: held });
     return /** @type {CancelQuote} */ (held);
   }
 
   /**
    * What a cancellation leaves in the store: the trip the backend answered with, else the cached
-   * one marked cancelled (whole booking) or flagged for a re‑read (partial scope).
+   * one marked cancelled (whole booking) or flagged for a re‑read (a partial scope, or a
+   * cancellation the backend reports as failed — nothing is known to be cancelled then).
    * @param {Record<string, any>} res @param {string} bookingId @param {boolean} whole
-   * @param {number} gen
+   * @param {number} gen @param {boolean} failed
    * @returns {TripRecord|undefined}
    */
-  function applyCancellation(res, bookingId, whole, gen) {
+  function applyCancellation(res, bookingId, whole, gen, failed) {
+    touch(bookingId);
     if (!isCurrent(gen)) return undefined;
     const answered = tripFromAnswer(res);
     if (answered && answered.id === bookingId) return putTrips([answered], 'trips/cancelled')[0];
     stale.add(bookingId);
-    if (!whole) return cachedTrip(bookingId);
+    if (!whole || failed) return cachedTrip(bookingId);
     return patchTrip(
       bookingId,
       (trip) => ({
@@ -2611,7 +2889,8 @@ export function createTripsModule(ctx) {
   }
 
   /**
-   * Cancel what a quote covers and choose where the refund goes. Effects: net `POST
+   * Cancel what a quote covers and choose where the refund goes. A second call for the same quote
+   * while one is running (a double submit) shares it. Effects: net `POST
    * /v1/bookings/{id}/cancellations/{quoteId}/confirm` · state `trips.byId` (phase → cancelled),
    * `trips.cancelQuote` (cleared), `trips.refunds` · emit `trip:cancelled` (telemetry `refund`).
    * @param {string} quoteId
@@ -2619,7 +2898,7 @@ export function createTripsModule(ctx) {
    * @param {RequestOpts} [opts]
    * @returns {Promise<Cancellation>}
    * @throws {ValidationError} for a quote that is not on file, a refund method the quote does not
-   *   offer, or a missing acknowledgement
+   *   offer, a missing acknowledgement or a reason that is too long
    * @throws {ServicingError} `{ action: 'cancel' | 'cancel_partial', reason: 'quote_expired' }`
    */
   async function cancelConfirm(quoteId, params, opts = {}) {
@@ -2646,10 +2925,7 @@ export function createTripsModule(ctx) {
     if (p.acknowledge !== true) {
       issues.push(issue('acknowledge', 'required', 'acknowledge must be true to cancel'));
     }
-    const reason = p.reason === undefined || p.reason === null ? undefined : str(p.reason);
-    if (p.reason !== undefined && p.reason !== null && typeof p.reason !== 'string') {
-      issues.push(issue('reason', 'type', 'reason must be a string'));
-    }
+    const reason = optionalNote(p.reason, 'reason', issues);
     assertValid(issues, 'cancellation');
     const scope = isPlainObject(quote.scope) ? quote.scope : {};
     const whole = strings(scope.passengerIds).length === 0 && strings(scope.sliceIds).length === 0;
@@ -2661,34 +2937,39 @@ export function createTripsModule(ctx) {
     const body = { refundMethod: p.refundMethod, acknowledge: true };
     if (reason) body.reason = reason;
     const gen = generation;
-    const res = await postConfirm(
-      'cancelQuote',
-      quote,
-      ctx.endpoints.get('trips.cancellation.confirm', { id: bookingId, quoteId: quote.id }),
-      body,
-      onceOpts(opts, bookingId)
-    );
-    dropQuote('cancelQuote', quote.id);
-    const data = /** @type {Record<string, any>} */ (isPlainObject(res.data) ? res.data : {});
-    const refund = toRefund(data.refund, bookingId);
-    /** @type {Cancellation} */
-    const cancellation = {
-      id: str(data.id) || `${bookingId}:cancel:${quote.id}`,
-      bookingId,
-      status: CANCELLATION_STATUSES.includes(data.status) ? data.status : 'processing',
-    };
-    if (refund) cancellation.refund = refund;
-    const trip = applyCancellation(res, bookingId, whole, gen);
-    if (refund && isCurrent(gen)) putRefunds(bookingId, [refund]);
-    ctx.events.emit('trip:cancelled', {
-      bookingId,
-      cancellation,
-      partial: !whole,
-      scope,
-      ...(trip ? { trip, booking: trip } : {}),
-      ...(refund ? { refund } : {}),
+    return once(`cancel:${quote.id}`, async () => {
+      const res = await postConfirm(
+        'cancelQuote',
+        quote,
+        ctx.endpoints.get('trips.cancellation.confirm', { id: bookingId, quoteId: quote.id }),
+        body,
+        onceOpts(opts, bookingId)
+      );
+      dropQuote('cancelQuote', quote.id);
+      const data = /** @type {Record<string, any>} */ (isPlainObject(res.data) ? res.data : {});
+      const refund = toRefund(data.refund, bookingId);
+      /** @type {Cancellation} */
+      const cancellation = {
+        id: str(data.id) || `${bookingId}:cancel:${quote.id}`,
+        bookingId,
+        status: CANCELLATION_STATUSES.includes(data.status) ? data.status : 'processing',
+      };
+      if (refund) cancellation.refund = refund;
+      const failed = cancellation.status === 'failed';
+      const trip = applyCancellation(res, bookingId, whole, gen, failed);
+      if (refund && isCurrent(gen)) putRefunds(bookingId, [refund]);
+      // a cancellation the backend reports as failed cancelled nothing: it is not announced
+      if (failed) return cancellation;
+      emit('trip:cancelled', {
+        bookingId,
+        cancellation,
+        partial: !whole,
+        scope,
+        ...(trip ? { trip, booking: trip } : {}),
+        ...(refund ? { refund } : {}),
+      });
+      return cancellation;
     });
-    return cancellation;
   }
 
   /**
@@ -2709,7 +2990,8 @@ export function createTripsModule(ctx) {
       return /** @type {Refund[]} */ (own(read().refunds, id) || []).slice();
     }
     const gen = generation;
-    const res = await ctx.http.get(
+    const res = await send(
+      'get',
       ctx.endpoints.get('trips.refunds', { id }),
       requestOpts(opts, undefined, id)
     );
@@ -2738,7 +3020,8 @@ export function createTripsModule(ctx) {
     alive();
     const id = requireId(refundId, 'refundId');
     const gen = generation;
-    const res = await ctx.http.get(
+    const res = await send(
+      'get',
       ctx.endpoints.get('trips.refundStatus', { id }),
       requestOpts(opts)
     );
@@ -2767,7 +3050,8 @@ export function createTripsModule(ctx) {
     alive();
     const id = requireId(bookingId, 'bookingId');
     const gen = generation;
-    const res = await ctx.http.get(
+    const res = await send(
+      'get',
       ctx.endpoints.get('trips.disruptions', { id }),
       requestOpts(opts, undefined, id)
     );
@@ -2780,8 +3064,7 @@ export function createTripsModule(ctx) {
       (row) => row.status === 'open' && !before.some((known) => known.id === row.id)
     );
     commit((s) => ({ ...s, disruptions: { ...s.disruptions, [id]: rows } }), 'trips/disruptions');
-    for (const disruption of fresh)
-      ctx.events.emit('trip:disruption', { bookingId: id, disruption });
+    for (const disruption of fresh) emit('trip:disruption', { bookingId: id, disruption });
     return rows;
   }
 
@@ -2815,40 +3098,46 @@ export function createTripsModule(ctx) {
       ]);
     }
     const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('trips.disruptions.respond', { id, did }),
-      { optionId },
-      onceOpts(opts, id)
-    );
-    const trip = await settleTrip(res, id, opts, gen, 'trips/disruptionAnswered');
-    // the refund of a refund / voucher answer travels beside the trip, in the envelope `meta`
-    const answerMeta = /** @type {Record<string, any>} */ (isPlainObject(res.meta) ? res.meta : {});
-    const refund = toRefund(answerMeta.refund, id);
-    if (isCurrent(gen)) {
-      commit((s) => {
-        const list = /** @type {Disruption[]|undefined} */ (own(s.disruptions, id));
-        if (!list || !list.some((d) => d.id === did && d.status !== 'responded')) return s;
-        return {
-          ...s,
-          disruptions: {
-            ...s.disruptions,
-            [id]: list.map((d) => (d.id === did ? { ...d, status: 'responded' } : d)),
-          },
-        };
-      }, 'trips/disruptionAnswered');
-      if (refund) emitRefunds(putRefunds(id, [refund]));
-    }
-    const cancelled = trip.phase === 'cancelled';
-    ctx.events.emit(cancelled ? 'trip:cancelled' : 'trip:changed', {
-      bookingId: id,
-      reason: 'disruption',
-      disruptionId: did,
-      optionId,
-      trip,
-      booking: trip,
-      ...(refund ? { refund } : {}),
+    // one answer per disruption: a second call while one is running shares it
+    return once(`respond:${id}:${did}`, async () => {
+      const res = await send(
+        'post',
+        ctx.endpoints.get('trips.disruptions.respond', { id, did }),
+        { optionId },
+        onceOpts(opts, id)
+      );
+      const trip = await settleTrip(res, id, opts, gen, 'trips/disruptionAnswered');
+      // the refund of a refund / voucher answer travels beside the trip, in the envelope `meta`
+      const answerMeta = /** @type {Record<string, any>} */ (
+        isPlainObject(res.meta) ? res.meta : {}
+      );
+      const refund = toRefund(answerMeta.refund, id);
+      if (isCurrent(gen)) {
+        commit((s) => {
+          const list = /** @type {Disruption[]|undefined} */ (own(s.disruptions, id));
+          if (!list || !list.some((d) => d.id === did && d.status !== 'responded')) return s;
+          return {
+            ...s,
+            disruptions: {
+              ...s.disruptions,
+              [id]: list.map((d) => (d.id === did ? { ...d, status: 'responded' } : d)),
+            },
+          };
+        }, 'trips/disruptionAnswered');
+        if (refund) emitRefunds(putRefunds(id, [refund]));
+      }
+      const cancelled = trip.phase === 'cancelled';
+      emit(cancelled ? 'trip:cancelled' : 'trip:changed', {
+        bookingId: id,
+        reason: 'disruption',
+        disruptionId: did,
+        optionId,
+        trip,
+        booking: trip,
+        ...(refund ? { refund } : {}),
+      });
+      return trip;
     });
-    return trip;
   }
 
   // ── post‑booking ancillaries and their amendment ──
@@ -2911,7 +3200,8 @@ export function createTripsModule(ctx) {
     alive();
     const id = requireId(bookingId, 'bookingId');
     const gen = generation;
-    const res = await ctx.http.post(
+    const res = await send(
+      'post',
       ctx.endpoints.get('trips.amendment.quote', { id }),
       {},
       requestOpts(opts, undefined, id)
@@ -2944,7 +3234,10 @@ export function createTripsModule(ctx) {
 
   /**
    * Pay for and apply the add‑ons of a booking that `amendment.quote` priced. A total above zero
-   * is paid through `payments.pay`. Effects: net `POST /v1/bookings/{id}/amendments/confirm`
+   * is paid through `payments.pay` — once per quote: a confirm tried again after the payment went
+   * through does not charge twice, a second call while one is running shares it, and a payment
+   * still open when `payments.pay` hands it back (a full‑page redirect) resolves `{ booking: null,
+   * intent }` without confirming. Effects: net `POST /v1/bookings/{id}/amendments/confirm`
    * (+ payments) · state `trips.byId`, `trips.pendingAmendment` (cleared) · emit `trip:changed`.
    * @param {string} bookingId
    * @param {{ payment?: PayParams }} [options]
@@ -2954,6 +3247,7 @@ export function createTripsModule(ctx) {
    * @throws {ValidationError} for a missing booking id, a malformed `payment` (or none although
    *   money is due), or no quote on file
    * @throws {ServicingError} `{ reason: 'quote_expired' }` when the quote on file expired
+   * @throws {PaymentError} when the payment failed or was cancelled
    * @throws {UnsupportedError} when money is due and no payments package is configured
    */
   async function amendmentConfirm(bookingId, options = {}, ui, opts = {}) {
@@ -2975,53 +3269,63 @@ export function createTripsModule(ctx) {
         ),
       ]);
     }
-    if (hasExpired(pending)) {
-      expireQuote('pendingAmendment', pending.id);
-      throw quoteExpiredError('pendingAmendment', pending);
-    }
     const quote = pending;
-    /** @type {{ intent?: PaymentIntent }|undefined} */
-    let paid;
-    if (isPositive(quote.total)) {
-      const port = paymentsPort();
-      requirePayment(o.payment, quote.total);
-      paid = await port.pay(id, /** @type {any} */ (payParams(o.payment, 'amendment', quote)), ui);
-      alive();
+    const key = `amendment:${id}:${quote.id || quote.expiresAt || ''}`;
+    const due = isPositive(quote.total);
+    // a payment already taken for this quote is confirmed, whatever the clock of this device says
+    if (!collected.has(key)) {
+      if (hasExpired(quote)) {
+        expireQuote('pendingAmendment', quote.id);
+        throw quoteExpiredError('pendingAmendment', quote);
+      }
+      if (due) {
+        paymentsPort();
+        requirePayment(o.payment, /** @type {Money} */ (quote.total));
+      }
     }
     const gen = generation;
-    /** @type {Record<string, unknown>} */
-    const body = {};
-    if (quote.id) body.quoteId = quote.id;
-    const intent = paid && isPlainObject(paid.intent) ? paid.intent : undefined;
-    if (intent && str(intent.id)) body.paymentIntentId = intent.id;
-    const res = await postConfirm(
-      'pendingAmendment',
-      quote,
-      ctx.endpoints.get('trips.amendment.confirm', { id }),
-      body,
-      Object.keys(body).length ? onceOpts(opts, id) : requestOpts(opts, undefined, id)
-    );
-    disarm('pendingAmendment');
-    commit(
-      (s) =>
-        s.pendingAmendment && s.pendingAmendment.bookingId === id
-          ? { ...s, pendingAmendment: null }
-          : s,
-      'trips/amendmentConfirmed'
-    );
-    const trip = await settleTrip(res, id, opts, gen, 'trips/amended');
-    /** @type {{ booking: Booking, intent?: PaymentIntent }} */
-    const result = { booking: trip };
-    if (intent) result.intent = intent;
-    ctx.events.emit('trip:changed', {
-      bookingId: id,
-      reason: 'amendment',
-      trip,
-      booking: trip,
-      items: quote.items,
-      ...(intent ? { intent } : {}),
+    return once(key, async () => {
+      /** @type {Record<string, unknown>} */
+      const body = {};
+      if (quote.id) body.quoteId = quote.id;
+      /** @type {PaymentIntent|undefined} */
+      let intent;
+      if (due) {
+        intent = await collect(key, id, o.payment, 'amendment', quote, ui, gen);
+        const open = unpaid(intent);
+        if (open) return open;
+        body.paymentIntentId = intent.id;
+      }
+      const res = await postConfirm(
+        'pendingAmendment',
+        quote,
+        ctx.endpoints.get('trips.amendment.confirm', { id }),
+        body,
+        Object.keys(body).length ? onceOpts(opts, id) : requestOpts(opts, undefined, id)
+      );
+      collected.delete(key);
+      disarm('pendingAmendment');
+      commit(
+        (s) =>
+          s.pendingAmendment && s.pendingAmendment.bookingId === id
+            ? { ...s, pendingAmendment: null }
+            : s,
+        'trips/amendmentConfirmed'
+      );
+      const trip = await settleTrip(res, id, opts, gen, 'trips/amended');
+      /** @type {{ booking: Booking, intent?: PaymentIntent }} */
+      const result = { booking: trip };
+      if (intent) result.intent = intent;
+      emit('trip:changed', {
+        bookingId: id,
+        reason: 'amendment',
+        trip,
+        booking: trip,
+        items: quote.items,
+        ...(intent ? { intent } : {}),
+      });
+      return result;
     });
-    return result;
   }
 
   // ── service requests ──
@@ -3065,15 +3369,18 @@ export function createTripsModule(ctx) {
     const path = ctx.endpoints.get(key, { id });
     const res =
       typeof FormData !== 'undefined' && body instanceof FormData
-        ? await ctx.http.upload(path, body, requestOpts(opts, undefined, id))
-        : await ctx.http.post(path, body, requestOpts(opts, undefined, id));
+        ? await send('upload', path, body, requestOpts(opts, undefined, id))
+        : await send('post', path, body, requestOpts(opts, undefined, id));
     const request = toServiceRequest(res.data, id);
     if (!request) throw malformed('service request');
     if (isCurrent(gen)) {
-      // a queued request may change the booking later: read it again next time
-      if (request.status === 'done') stale.add(id);
+      // a request applied at once changed the booking: read it again next time
+      if (request.status === 'done') {
+        touch(id);
+        stale.add(id);
+      }
       recordRequest(id, request);
-    } else ctx.events.emit('trip:requestSubmitted', { bookingId: id, request });
+    }
     return request;
   }
 
@@ -3180,19 +3487,28 @@ export function createTripsModule(ctx) {
 
   /**
    * Apply an immediate change to the order (Amadeus `PATCH`, no quote — C‑33) and record it as a
-   * finished service request.
+   * finished service request. A body that carries nothing (the adapter found nothing in the input
+   * the order route can take) is refused: an empty `PATCH` must never be reported as done.
    * @param {string} key  endpoint key
    * @param {string} id @param {string} type @param {{ data: Record<string, unknown> }} body
-   * @param {RequestOpts|undefined} opts
+   * @param {RequestOpts|undefined} opts @param {string} what  issue path of the input
    * @returns {Promise<ServiceRequest>}
+   * @throws {ValidationError} when `body` changes nothing
    */
-  async function patchOrder(key, id, type, body, opts) {
+  async function patchOrder(key, id, type, body, opts, what) {
+    const data = isPlainObject(body) && isPlainObject(body.data) ? body.data : {};
+    if (!Object.keys(data).some((member) => member !== 'type')) {
+      const message = `${what} holds nothing that can be changed on the booking`;
+      throw invalid(message, [issue(what, 'unsupported', message)]);
+    }
     const gen = generation;
-    const res = await ctx.http.patch(
+    const res = await send(
+      'patch',
       ctx.endpoints.get(key, { id }),
       body,
       requestOpts(opts, undefined, id)
     );
+    touch(id);
     const answered = tripFromAnswer(res);
     if (isCurrent(gen)) {
       if (answered && answered.id === id) putTrips([answered], `trips/${type}`);
@@ -3207,19 +3523,23 @@ export function createTripsModule(ctx) {
       createdAt: isoOf(ctx.now()),
     };
     if (isCurrent(gen)) recordRequest(id, request);
-    else ctx.events.emit('trip:requestSubmitted', { bookingId: id, request });
     return request;
   }
 
   /**
    * Update the contact of a booking (applied at once; the fields given replace the current ones).
+   * The order route carries the e‑mail, phone, postal address, company, language and GST details
+   * of a contact — not the emergency contact (Amadeus keeps one per traveler, C‑26), which is
+   * refused rather than reported as done: ask for it with `requests.other`. A `purpose` other than
+   * the booking contact's own (`'invoice'`) patches that contact with the fields given only.
    * Effects: net `PATCH /v1/booking/flight-orders/{id}` (+ `GET` when the order is not cached) ·
    * state `trips.byId`, `trips.byId[id].requests` · emit `trip:requestSubmitted`.
    * @param {string} bookingId
    * @param {Partial<Contact>} contact
    * @param {RequestOpts} [opts]
    * @returns {Promise<ServiceRequest>}
-   * @throws {ValidationError} for an empty contact, an unknown field, a bad e‑mail or phone
+   * @throws {ValidationError} for an empty contact, an unknown field, the emergency contact, a bad
+   *   e‑mail, phone, address or GST block, or nothing the order route can take
    * @throws {ServicingError} when the booking does not allow it
    */
   async function updateContact(bookingId, contact, opts = {}) {
@@ -3233,7 +3553,16 @@ export function createTripsModule(ctx) {
       ]);
     }
     for (const key of Object.keys(contact)) {
-      if (!CONTACT_FIELDS.includes(key)) {
+      if (key === 'emergency') {
+        issues.push(
+          issue(
+            'contact.emergency',
+            'unsupported',
+            'the emergency contact cannot be changed on the booking itself; ask for it with requests.other',
+            { allowed: CONTACT_FIELDS }
+          )
+        );
+      } else if (!CONTACT_FIELDS.includes(key)) {
         issues.push(
           issue(`contact.${key}`, 'unsupported', `${key} is not a contact field`, {
             allowed: CONTACT_FIELDS,
@@ -3247,6 +3576,15 @@ export function createTripsModule(ctx) {
     if (contact.phone !== undefined && !isPhone(/** @type {any} */ (contact.phone))) {
       issues.push(issue('contact.phone', 'phone', 'phone must be { countryCode, number }'));
     }
+    if (contact.address !== undefined && !isPlainObject(contact.address)) {
+      issues.push(issue('contact.address', 'type', 'address must be an object'));
+    }
+    for (const key of ['language', 'company', 'purpose']) {
+      const value = /** @type {Record<string, unknown>} */ (contact)[key];
+      if (value !== undefined && !str(value)) {
+        issues.push(issue(`contact.${key}`, 'type', `${key} must be a non-empty string`));
+      }
+    }
     if (contact.gst !== undefined) {
       const gst = isPlainObject(contact.gst) ? contact.gst : {};
       if (!isGstin(gst.number)) {
@@ -3259,26 +3597,35 @@ export function createTripsModule(ctx) {
     assertValid(issues, 'contact');
     const trip = await loadTrip(id, opts, { raw: true });
     alive();
-    // the whole contact travels (a PATCH replaces it); the GST details only when they are changed
+    // the whole contact travels (a PATCH replaces it); the GST details only when they are changed.
+    // Another contact of the order (`purpose: 'invoice'`) gets the fields given and nothing else:
+    // the booking contact's own phone and address are not its.
     const before = /** @type {Record<string, any>} */ (
       isPlainObject(trip.contact) ? trip.contact : {}
     );
+    const purposeOf = (/** @type {unknown} */ v) => (str(v) || 'standard').toLowerCase();
+    const same =
+      contact.purpose === undefined || purposeOf(contact.purpose) === purposeOf(before.purpose);
     /** @type {Record<string, any>} */
-    const merged = { ...before, ...contact };
+    const merged = same ? { ...before, ...contact } : { ...contact };
+    delete merged.raw;
     if (contact.gst === undefined) delete merged.gst;
     const body = toPatchRequest({ contact: merged }, /** @type {any} */ (trip));
-    return patchOrder('trips.requests.updateContact', id, 'update_contact', body, opts);
+    return patchOrder('trips.requests.updateContact', id, 'update_contact', body, opts, 'contact');
   }
 
   /**
-   * Add travel documents to one traveler of a booking (applied at once). Effects: net `PATCH
-   * /v1/booking/flight-orders/{id}` (+ `GET` when the order is not cached) · state `trips.byId`,
-   * `trips.byId[id].requests` · emit `trip:requestSubmitted`.
+   * Add travel documents to one traveler of a booking (applied at once). A document must be one
+   * an airline booking can hold (passport, national id, visa — C‑24) and be valid on the last day
+   * of travel; anything else is refused rather than left out and reported as done. Effects: net
+   * `PATCH /v1/booking/flight-orders/{id}` (+ `GET` when the order is not cached) · state
+   * `trips.byId`, `trips.byId[id].requests` · emit `trip:requestSubmitted`.
    * @param {string} bookingId
    * @param {{ passengerId: string, documents: TravelDocument[] }} params
    * @param {RequestOpts} [opts]
    * @returns {Promise<ServiceRequest>}
-   * @throws {ValidationError} for an unknown traveler, no document, or an invalid / expired one
+   * @throws {ValidationError} for an unknown traveler, no document, an invalid one, one of a type
+   *   the booking cannot hold, or one that expires before the trip ends
    * @throws {ServicingError} when the booking does not allow it
    */
   async function updateDocuments(bookingId, params, opts = {}) {
@@ -3289,7 +3636,22 @@ export function createTripsModule(ctx) {
     const issues = [];
     const passengerId = str(p.passengerId);
     if (!passengerId) issues.push(issue('passengerId', 'required', 'passengerId is required'));
+    checkPassenger(id, passengerId, 'passengerId', issues);
     const today = todayIn(undefined, ctx.now());
+    /** Issues of one document against a day it must still be valid on. */
+    const validOn = (
+      /** @type {any} */ doc,
+      /** @type {string} */ base,
+      /** @type {string} */ day
+    ) =>
+      documentValid(doc, day).map((found) =>
+        issue(
+          found.path ? `${base}.${found.path}` : base,
+          found.code,
+          found.message || `${found.path || 'document'} is invalid`,
+          found.params
+        )
+      );
     if (!Array.isArray(p.documents) || p.documents.length === 0) {
       issues.push(issue('documents', 'required', 'documents must list at least one document'));
     } else {
@@ -3299,6 +3661,7 @@ export function createTripsModule(ctx) {
           issues.push(issue(base, 'type', `${base} must be a travel document`));
           return;
         }
+        const before = issues.length;
         if (!DOCUMENT_TYPES.includes(doc.type)) {
           issues.push(
             issue(`${base}.type`, 'enum', 'type is not a known document type', {
@@ -3314,13 +3677,15 @@ export function createTripsModule(ctx) {
             issue(`${base}.issuingCountry`, 'pattern', 'issuingCountry must be an ISO country code')
           );
         }
-        for (const found of documentValid(doc, today)) {
+        issues.push(...validOn(doc, base, today));
+        // the order adapter is the judge of what an order can hold: a document it leaves out
+        // (a driving licence, `other`) would otherwise vanish from the PATCH without a word
+        if (issues.length === before && !orderCanHold(doc)) {
           issues.push(
             issue(
-              found.path ? `${base}.${found.path}` : base,
-              found.code,
-              found.message || `${found.path || 'document'} is invalid`,
-              found.params
+              `${base}.type`,
+              'unsupported',
+              `a document of type ${doc.type} cannot be added to an airline booking`
             )
           );
         }
@@ -3334,11 +3699,48 @@ export function createTripsModule(ctx) {
         issue('passengerId', 'unknown', `${passengerId} is not a traveler of this booking`),
       ]);
     }
+    // a document has to outlast the trip, not just today (airport‑local dates, never converted)
+    const lastDay = slicesOf(trip)
+      .map((slice) => dateOf(slice.arrivalAt) || dateOf(slice.departureAt))
+      .reduce((latest, day) => (day && day > latest ? day : latest), today);
+    if (lastDay > today) {
+      p.documents.forEach((doc, i) => {
+        issues.push(
+          ...validOn(doc, `documents[${i}]`, lastDay).filter(
+            (found) => found.code === 'documentExpiry'
+          )
+        );
+      });
+      assertValid(issues, 'travel documents');
+    }
     const body = toPatchRequest(
       { documents: { passengerId, documents: p.documents } },
       /** @type {any} */ (trip)
     );
-    return patchOrder('trips.requests.updateDocuments', id, 'update_documents', body, opts);
+    return patchOrder(
+      'trips.requests.updateDocuments',
+      id,
+      'update_documents',
+      body,
+      opts,
+      'documents'
+    );
+  }
+
+  /**
+   * Whether the order route can hold a travel document: asked of the order adapter, which leaves
+   * out what Amadeus has no document type for (C‑24).
+   * @param {Record<string, any>} doc
+   * @returns {boolean}
+   */
+  function orderCanHold(doc) {
+    try {
+      const probe = toPatchRequest({ documents: { passengerId: '1', documents: [doc] } });
+      const travelers = objects(probe.data.travelers);
+      return travelers.length === 1 && objects(travelers[0].documents).length === 1;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -3466,7 +3868,8 @@ export function createTripsModule(ctx) {
     alive();
     const id = requireId(bookingId, 'bookingId');
     const gen = generation;
-    const res = await ctx.http.get(
+    const res = await send(
+      'get',
       ctx.endpoints.get('trips.requests.list', { id }),
       requestOpts(opts, undefined, id)
     );
@@ -3523,7 +3926,8 @@ export function createTripsModule(ctx) {
       });
     }
     assertValid(issues, 'alert subscription');
-    const res = await ctx.http.post(
+    const res = await send(
+      'post',
       ctx.endpoints.get('trips.alerts.subscribe', { id }),
       { channels },
       requestOpts(opts, undefined, id)
@@ -3548,7 +3952,8 @@ export function createTripsModule(ctx) {
   async function unsubscribeAlerts(bookingId, opts = {}) {
     alive();
     const id = requireId(bookingId, 'bookingId');
-    await ctx.http.delete(
+    await send(
+      'delete',
       ctx.endpoints.get('trips.alerts.unsubscribe', { id }),
       requestOpts(opts, undefined, id)
     );
@@ -3556,7 +3961,8 @@ export function createTripsModule(ctx) {
 
   /**
    * Pay a booking that is on hold (or still awaits its payment) before the hold expires; delegates
-   * to `payments.pay`. Effects: as `payments.pay` · state `trips.byId` (the paid booking).
+   * to `payments.pay`. A second call for the same booking while one is running (a double submit)
+   * shares it. Effects: as `payments.pay` · state `trips.byId` (the paid booking).
    * @param {string} bookingId
    * @param {PayParams} params
    * @param {PaymentUiOptions} [ui]
@@ -3592,20 +3998,25 @@ export function createTripsModule(ctx) {
       }
     }
     const gen = generation;
-    const result = await port.pay(id, /** @type {any} */ (params), ui);
-    if (isCurrent(gen)) {
-      const paid = isPlainObject(result) ? result.booking : undefined;
-      if (isDomainBooking(paid) && paid.id === id) {
-        putTrips([toTripRecord(paid, ctx.now())], 'trips/paid');
-      } else stale.add(id);
-    }
-    return /** @type {{ intent: PaymentIntent, booking: Booking }} */ (result);
+    return once(`pay:${id}`, async () => {
+      const result = await port.pay(id, /** @type {any} */ (params), ui);
+      if (isCurrent(gen)) {
+        touch(id);
+        const paid = isPlainObject(result) ? result.booking : undefined;
+        if (isDomainBooking(paid) && paid.id === id) {
+          putTrips([toTripRecord(paid, ctx.now())], 'trips/paid');
+        } else stale.add(id);
+      }
+      return /** @type {{ intent: PaymentIntent, booking: Booking }} */ (result);
+    });
   }
 
   /**
-   * Void a booking: an order without issued tickets is deleted, a ticketed one is cancelled through
-   * a quote that must be void‑eligible (inside `voidUntil`: full refund, no penalty) and is then
-   * confirmed with the refund going back to the original payment method. Effects: net `DELETE
+   * Void a booking: an order without issued tickets that nothing was paid for is deleted; a
+   * ticketed or paid one is cancelled through a quote that must be void‑eligible (inside
+   * `voidUntil`: full refund, no penalty) and is then confirmed with the refund going back to the
+   * original payment method — deleting a paid order would leave no refund record. A second call
+   * for the same booking while one is running shares it. Effects: net `DELETE
    * /v1/booking/flight-orders/{id}`, or as `cancellation.quote` + `cancellation.confirm` (+ `GET`
    * when the trip is not cached) · state `trips.byId`, `trips.refunds` · emit `trip:cancelled`.
    * @param {string} bookingId
@@ -3618,6 +4029,14 @@ export function createTripsModule(ctx) {
   async function voidBooking(bookingId, opts = {}) {
     alive();
     const id = requireId(bookingId, 'bookingId');
+    return once(`void:${id}`, () => voidOnce(id, opts));
+  }
+
+  /**
+   * @param {string} id @param {RequestOpts} opts
+   * @returns {Promise<Cancellation>}
+   */
+  async function voidOnce(id, opts) {
     const trip = await loadTrip(id, opts);
     alive();
     if (DEAD_STATUSES.includes(trip.status)) {
@@ -3630,12 +4049,15 @@ export function createTripsModule(ctx) {
     const ticketed = objects(trip.tickets).some(
       (ticket) => (ticket.status || 'issued') === 'issued'
     );
-    if (!ticketed && DELETABLE_STATUSES.includes(trip.status)) {
+    const paid = isPositive(asMoney(isPlainObject(trip.payment) ? trip.payment.paid : undefined));
+    if (!ticketed && !paid && DELETABLE_STATUSES.includes(trip.status)) {
       const gen = generation;
-      await ctx.http.delete(
+      await send(
+        'delete',
         ctx.endpoints.get('trips.void', { id }),
         requestOpts(opts, undefined, id)
       );
+      touch(id);
       /** @type {Cancellation} */
       const cancellation = { id: `${id}:void`, bookingId: id, status: 'cancelled' };
       /** @type {TripRecord|undefined} */
@@ -3653,7 +4075,7 @@ export function createTripsModule(ctx) {
         );
         stale.add(id);
       }
-      ctx.events.emit('trip:cancelled', {
+      emit('trip:cancelled', {
         bookingId: id,
         cancellation,
         partial: false,
@@ -3702,7 +4124,8 @@ export function createTripsModule(ctx) {
     /** @type {Record<string, unknown>} */
     const body = { score: p.score };
     if (comment) body.comment = comment;
-    await ctx.http.post(
+    await send(
+      'post',
       ctx.endpoints.get('trips.rate', { id }),
       body,
       requestOpts(opts, undefined, id)
@@ -3781,9 +4204,10 @@ export function createTripsModule(ctx) {
   const offAncillaries = ctx.events.on('ancillaries:changed', onAncillariesChanged);
 
   /**
-   * Stop the module: quote timers cleared, listeners removed, in‑flight requests of the module
-   * aborted. The slice is left as it is; later calls reject with `AbortError`. Idempotent.
-   * Effects: timers cleared · listeners removed · http abort tag `trips`.
+   * Stop the module: quote timers cleared, listeners removed, every request of the module in
+   * flight aborted (whatever tag it carries). The slice is left as it is; nothing writes to it or
+   * announces anything afterwards, and later calls reject with `AbortError`. Idempotent.
+   * Effects: timers cleared · listeners removed · requests aborted (http abort tag `trips`).
    * @returns {void}
    */
   function destroy() {
@@ -3792,9 +4216,13 @@ export function createTripsModule(ctx) {
     destroyed = true;
     stale.clear();
     refundsLoaded.clear();
+    written.clear();
+    collected.clear();
+    running.clear();
     for (const off of [offSession, offAncillaries]) {
       if (typeof off === 'function') off();
     }
+    abortInflight('destroyed');
     try {
       ctx.http.abort(TAG, 'destroyed');
     } catch {

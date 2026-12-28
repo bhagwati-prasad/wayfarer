@@ -30,6 +30,8 @@ const HLD = HELD.data.id;
 const enc = encodeURIComponent;
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+/** A wall-clock timestamp without UTC offset (airport-local, C-1). */
+const LOCAL = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/;
 const AMOUNT = /^-?\d+\.\d{2}$/;
 const PHASES = ['upcoming', 'past', 'cancelled'];
 const STATUSES = [
@@ -289,6 +291,15 @@ describe('mock/handlers/trips — GET /v1/me/trips', () => {
 
     const all = await get('/v1/me/trips?phase=all');
     expect(all.json.data.total).toBe(6);
+    // one order across the phases: what comes next, then what is over, then what was cancelled
+    expect(all.json.data.items.map((t) => t.id)).toEqual([
+      TKT,
+      HLD,
+      'bkg_disrupted',
+      'bkg_past_1',
+      'bkg_past_2',
+      'bkg_cancelled_1',
+    ]);
   });
 
   it('pages with cursors', async () => {
@@ -390,8 +401,13 @@ describe('mock/handlers/trips — changes', () => {
     for (const slice of options.slices) {
       expect(slice.changeable).toBe(true);
       expect(slice.penalty).toEqual({ amount: '3000.00', currency: 'INR' });
-      expect(slice.deadline).toMatch(ISO);
+      // airport-local, like the departure it is counted back from: never an invented UTC instant
+      expect(slice.deadline).toMatch(LOCAL);
     }
+    expect(options.slices.map((s) => s.deadline)).toEqual([
+      '2027-11-20T05:00:00',
+      '2027-11-27T16:00:00',
+    ]);
     expect(options.passengers).toEqual(
       ['1', '2', '3', '4'].map((passengerId) => ({ passengerId, changeable: true }))
     );
@@ -689,6 +705,59 @@ describe('mock/handlers/trips — cancellation and refunds', () => {
       after.itinerary.offers[0].slices[1].segments.every((s) => s.status === 'cancelled')
     ).toBe(true);
     expect(after.itinerary.offers[0].slices[0].segments[0].status).not.toBe('cancelled');
+  });
+
+  it('never refunds the same part of a booking twice', async () => {
+    backend();
+    const path = `/v1/bookings/${enc(TKT)}/cancellations`;
+    const scope = { sliceIds: [`${TKT}:1:1`] };
+    const how = { refundMethod: 'original', acknowledge: true };
+    // two quotes for the same slice: only the first one confirmed cancels (and refunds) it
+    const first = (await post(`${path}/quote`, scope)).json.data;
+    const second = (await post(`${path}/quote`, scope)).json.data;
+    const confirmed = await post(`${path}/${first.id}/confirm`, how);
+    expect(confirmed.status).toBe(200);
+    const again = await post(`${path}/${second.id}/confirm`, how);
+    expectProblem(again, 409, 'CANCEL_NOT_ALLOWED');
+    expect(again.json).toMatchObject({ action: 'cancel_partial', reason: 'already_cancelled' });
+    // a replay of the confirmed quote answers the same cancellation, without another refund
+    const replay = await post(`${path}/${first.id}/confirm`, how);
+    expect(replay.json.data).toEqual(confirmed.json.data);
+    const refunds = (await get(`/v1/bookings/${enc(TKT)}/refunds`)).json.data;
+    expect(refunds).toHaveLength(1);
+    // a new quote for the cancelled slice is refused as well
+    const requote = await post(`${path}/quote`, scope);
+    expectProblem(requote, 409, 'CANCEL_NOT_ALLOWED');
+    expect(requote.json.reason).toBe('already_cancelled');
+
+    // what was paid for the slice has left the ledger: cancelling the rest gives back the rest
+    const paid = confirmed.json.meta.booking.payment.paid;
+    expect(paid.amount).toBe('16008.77');
+    const rest = (await post(`${path}/quote`)).json.data;
+    expect(add(add(rest.refund, rest.penalty), rest.nonRefundable)).toEqual(paid);
+
+    // the same travelers on the same slice, quoted twice
+    const combined = { passengerIds: ['1'], sliceIds: [`${TKT}:1:0`] };
+    const one = (await post(`${path}/quote`, combined)).json.data;
+    const two = (await post(`${path}/quote`, combined)).json.data;
+    expect((await post(`${path}/${one.id}/confirm`, how)).status).toBe(200);
+    expectProblem(await post(`${path}/${two.id}/confirm`, how), 409, 'CANCEL_NOT_ALLOWED');
+
+    // … and the whole booking, quoted twice — with a change quoted before it was cancelled
+    const whole = `/v1/bookings/bkg_disrupted/cancellations`;
+    const a = (await post(`${whole}/quote`)).json.data;
+    const b = (await post(`${whole}/quote`)).json.data;
+    const change = (
+      await post('/v1/bookings/bkg_disrupted/changes/quote', { offerId: 'srch_1:even' })
+    ).json.data;
+    expect((await post(`${whole}/${a.id}/confirm`, how)).status).toBe(200);
+    const twice = await post(`${whole}/${b.id}/confirm`, how);
+    expectProblem(twice, 409, 'CANCEL_NOT_ALLOWED');
+    expect(twice.json).toMatchObject({ action: 'cancel', reason: 'already_cancelled' });
+    expect((await get('/v1/bookings/bkg_disrupted/refunds')).json.data).toHaveLength(1);
+    const late = await post(`/v1/bookings/bkg_disrupted/changes/${change.id}/confirm`);
+    expectProblem(late, 409, 'CHANGE_NOT_ALLOWED');
+    expect(late.json.reason).toBe('already_cancelled');
   });
 
   it('gives everything back inside the free void window', async () => {
@@ -1039,6 +1108,14 @@ describe('mock/handlers/trips — amendments', () => {
     });
     expectProblem(late, 409, 'SERVICING_NOT_ALLOWED');
     expect(late.json).toMatchObject({ reason: 'quote_expired', quoteId: quote.id });
+    // add-ons priced in several currencies cannot be added up: a problem document, not a crash
+    db.collection('selections').set('bkg_disrupted', [
+      SEAT,
+      { ...BAG, price: { amount: '20.00', currency: 'EUR' } },
+    ]);
+    const mixed = await post('/v1/bookings/bkg_disrupted/amendments/quote');
+    expectProblem(mixed, 409, 'SERVICING_NOT_ALLOWED');
+    expect(mixed.json.reason).toBe('mixed_currencies');
   });
 });
 
@@ -1243,6 +1320,37 @@ describe('mock/handlers/trips — check-in, boarding passes, flight status', () 
   /** 20 hours before the first flight of the ticketed fixture (2027-11-20T07:00 local). */
   const NEAR = Date.parse('2027-11-19T11:00:00Z');
 
+  it('keeps airport-local times in the notation of the flight, offset included', async () => {
+    // a booking whose times carry the UTC offset of their airports (a zone-aware backend)
+    const db = createMockDb({ now: () => NEAR });
+    server.use(...createHandlers({ db, now: () => NEAR, delays: { AI865: 45 } }));
+    const stored = (await get('/v1/me/trips')).json.data.items.find((t) => t.id === TKT);
+    const withOffset = structuredClone(stored);
+    for (const slice of withOffset.itinerary.offers[0].slices) {
+      for (const key of ['departureAt', 'arrivalAt']) slice[key] = `${slice[key]}+05:30`;
+      for (const segment of slice.segments) {
+        for (const key of ['departureAt', 'arrivalAt']) segment[key] = `${segment[key]}+05:30`;
+      }
+    }
+    db.collection('bookings').set('ord_zoned', { ...withOffset, id: 'ord_zoned' });
+
+    const windows = (await get('/v1/bookings/ord_zoned/check-in')).json.data.perSegment;
+    expect(windows[0]).toMatchObject({
+      opensAt: '2027-11-18T07:00:00+05:30',
+      closesAt: '2027-11-20T06:00:00+05:30',
+    });
+    const options = (await get('/v1/bookings/ord_zoned/change-options')).json.data;
+    expect(options.slices[0].deadline).toBe('2027-11-20T05:00:00+05:30');
+    const statuses = (await get('/v1/flights/status?bookingId=ord_zoned')).json.data;
+    // 45 minutes late: the same wall clock at the airport, never a UTC instant
+    expect(statuses[0]).toMatchObject({
+      status: 'delayed',
+      delayMinutes: 45,
+      estimatedDeparture: '2027-11-20T07:45:00+05:30',
+      estimatedArrival: '2027-11-20T10:00:00+05:30',
+    });
+  });
+
   it('answers the check-in window and deep link of every segment', async () => {
     const { clock } = backend();
     const far = await get(`/v1/bookings/${enc(TKT)}/check-in`);
@@ -1250,15 +1358,15 @@ describe('mock/handlers/trips — check-in, boarding passes, flight status', () 
     expect(far.json.data.perSegment).toEqual([
       {
         segmentId: `${TKT}:1:2`,
-        opensAt: '2027-11-18T07:00:00Z',
-        closesAt: '2027-11-20T06:00:00Z',
+        opensAt: '2027-11-18T07:00:00',
+        closesAt: '2027-11-20T06:00:00',
         url: 'https://checkin.airindia.example/web-checkin?pnr=Q8ZX4M&lastName=SHARMA',
         status: 'not_open',
       },
       {
         segmentId: `${TKT}:1:11`,
-        opensAt: '2027-11-25T18:00:00Z',
-        closesAt: '2027-11-27T17:00:00Z',
+        opensAt: '2027-11-25T18:00:00',
+        closesAt: '2027-11-27T17:00:00',
         url: 'https://checkin.airindia.example/web-checkin?pnr=Q8ZX4M&lastName=SHARMA',
         status: 'not_open',
       },
@@ -1377,6 +1485,27 @@ describe('mock/handlers/trips — check-in, boarding passes, flight status', () 
 // ── shared state ─────────────────────────────────────────────────────────────────────────────────
 
 describe('mock/handlers/trips — state', () => {
+  it('keeps its clock and its request ids in the db, not in the handler set', async () => {
+    // no `now` option: the handlers follow the clock of the db they share
+    const clock = { t: NOW };
+    const db = createMockDb({ now: () => clock.t });
+    server.use(...createHandlers({ db }));
+    const quote = (await post('/v1/bookings/bkg_disrupted/cancellations/quote')).json.data;
+    expect(quote.expiresAt).toBe('2026-12-14T10:15:00Z');
+    clock.t += 16 * MINUTE;
+    const late = await post(`/v1/bookings/bkg_disrupted/cancellations/${quote.id}/confirm`, {
+      refundMethod: 'original',
+      acknowledge: true,
+    });
+    expectProblem(late, 409, 'CANCEL_NOT_ALLOWED');
+    expect(late.json.reason).toBe('quote_expired');
+    // request ids come from the db sequence: two handler sets on one db never repeat one
+    server.use(...createHandlers({ db }));
+    const next = await get('/v1/bookings/bkg_missing/check-in');
+    expect([late.json.requestId, next.json.requestId]).toEqual(['req_mock_1', 'req_mock_2']);
+    expect(next.headers.get('x-request-id')).toBe('req_mock_2');
+  });
+
   it('shares state through options.db and keeps separate backends apart', async () => {
     const db = createMockDb({ now: () => NOW });
     server.use(...createHandlers({ db, now: () => NOW }));

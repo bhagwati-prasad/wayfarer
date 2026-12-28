@@ -12,7 +12,6 @@
  * boarding passes and flight status. Trips are domain `Trip`s (`src/types.js`), converted from the
  * wire orders with the order adapter; successes answer `{ data, meta? }` envelopes, failures RFC 9457
  * `application/problem+json` documents `{ type, title, status, detail, code, requestId }`.
- *
  * State (all in the mock db — `options.db`, else a private one): the fixture trips and every booking
  * this file had to change structurally live in `trips.trips`; quotes in `trips.quotes`, refunds in
  * `trips.refunds`, disruptions in `trips.disruptions`, service requests in `trips.requests`, alert
@@ -22,12 +21,18 @@
  * add‑ons the ancillaries routes selected for a booking), `search.sessions` and
  * `offers.flightOffers` (the offer a change quote names). An id found nowhere is served as a demo
  * booking (ticketed, not listed), like the payments and ancillaries handlers do.
- *
  * Money: a change costs `fareDifference` (2500.00) + `changePenalty` (3000.00); a cancellation
  * refunds the scope's share of what was paid minus 1500.00 per traveler and 8 % non‑refundable
  * taxes, or everything inside the free void window; an amendment costs the selections not yet paid.
- * A confirm whose total is above zero needs the `paymentIntentId` of the payment.
- *
+ * A confirm whose total is above zero needs the `paymentIntentId` of the payment. A booking, or a
+ * part of one, is refunded once: the share of a partial scope leaves the ledger of the booking
+ * when its cancellation is confirmed, a confirmed quote replays its answer, and a second quote or
+ * confirm for what is already cancelled answers `409 CANCEL_NOT_ALLOWED
+ * {reason:'already_cancelled'}` (as any confirm does whose booking was cancelled since its quote).
+ * Time: the clock is `options.now`, else the clock of the db. Instants the backend sets itself
+ * (quote expiry, void deadline, refund ETA, respond‑by) are UTC; what is counted from a flight
+ * (check‑in window, change deadline, estimated times) is written like the departure it comes from
+ * — airport‑local, with its offset or without one, never turned into a UTC instant.
  * Error scenarios: booking `bkg_missing` → `404 NOT_FOUND`; `bkg_restricted` (and any cancelled or
  * flown booking) → `409 CHANGE_NOT_ALLOWED` / `CANCEL_NOT_ALLOWED` / `SERVICING_NOT_ALLOWED` with
  * `action` and `reason`; `bkg_fresh` is inside the void window (`voidEligible`, full refund); a
@@ -38,11 +43,12 @@
  * OFFER_EXPIRED` for a change, `409 CANCEL_NOT_ALLOWED` / `SERVICING_NOT_ALLOWED {reason:
  * 'quote_expired'}` for a cancellation / amendment; a payable confirm without `paymentIntentId` →
  * `402 PAYMENT_REQUIRED`; an unknown quote, refund or disruption → `404`; a second answer to a
- * disruption or a second rating → `409`; malformed input → `422 VALIDATION_FAILED` with `errors[]`;
+ * disruption or a second rating → `409`; add‑ons priced in several currencies → `409
+ * SERVICING_NOT_ALLOWED {reason:'mixed_currencies'}`; malformed input → `422 VALIDATION_FAILED`
+ * with `errors[]`;
  * flight number `0` → `404`; `X-Mock-Scenario: error` → `500`, `rate_limited` → `429` with
  * `Retry-After`; without credentials `401 UNAUTHENTICATED` (`/v1/me/trips` needs `Authorization`,
  * the booking routes `Authorization`, `X-Guest-Token` or `X-Booking-Token`; `options.requireAuth`).
- *
  * `GET /v1/bookings/{id}/refunds` is the path of both `trips.refunds` and `payments.refunds`: the
  * payments handlers register it too. Pass `refundsRoute: false` here (or drop it there) when both
  * files are aggregated. Dev / test only: it never talks to a real backend, keeps no module‑level
@@ -93,7 +99,8 @@ import requestSeeds from '../fixtures/trips/requests.json';
  * @property {Record<string, string|{ method?: string, path: string }>} [endpoints]  Endpoint
  *   overrides, as `config.endpoints` (so a host with custom paths mocks the same ones).
  * @property {number} [delayMs]  Artificial latency per response (default `0`: none).
- * @property {() => number} [now]  Clock in epoch ms (default `Date.now`).
+ * @property {() => number} [now]  Clock in epoch ms (default: the clock of `db`, i.e. `Date.now`
+ *   unless the db was created with another one).
  * @property {boolean} [requireAuth]  Answer `401` without credentials (default `true`).
  * @property {import('../db.js').MockDb} [db]  Shared backend state (default: a private one).
  * @property {boolean} [seed]  Start with the six fixture trips, their refund, disruption and service
@@ -236,16 +243,19 @@ function ms(stamp) {
 }
 
 /**
- * A timestamp `minutes` later, written like the one given (offset‑less stays offset‑less).
+ * A timestamp `minutes` later (earlier when negative), written like the one given: the wall clock
+ * moves and the notation stays — an airport‑local time keeps its UTC offset, or stays without one;
+ * it is never turned into a UTC instant.
  * @param {string} stamp @param {number} minutes
  * @returns {string}
  */
 function shiftStamp(stamp, minutes) {
-  const at = ms(stamp);
-  if (at === undefined) return stamp;
-  const moved = new Date(at + minutes * MINUTE_MS).toISOString();
   const offset = /(Z|[+-]\d{2}:?\d{2})$/i.exec(stamp);
-  return offset ? moved.replace(/\.\d{3}Z$/, 'Z') : moved.slice(0, 19);
+  const wall = offset ? stamp.slice(0, -offset[0].length) : stamp;
+  const at = Date.parse(`${wall}Z`);
+  if (!Number.isFinite(at)) return stamp;
+  const moved = new Date(at + minutes * MINUTE_MS).toISOString().slice(0, 19);
+  return offset ? `${moved}${offset[0]}` : moved;
 }
 
 /**
@@ -304,9 +314,12 @@ export function createHandlers(options = {}) {
   const baseUrl = (str(o.baseUrl) || DEFAULT_BASE_URL).replace(/\/+$/, '');
   const endpoints = createEndpoints(isObject(o.endpoints) ? o.endpoints : undefined);
   const delayMs = typeof o.delayMs === 'number' && o.delayMs > 0 ? o.delayMs : 0;
-  const now = typeof o.now === 'function' ? o.now : () => Date.now();
+  const db = isMockDb(o.db)
+    ? o.db
+    : createMockDb(typeof o.now === 'function' ? { now: o.now } : {});
+  // one clock per backend: the one given, else the clock of the (shared) db
+  const now = typeof o.now === 'function' ? o.now : () => db.now();
   const requireAuth = o.requireAuth !== false;
-  const db = isMockDb(o.db) ? o.db : createMockDb({ now });
   const seeded = o.seed !== false;
   const quoteTtlMs =
     typeof o.quoteTtlMs === 'number' && o.quoteTtlMs > 0
@@ -318,7 +331,6 @@ export function createHandlers(options = {}) {
   const changePenalty = str(o.changePenalty) || policies.changePenalty;
   const fareDifference = str(o.fareDifference) || policies.fareDifference;
   const cancelPenalty = str(o.cancelPenalty) || policies.cancelPenaltyPerPassenger;
-  let requestSeq = 0;
 
   // ── responses ──
 
@@ -332,8 +344,7 @@ export function createHandlers(options = {}) {
    * @param {Record<string, string>} [headers]
    */
   function problem(request, status, code, detail, extensions = {}, headers = {}) {
-    requestSeq += 1;
-    const requestId = request.headers.get('x-request-id') || `req_mock_${requestSeq}`;
+    const requestId = request.headers.get('x-request-id') || db.nextId('req_mock');
     return HttpResponse.json(
       {
         type: `${DEFAULT_BASE_URL}/problems/${code.toLowerCase().replace(/_/g, '-')}`,
@@ -893,7 +904,7 @@ export function createHandlers(options = {}) {
 
   /** @param {Record<string, any>} quote @returns {Record<string, any>} the quote as answered */
   function publicQuote(quote) {
-    const { kind: _kind, status: _status, result: _result, ...rest } = quote;
+    const { kind: _kind, status: _status, result: _result, share: _share, ...rest } = quote;
     return copy(rest);
   }
 
@@ -997,21 +1008,62 @@ export function createHandlers(options = {}) {
     const share = isZero(paid)
       ? zero
       : allocate(paid, [pax * legs, Math.max(0, all - pax * legs)])[0];
-    if (voidEligible) return { refund: share, penalty: zero, nonRefundable: zero };
+    if (voidEligible) return { share, refund: share, penalty: zero, nonRefundable: zero };
     const penalty = least(share, multiply(money(cancelPenalty, paid.currency), pax));
     const nonRefundable = least(
       subtract(share, penalty),
       multiply(share, `0.${String(policies.nonRefundablePct).padStart(2, '0')}`)
     );
-    return { refund: subtract(subtract(share, penalty), nonRefundable), penalty, nonRefundable };
+    return {
+      share,
+      refund: subtract(subtract(share, penalty), nonRefundable),
+      penalty,
+      nonRefundable,
+    };
+  }
+
+  /**
+   * Whether `scope` was cancelled before: one of its slices has no live segment left, or the very
+   * same travelers × slices were cancelled already (a scope must not be refunded twice).
+   * @param {Record<string, any>} stored  the trip as this file keeps it
+   * @param {{ passengerIds: string[], sliceIds: string[] }} scope
+   * @returns {boolean}
+   */
+  function cancelledBefore(stored, scope) {
+    const gone = slicesOf(stored).filter(
+      (slice) =>
+        scope.sliceIds.includes(String(slice.id)) &&
+        list(slice.segments).length > 0 &&
+        list(slice.segments).every((segment) => segment.status === 'cancelled')
+    );
+    if (gone.length) return true;
+    const key = (/** @type {Record<string, any>} */ entry) =>
+      JSON.stringify([
+        [...strings(entry.passengerIds)].sort(),
+        [...strings(entry.sliceIds)].sort(),
+      ]);
+    return list(stored.cancelledScopes).some((entry) => key(entry) === key(scope));
   }
 
   /**
    * Take the scope of a partial cancellation off the booking: the travelers named leave it, or the
-   * segments of the slices named are cancelled for everyone.
+   * segments of the slices named are cancelled for everyone; what was paid for the scope leaves
+   * the ledger, so it cannot be refunded a second time by a later cancellation.
    * @param {Record<string, any>} trip @param {{ passengerIds: string[], sliceIds: string[] }} scope
+   * @param {Money|undefined} share  the scope's share of what was paid
    */
-  function applyPartialCancellation(trip, scope) {
+  function applyPartialCancellation(trip, scope, share) {
+    if (share && isObject(trip.payment)) {
+      for (const key of ['total', 'paid']) {
+        const before = moneyOf(trip.payment[key]);
+        if (!before || before.currency !== share.currency) continue;
+        const left = subtract(before, share);
+        trip.payment = {
+          ...trip.payment,
+          [key]: isNegative(left) ? money('0', before.currency) : left,
+        };
+      }
+    }
     if (scope.passengerIds.length && !scope.sliceIds.length) {
       const gone = new Set(scope.passengerIds);
       trip.travelers = list(trip.travelers).filter((traveler) => !gone.has(traveler.id));
@@ -1089,8 +1141,9 @@ export function createHandlers(options = {}) {
         const open = at >= opens && at < closes;
         return {
           segmentId: segment.id,
-          opensAt: iso(opens),
-          closesAt: iso(closes),
+          // airport‑local, like the departure they are counted back from
+          opensAt: shiftStamp(segment.departureAt, -rules.opensHoursBefore * 60),
+          closesAt: shiftStamp(segment.departureAt, -rules.closesMinutesBefore),
           url: template
             .replace('{carrier}', encodeURIComponent(carrier))
             .replace('{pnr}', encodeURIComponent(trip.pnr || trip.reference || ''))
@@ -1123,6 +1176,22 @@ export function createHandlers(options = {}) {
       action,
       reason,
       bookingId: trip.id,
+    });
+  }
+
+  /**
+   * A confirm arrives after its quote: the booking must still be one that can be serviced (it may
+   * have been cancelled, or flown, since the quote was given).
+   * @param {string} bookingId @param {string} action @param {string} code
+   * @throws {Reply} `409` with the reason
+   */
+  function requireLive(bookingId, action, code) {
+    const reason = blocked(presentedTrip(bookingId));
+    if (!reason) return;
+    throw new Reply(409, code, 'This booking can no longer be serviced', {
+      action,
+      reason,
+      bookingId,
     });
   }
 
@@ -1169,6 +1238,9 @@ export function createHandlers(options = {}) {
         .filter((trip) => includeHolds || !UNPAID_STATUSES.includes(trip.status))
         .filter((trip) => includeLocks || trip.type !== 'price_lock')
         .sort((a, b) => {
+          // upcoming, then past, then cancelled (only `phase=all` mixes them)
+          const rank = PHASES.indexOf(a.phase) - PHASES.indexOf(b.phase);
+          if (rank !== 0) return rank;
           const x = departureOf(a);
           const y = departureOf(b);
           const order = x < y ? -1 : x > y ? 1 : 0;
@@ -1248,7 +1320,7 @@ export function createHandlers(options = {}) {
           .filter((slot) => {
             const segment = segmentsOf(trip).find((s) => s.id === slot.segmentId);
             const departure = ms(segment && segment.departureAt);
-            return at >= /** @type {number} */ (ms(slot.opensAt)) && at < (departure ?? 0);
+            return at >= (ms(slot.opensAt) ?? Infinity) && at < (departure ?? 0);
           })
           .map((slot) => slot.segmentId)
       );
@@ -1330,7 +1402,7 @@ export function createHandlers(options = {}) {
         const entry = { sliceId: slice.id, changeable: open };
         if (open) {
           entry.penalty = penalty;
-          if (departure !== undefined) entry.deadline = iso(departure - 2 * HOUR_MS);
+          if (departure !== undefined) entry.deadline = shiftStamp(slice.departureAt, -2 * 60);
         }
         return entry;
       });
@@ -1418,6 +1490,7 @@ export function createHandlers(options = {}) {
           bookingId,
         });
       }
+      requireLive(bookingId, 'change', 'CHANGE_NOT_ALLOWED');
       const body = await bodyOf(request);
       requirePayment(quote.total, body);
       const trip = mutableTrip(bookingId);
@@ -1462,6 +1535,18 @@ export function createHandlers(options = {}) {
         );
       }
       requireAction(trip, action, 'CANCEL_NOT_ALLOWED', 'This cancellation');
+      if (partial && cancelledBefore(tripOf(trip.id).trip, { passengerIds, sliceIds })) {
+        throw new Reply(
+          409,
+          'CANCEL_NOT_ALLOWED',
+          'This part of the booking is already cancelled',
+          {
+            action,
+            reason: 'already_cancelled',
+            bookingId: trip.id,
+          }
+        );
+      }
       const voidEligible =
         !partial && ms(trip.voidUntil) !== undefined && now() < ms(trip.voidUntil);
       const amounts = cancellationAmounts(trip, { passengerIds, sliceIds }, voidEligible);
@@ -1509,6 +1594,8 @@ export function createHandlers(options = {}) {
           bookingId,
         });
       }
+      // two quotes for one booking: only the first one confirmed cancels (and refunds) it
+      requireLive(bookingId, partial ? 'cancel_partial' : 'cancel', 'CANCEL_NOT_ALLOWED');
       const body = await bodyOf(request);
       if (body.acknowledge !== true) {
         throw invalid('acknowledge must be true to cancel', '/acknowledge');
@@ -1516,8 +1603,24 @@ export function createHandlers(options = {}) {
       if (!quote.refundMethods.includes(body.refundMethod)) {
         throw invalid('refundMethod is not offered by this quote', '/refundMethod');
       }
-      if (partial) applyPartialCancellation(mutableTrip(bookingId), scope);
-      else cancelBooking(bookingId);
+      if (partial) {
+        const stored = mutableTrip(bookingId);
+        // two quotes for the same scope: only the first one confirmed cancels (and refunds) it
+        if (cancelledBefore(stored, scope)) {
+          throw new Reply(
+            409,
+            'CANCEL_NOT_ALLOWED',
+            'This part of the booking is already cancelled',
+            {
+              action: 'cancel_partial',
+              reason: 'already_cancelled',
+              quoteId: quote.id,
+              bookingId,
+            }
+          );
+        }
+        applyPartialCancellation(stored, scope, moneyOf(quote.share));
+      } else cancelBooking(bookingId);
       /** @type {Record<string, unknown>} */
       const cancellation = { id: db.nextId('cxl'), bookingId, status: 'cancelled' };
       const refund = createRefund(bookingId, quote.refund, body.refundMethod);
@@ -1654,10 +1757,20 @@ export function createHandlers(options = {}) {
         );
       }
       const currency = (moneyOf(items[0].price) || paidOf(trip)).currency;
-      const total = items.reduce(
-        (acc, item) => add(acc, moneyOf(item.price) || money('0', currency)),
-        money('0', currency)
-      );
+      const prices = items.map((item) => moneyOf(item.price) || money('0', currency));
+      if (prices.some((price) => price.currency !== currency)) {
+        throw new Reply(
+          409,
+          'SERVICING_NOT_ALLOWED',
+          'The add-ons are priced in several currencies',
+          {
+            action: 'add_bags',
+            reason: 'mixed_currencies',
+            bookingId: trip.id,
+          }
+        );
+      }
+      const total = prices.reduce((acc, price) => add(acc, price), money('0', currency));
       const quote = {
         id: db.nextId('amq'),
         kind: 'amendment',
@@ -1700,6 +1813,7 @@ export function createHandlers(options = {}) {
           bookingId,
         });
       }
+      requireLive(bookingId, 'add_bags', 'SERVICING_NOT_ALLOWED');
       requirePayment(quote.total, body);
       const trip = mutableTrip(bookingId);
       const paid = db.collection(AMENDMENTS);
