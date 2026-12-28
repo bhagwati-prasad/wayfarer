@@ -1,0 +1,26 @@
+{
+  "alr_1": [
+    { "date": "2026-11-20", "price": { "amount": "5480.00", "currency": "INR" } },
+    { "date": "2026-11-23", "price": { "amount": "5310.00", "currency": "INR" } },
+    { "date": "2026-11-26", "price": { "amount": "5390.00", "currency": "INR" } },
+    { "date": "2026-11-29", "price": { "amount": "5050.00", "currency": "INR" } },
+    { "date": "2026-12-02", "price": { "amount": "4890.00", "currency": "INR" } },
+    { "date": "2026-12-05", "price": { "amount": "4975.00", "currency": "INR" } },
+    { "date": "2026-12-08", "price": { "amount": "5240.00", "currency": "INR" } },
+    { "date": "2026-12-10", "price": { "amount": "5120.00", "currency": "INR" } }
+  ],
+  "alr_2": [
+    { "date": "2026-11-28", "price": { "amount": "63100.00", "currency": "INR" } },
+    { "date": "2026-12-01", "price": { "amount": "60450.00", "currency": "INR" } },
+    { "date": "2026-12-04", "price": { "amount": "58900.00", "currency": "INR" } },
+    { "date": "2026-12-07", "price": { "amount": "59980.00", "currency": "INR" } },
+    { "date": "2026-12-10", "price": { "amount": "61240.00", "currency": "INR" } }
+  ],
+  "alr_3": [
+    { "date": "2026-10-05", "price": { "amount": "47800.00", "currency": "INR" } },
+    { "date": "2026-10-19", "price": { "amount": "44980.00", "currency": "INR" } },
+    { "date": "2026-11-02", "price": { "amount": "45600.00", "currency": "INR" } },
+    { "date": "2026-11-16", "price": { "amount": "47120.00", "currency": "INR" } },
+    { "date": "2026-12-01", "price": { "amount": "46350.00", "currency": "INR" } }
+  ]
+}

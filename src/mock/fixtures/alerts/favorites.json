@@ -1,0 +1,17 @@
+[
+  {
+    "id": "fav_1",
+    "type": "route",
+    "route": { "origin": "DEL", "destination": "GOI" },
+    "createdAt": "2026-11-18T19:25:00Z"
+  },
+  {
+    "id": "fav_2",
+    "type": "offer",
+    "offerId": "off_fav_demo",
+    "route": { "origin": "BOM", "destination": "DXB" },
+    "price": { "amount": "18450.00", "currency": "INR" },
+    "expiresAt": "2026-12-01T10:00:00Z",
+    "createdAt": "2026-12-01T09:30:00Z"
+  }
+]

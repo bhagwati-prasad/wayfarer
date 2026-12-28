@@ -1,0 +1,15 @@
+[
+  {
+    "id": "galr_demo",
+    "email": "guest@example.com",
+    "params": {
+      "tripType": "one_way",
+      "slices": [{ "origin": "MAA", "destination": "CCU", "date": "2027-02-03" }],
+      "passengers": { "adults": 1, "children": 0, "infants": 0 },
+      "cabin": "economy"
+    },
+    "verified": true,
+    "token": "unsub_demo",
+    "createdAt": "2026-12-03T12:00:00Z"
+  }
+]

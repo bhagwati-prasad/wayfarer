@@ -1,0 +1,55 @@
+[
+  {
+    "id": "alr_1",
+    "params": {
+      "tripType": "one_way",
+      "slices": [{ "origin": "DEL", "destination": "BOM", "date": "2027-02-12" }],
+      "passengers": { "adults": 1, "children": 0, "infants": 0 },
+      "cabin": "economy"
+    },
+    "targetPrice": { "amount": "4500.00", "currency": "INR" },
+    "lastPrice": { "amount": "5120.00", "currency": "INR" },
+    "lowestPrice": { "amount": "4890.00", "currency": "INR" },
+    "channels": ["email", "push"],
+    "frequency": "instant",
+    "active": true,
+    "createdAt": "2026-11-20T09:15:00Z",
+    "updatedAt": "2026-12-10T06:00:00Z"
+  },
+  {
+    "id": "alr_2",
+    "params": {
+      "tripType": "round_trip",
+      "slices": [
+        { "origin": "BLR", "destination": "DXB", "date": "2027-03-05" },
+        { "origin": "DXB", "destination": "BLR", "date": "2027-03-12" }
+      ],
+      "passengers": { "adults": 2, "children": 1, "infants": 0 },
+      "cabin": "economy",
+      "directOnly": true
+    },
+    "lastPrice": { "amount": "61240.00", "currency": "INR" },
+    "lowestPrice": { "amount": "58900.00", "currency": "INR" },
+    "channels": ["email"],
+    "frequency": "daily",
+    "active": true,
+    "createdAt": "2026-11-28T17:40:00Z",
+    "updatedAt": "2026-12-10T06:00:00Z"
+  },
+  {
+    "id": "alr_3",
+    "params": {
+      "origin": "BOM",
+      "destination": "LHR",
+      "dateRange": { "from": "2027-04-01", "to": "2027-04-30" }
+    },
+    "targetPrice": { "amount": "42000.00", "currency": "INR" },
+    "lastPrice": { "amount": "46350.00", "currency": "INR" },
+    "lowestPrice": { "amount": "44980.00", "currency": "INR" },
+    "channels": ["email", "sms"],
+    "frequency": "weekly",
+    "active": false,
+    "createdAt": "2026-10-05T11:05:00Z",
+    "updatedAt": "2026-12-01T08:30:00Z"
+  }
+]

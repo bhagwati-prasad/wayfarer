@@ -1,0 +1,27 @@
+[
+  {
+    "id": "ssr_1",
+    "name": "Goa long weekend",
+    "params": {
+      "tripType": "round_trip",
+      "slices": [
+        { "origin": "DEL", "destination": "GOI", "date": "2027-01-22" },
+        { "origin": "GOI", "destination": "DEL", "date": "2027-01-26" }
+      ],
+      "passengers": { "adults": 2, "children": 0, "infants": 0 },
+      "cabin": "economy"
+    },
+    "createdAt": "2026-11-18T19:20:00Z"
+  },
+  {
+    "id": "ssr_2",
+    "params": {
+      "tripType": "one_way",
+      "slices": [{ "origin": "BOM", "destination": "SIN", "date": "2027-02-20" }],
+      "passengers": { "adults": 1, "children": 0, "infants": 0 },
+      "cabin": "business",
+      "maxStops": 1
+    },
+    "createdAt": "2026-12-02T07:45:00Z"
+  }
+]
