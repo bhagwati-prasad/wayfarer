@@ -1381,6 +1381,7 @@ export function tabs(ui, container, options = {}) {
                     onClick: () => act.select(item.id),
                   },
                   el('span', { class: cls('label') }, item.label),
+                  present(item.badge) ? ' ' : null,
                   present(item.badge) ? el('span', { class: cls('count') }, item.badge) : null
                 );
               })
@@ -2161,7 +2162,7 @@ export function infiniteScroll(ui, container, options = {}) {
           ctx.set({ loading: true, failed: false });
           try {
             const more = await ctx.busy(() => invoke(ctx.options.onMore));
-            ctx.set({ loading: false, done: more === false });
+            ctx.set({ loading: false, done: more === false || ctx.options.hasMore === false });
           } catch (error) {
             ctx.set({ loading: false, failed: true });
             throw error;
@@ -3305,6 +3306,7 @@ export function checkbox(ui, options = {}) {
       'span',
       { class: ui.cls('checkbox', 'text') },
       h('span', { class: ui.cls('checkbox', 'label') }, o.label),
+      present(o.hint) ? ' ' : null,
       present(o.hint) ? h('span', { class: ui.cls('checkbox', 'hint') }, o.hint) : null
     )
   );
@@ -3403,6 +3405,7 @@ export function radioGroup(ui, options = {}) {
             { class: ui.cls('radio-group', 'label') },
             present(entry.label) ? entry.label : String(entry.value)
           ),
+          present(entry.hint) ? ' ' : null,
           present(entry.hint)
             ? h('span', { class: ui.cls('radio-group', 'hint') }, entry.hint)
             : null
