@@ -455,7 +455,8 @@ export function createHandlers(options = {}) {
         const out = {};
         for (const [key, values] of fields) {
           if (key === '__proto__') continue;
-          out[key] = key === 'attachments' || values.length > 1 ? values : values[0];
+          const many = key === 'attachments' || key === 'attachmentRefs' || values.length > 1;
+          out[key] = many ? values : values[0];
         }
         return out;
       }
