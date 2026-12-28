@@ -7,7 +7,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { http, HttpResponse, delay, getResponse } from 'msw';
 import { server } from '../setup.js';
-import { createTestContext, TEST_USER } from '../helpers/ctx.js';
+import { createTestClient, createTestContext, TEST_TOKENS, TEST_USER } from '../helpers/ctx.js';
 import { createTripsModule } from '../../src/modules/trips.js';
 import { createHandlers } from '../../src/mock/handlers/trips.js';
 import { createMockDb } from '../../src/mock/db.js';
@@ -1689,6 +1689,38 @@ describe('trips.changes.confirm', () => {
     expect(state().changeQuote.expired).toBe(true);
   });
 
+  it('leaves the quote alone when the confirmation fails for another reason', async () => {
+    const { trips, state, db } = setup();
+    const quote = await trips.changes.quote(TKT, { offerId: 'srch_1:even' });
+    // the backend lost the quote
+    db.collection('trips.quotes').clear();
+    const error = await rejection(() => trips.changes.confirm(quote.id));
+    expect(error).toBeInstanceOf(NotFoundError);
+    expect(state().changeQuote).toBe(quote);
+  });
+
+  it('treats a quote that arrives already expired as expired', async () => {
+    const { trips, state, timers } = setup({
+      extra: [
+        http.post(`${BASE}/v1/bookings/:id/changes/quote`, () =>
+          HttpResponse.json({
+            data: {
+              id: 'chq_old',
+              total: { amount: '0.00', currency: 'INR' },
+              expiresAt: '2026-12-14T09:59:59Z',
+            },
+          })
+        ),
+      ],
+    });
+    const quote = await trips.changes.quote(TKT, { offerId: 'srch_1:7' });
+    expect(state().changeQuote).toEqual({ ...quote, expired: true });
+    expect(timers()).toBe(0);
+    expect(await rejection(() => trips.changes.confirm(quote.id))).toBeInstanceOf(
+      OfferExpiredError
+    );
+  });
+
   it('validates the quote and the payment before anything else', async () => {
     const payments = paymentsPort();
     const { trips, log } = setup({ payments });
@@ -1706,6 +1738,10 @@ describe('trips.changes.confirm', () => {
     expect(issues(await rejection(() => trips.changes.confirm(quote.id, 'card')))).toEqual([
       'options:type',
     ]);
+    // money is due: the module must be told how it is paid
+    const unpaid = await rejection(() => trips.changes.confirm(quote.id));
+    expect(issues(unpaid)).toEqual(['payment:required']);
+    expect(unpaid.issues[0].params).toEqual({ amount: { amount: '5500.00', currency: 'INR' } });
     expect(payments.pay).not.toHaveBeenCalled();
     expect(log).toHaveLength(1);
     // the quote object itself is accepted in place of its id
@@ -2378,6 +2414,7 @@ describe('trips.amendment', () => {
     expect(issues(await rejection(() => trips.amendment.confirm(TKT, { payment: 1 })))).toEqual([
       'payment:type',
     ]);
+    // without the payments package the confirmation of a payable quote is unsupported
     const unsupported = await rejection(() => trips.amendment.confirm(TKT, { payment: CARD }));
     expect(unsupported).toBeInstanceOf(UnsupportedError);
     expect(log).toHaveLength(1);
@@ -2397,6 +2434,11 @@ describe('trips.amendment', () => {
     expect(nothing.reason).toBe('nothing_to_amend');
     expect(await rejection(() => trips.amendment.quote(''))).toBeInstanceOf(ValidationError);
     await trips.amendment.quote(TKT);
+    // money is due: the module must be told how it is paid
+    expect(issues(await rejection(() => trips.amendment.confirm(TKT)))).toEqual([
+      'payment:required',
+    ]);
+    expect(payments.pay).not.toHaveBeenCalled();
     const expired = await rejection(() =>
       trips.amendment.confirm(TKT, { payment: CARD }, undefined, {
         headers: { 'X-Mock-Scenario': 'quote_expired' },
@@ -3166,5 +3208,37 @@ describe('trips.destroy', () => {
     // idempotent, and the pure helpers keep working
     trips.destroy();
     expect(trips.canDo({ id: 'b', availableActions: ['change'] }, 'change')).toBe(true);
+  });
+});
+
+describe('trips — in a real client', () => {
+  it('is exposed as client.trips, reset when the user signs out and destroyed with the client', async () => {
+    server.use(...createHandlers({ now: () => NOW }), ...orderRoutes());
+    const client = createTestClient({ isolate: true, modules: { trips: createTripsModule } });
+    open.push(client);
+    expect(typeof client.trips.changes.confirm).toBe('function');
+    expect(client.store.get('trips.current')).toBeNull();
+    // anonymous: gated before any request
+    expect(await rejection(() => client.trips.list())).toBeInstanceOf(AuthError);
+    client.auth.setTokens({ ...TEST_TOKENS, user: TEST_USER });
+    const page = await client.trips.list();
+    expect(page.items.map((t) => t.id)).toEqual([TKT, HLD, 'bkg_disrupted']);
+    const trip = await client.trips.get('ord_client');
+    expect(client.trips.current()).toBe(trip);
+    expect(client.trips.summary(trip).title).toBe('DEL ⇄ BOM');
+    expect(client.store.get('trips.byPhase.upcoming.ids')).toEqual([
+      'ord_client',
+      TKT,
+      HLD,
+      'bkg_disrupted',
+    ]);
+    client.auth.clearTokens();
+    expect(client.store.get('trips.byId')).toEqual({});
+    expect(client.trips.current()).toBeNull();
+    client.auth.setTokens({ ...TEST_TOKENS, user: TEST_USER });
+    client.destroy();
+    const error = await rejection(() => client.trips.get(TKT));
+    expect(error).toBeInstanceOf(AbortError);
+    expect(error.reason).toBe('destroyed');
   });
 });

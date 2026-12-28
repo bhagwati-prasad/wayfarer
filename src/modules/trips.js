@@ -1211,6 +1211,17 @@ export function createTripsModule(ctx) {
   }
 
   /**
+   * A confirm that costs money needs to be told how it is paid.
+   * @param {unknown} payment @param {Money} total
+   * @throws {ValidationError} when `payment` is missing
+   */
+  function requirePayment(payment, total) {
+    if (isPlainObject(payment)) return;
+    const message = `payment is required: ${total.amount} ${total.currency} is due`;
+    throw invalid(message, [issue('payment', 'required', message, { amount: total })]);
+  }
+
+  /**
    * `payments.pay` parameters for a servicing payment: the caller's, plus what tells the backend
    * which amount the intent is for (a ticketed booking owes nothing by itself).
    * @param {Record<string, any>|undefined} payment @param {string} purpose
@@ -2369,7 +2380,8 @@ export function createTripsModule(ctx) {
    * @param {PaymentUiOptions} [ui]
    * @param {RequestOpts} [opts]
    * @returns {Promise<{ booking: Booking, intent?: PaymentIntent, refund?: Refund }>}
-   * @throws {ValidationError} when the quote is not the one on file
+   * @throws {ValidationError} when the quote is not the one on file, or money is due and no
+   *   `payment` is given
    * @throws {OfferExpiredError} when the quote expired
    * @throws {UnsupportedError} when money is due and no payments package is configured
    */
@@ -2391,6 +2403,7 @@ export function createTripsModule(ctx) {
     let paid;
     if (isPositive(quote.total)) {
       const port = paymentsPort();
+      requirePayment(o.payment, quote.total);
       paid = await port.pay(
         bookingId,
         /** @type {any} */ (payParams(o.payment, 'change', quote)),
@@ -2938,7 +2951,8 @@ export function createTripsModule(ctx) {
    * @param {PaymentUiOptions} [ui]
    * @param {RequestOpts} [opts]
    * @returns {Promise<{ booking: Booking, intent?: PaymentIntent }>}
-   * @throws {ValidationError} for a missing booking id, a malformed `payment`, or no quote on file
+   * @throws {ValidationError} for a missing booking id, a malformed `payment` (or none although
+   *   money is due), or no quote on file
    * @throws {ServicingError} `{ reason: 'quote_expired' }` when the quote on file expired
    * @throws {UnsupportedError} when money is due and no payments package is configured
    */
@@ -2970,6 +2984,7 @@ export function createTripsModule(ctx) {
     let paid;
     if (isPositive(quote.total)) {
       const port = paymentsPort();
+      requirePayment(o.payment, quote.total);
       paid = await port.pay(id, /** @type {any} */ (payParams(o.payment, 'amendment', quote)), ui);
       alive();
     }
