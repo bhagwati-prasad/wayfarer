@@ -639,6 +639,48 @@ describe('modal', () => {
     expect(client.store.getState().ui.dialogs).toEqual([]);
   });
 
+  it('keeps the focus sensible when stacked dialogs close in the other order', () => {
+    const { ui } = setup();
+    const opener = hostButton();
+    opener.focus();
+    const first = ui.modal({ title: 'Trip', content: h('button', { type: 'button' }, 'Change') });
+    first.open();
+    const second = ui.modal({
+      title: 'Change flight',
+      content: [
+        h('button', { type: 'button' }, 'Earlier'),
+        h('button', { type: 'button' }, 'Later'),
+      ],
+    });
+    second.open();
+    const later = within(second.el).getByRole('button', { name: 'Later' });
+    later.focus();
+    // the dialog underneath goes first: the user stays where they are, in the one on top
+    first.close();
+    expect(document.activeElement).toBe(later);
+    expect(document.documentElement.getAttribute('data-wf-scroll-lock')).toBe('1');
+    expect(tab()).toBe(within(second.el).getByRole('button', { name: 'Close dialog' }));
+    // what opened the second one went away with the first: the focus goes to who opened that
+    second.close();
+    expect(document.activeElement).toBe(opener);
+    expect(document.documentElement.hasAttribute('data-wf-scroll-lock')).toBe(false);
+    expect(document.documentElement.hasAttribute('style')).toBe(false);
+
+    // the same when they are destroyed rather than closed, three deep
+    const a = ui.modal({ title: 'A', content: h('button', { type: 'button' }, 'To B') });
+    a.open();
+    const b = ui.sheet({ title: 'B', content: h('button', { type: 'button' }, 'To C') });
+    b.open();
+    const c = ui.modal({ title: 'C', content: 'Last' });
+    c.open();
+    b.destroy();
+    a.destroy();
+    expect(c.el.contains(document.activeElement)).toBe(true);
+    c.destroy();
+    expect(document.activeElement).toBe(opener);
+    expect(document.documentElement.hasAttribute('data-wf-scroll-lock')).toBe(false);
+  });
+
   it('labels itself without a title, focuses what it is told to and updates in place', async () => {
     const { ui } = setup();
     const plainModal = ui.modal({ content: 'Just text', showClose: false, open: true });
@@ -1003,6 +1045,64 @@ describe('toast', () => {
     expect(pendingTimers()).toBe(0);
   });
 
+  it('does not stay paused when the toast under the pointer or the focus goes away', async () => {
+    vi.useFakeTimers();
+    const { ui, client } = setup();
+    const count = () => client.store.getState().ui.toasts.length;
+    ui.toast('Seat held', { durationMs: 0 });
+    await settle();
+    const region = /** @type {HTMLElement} */ (portalOf().querySelector('.wf-toast__region'));
+    // the pointer is on the toast when its button removes it: no mouseleave ever follows
+    region.dispatchEvent(new MouseEvent('mouseenter'));
+    const dismiss = within(region).getByRole('button', { name: 'Dismiss' });
+    dismiss.focus();
+    click(dismiss);
+    await settle();
+    expect(count()).toBe(0);
+    ui.toast('Saved', { durationMs: 1000 });
+    await settle();
+    expect(pendingTimers()).toBe(1);
+    vi.advanceTimersByTime(1000);
+    expect(count()).toBe(0);
+  });
+
+  it('waits while the page is hidden, and takes a duration no timer could', async () => {
+    vi.useFakeTimers();
+    const { ui, client } = setup();
+    const count = () => client.store.getState().ui.toasts.length;
+    let visibility = 'visible';
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(
+      () => /** @type {any} */ (visibility)
+    );
+    const show = (state) => {
+      visibility = state;
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    ui.toast('Booked', { durationMs: 2000 });
+    vi.advanceTimersByTime(1500);
+    // a background tab: nobody reads it there, so its time stands still
+    show('hidden');
+    expect(pendingTimers()).toBe(0);
+    vi.advanceTimersByTime(60000);
+    expect(count()).toBe(1);
+    // one shown meanwhile waits as well
+    ui.toast('Ticketed', { durationMs: 1000 });
+    expect(pendingTimers()).toBe(0);
+    show('visible');
+    vi.advanceTimersByTime(499);
+    expect(count()).toBe(2);
+    vi.advanceTimersByTime(1);
+    expect(count()).toBe(1);
+    vi.advanceTimersByTime(500);
+    expect(count()).toBe(0);
+
+    // longer than a timer can wait (it would fire at once): it stays
+    ui.toast('Kept', { durationMs: 1e12 });
+    vi.advanceTimersByTime(60000);
+    expect(count()).toBe(1);
+    expect(pendingTimers()).toBe(1);
+  });
+
   it('offers an action, a dismiss button and Escape', async () => {
     vi.useFakeTimers();
     const { ui, client } = setup();
@@ -1267,6 +1367,38 @@ describe('countdown', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('drops an expiry that was due for a deadline it no longer counts to', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-20T10:00:00Z'));
+    const { ui, container } = setup();
+    const onExpire = vi.fn();
+    const onWarn = vi.fn();
+    const events = [];
+    // created with a deadline that has passed, and given the real one in the same turn
+    const handle = ui.countdown(container, {
+      until: Date.now() - 1000,
+      onExpire,
+      onWarn,
+      warnAtMs: 60000,
+    });
+    handle.on('expire', () => events.push('expire'));
+    handle.update({ until: Date.now() + 5000, warnAtMs: 0 });
+    await settle();
+    expect(onExpire).not.toHaveBeenCalled();
+    expect(onWarn).not.toHaveBeenCalled();
+    expect(handle.getState()).toMatchObject({ expired: false, remainingMs: 5000 });
+    vi.advanceTimersByTime(5000);
+    expect(onExpire).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(['expire']);
+
+    // stopped before the microtask of a passed deadline: nothing is reported either
+    const stopped = ui.countdown(null, { until: Date.now() - 1, onExpire });
+    stopped.stop();
+    await settle();
+    expect(onExpire).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('calls nothing after destroy, not even an expiry that was already due', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(10000);
@@ -1409,9 +1541,14 @@ describe('tabs', () => {
     press(tabs[0], 'End');
     expect(document.activeElement).toBe(tabs[3]);
     expect(handle.getValue()).toBe('price');
-    // other keys are left alone
+    // other keys are left alone, and so is an arrow with a modifier (Alt + Left is "back")
     expect(press(tabs[3], 'ArrowDown').defaultPrevented).toBe(false);
     expect(press(tabs[3], 'a').defaultPrevented).toBe(false);
+    for (const modifier of ['altKey', 'ctrlKey', 'metaKey']) {
+      expect(press(tabs[3], 'ArrowLeft', { [modifier]: true }).defaultPrevented).toBe(false);
+    }
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(handle.getValue()).toBe('price');
     expect(changes).toEqual(['baggage', 'price', 'itinerary', 'price', 'itinerary', 'price']);
     expect(onChange).toHaveBeenLastCalledWith('price', ITEMS[3]);
     expect(container.querySelectorAll('[role="tabpanel"]')[3].textContent).toBe('Total');
@@ -1601,6 +1738,20 @@ describe('stepper', () => {
     expect(handle.getValue()).toBe('payment');
   });
 
+  it('marks a vertical stepper on the list that lays the steps out', () => {
+    const { ui, container } = setup();
+    const handle = ui.stepper(container, { steps: STEPS, current: 1, orientation: 'vertical' });
+    expect(within(container).getByRole('navigation').className).toBe(
+      'wf-stepper__nav wf-stepper__nav--vertical'
+    );
+    expect(within(container).getByRole('list').className).toBe(
+      'wf-stepper__list wf-stepper__list--vertical'
+    );
+    handle.update({ orientation: 'horizontal' });
+    handle.flush();
+    expect(within(container).getByRole('list').className).toBe('wf-stepper__list');
+  });
+
   it('takes steps as plain strings and works headless', () => {
     const { ui, container } = setup();
     const empty = ui.stepper(container, { steps: [] });
@@ -1695,6 +1846,9 @@ describe('accordion', () => {
     press(triggers[0], 'End');
     expect(document.activeElement).toBe(triggers[3]);
     expect(press(triggers[3], 'ArrowRight').defaultPrevented).toBe(false);
+    expect(press(triggers[3], 'ArrowUp', { altKey: true }).defaultPrevented).toBe(false);
+    expect(press(triggers[3], 'Home', { ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(triggers[3]);
     // moving the focus toggles nothing
     expect(handle.getValue()).toEqual(['changes', 'bags']);
   });
@@ -2103,6 +2257,26 @@ describe('pagination', () => {
 
 // ── infiniteScroll ──────────────────────────────────────────────────────────────────────────────
 
+describe('pagination limits', () => {
+  it('never renders a button per page of a huge result, whatever the options ask for', () => {
+    const { ui, container } = setup();
+    const handle = ui.pagination(container, {
+      page: 500000,
+      pageCount: 1e9,
+      siblings: 1e9,
+      boundaries: Infinity,
+    });
+    expect(handle.getState().error).toBeNull();
+    const buttons = container.querySelectorAll('button');
+    expect(buttons.length).toBeGreaterThan(100);
+    expect(buttons.length).toBeLessThan(250);
+    expect(container.querySelector('[aria-current="page"]')?.textContent).toBe(
+      ui.fmt.number(500000)
+    );
+    expect(container.querySelectorAll('.wf-pagination__gap')).toHaveLength(2);
+  });
+});
+
 describe('infiniteScroll', () => {
   /** Lay the sentinels out at `top` (jsdom has no layout). */
   function layout(top) {
@@ -2311,6 +2485,58 @@ describe('infiniteScroll', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('watches with a new observer when the root or the threshold changes', async () => {
+    /** @type {any[]} */
+    const observers = [];
+    class FakeObserver {
+      constructor(callback, options) {
+        this.callback = callback;
+        this.options = options;
+        this.observed = [];
+        this.disconnected = false;
+        observers.push(this);
+      }
+      observe(el) {
+        this.observed.push(el);
+      }
+      unobserve() {}
+      disconnect() {
+        this.disconnected = true;
+        this.observed = [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', FakeObserver);
+    const { ui, container } = setup();
+    const scroller = document.createElement('div');
+    container.appendChild(scroller);
+    const onMore = vi.fn().mockResolvedValue(undefined);
+    const handle = ui.infiniteScroll(container, { onMore, threshold: 100 });
+    expect(observers).toHaveLength(1);
+    expect(observers[0].options).toEqual({ root: null, rootMargin: '0px 0px 100px 0px' });
+
+    handle.update({ threshold: 400 });
+    expect(observers).toHaveLength(2);
+    expect(observers[0].disconnected).toBe(true);
+    expect(observers[1].options).toEqual({ root: null, rootMargin: '0px 0px 400px 0px' });
+    expect(observers[1].observed).toEqual([handle.el]);
+    handle.update({ root: scroller });
+    expect(observers).toHaveLength(3);
+    expect(observers[1].disconnected).toBe(true);
+    expect(observers[2].options).toEqual({ root: scroller, rootMargin: '0px 0px 400px 0px' });
+    // an option that is not the observer's makes no new one
+    handle.update({ endText: 'That is all' });
+    handle.update({ threshold: 400 });
+    expect(observers).toHaveLength(3);
+    // the one that is left is the one that loads
+    observers[0].callback([{ isIntersecting: true }]);
+    observers[2].callback([{ isIntersecting: true }]);
+    expect(onMore).toHaveBeenCalledTimes(1);
+    await settle();
+
+    handle.destroy();
+    expect(observers.map((o) => o.disconnected)).toEqual([true, true, true]);
+  });
+
   it('works headless: load, reset and the state', async () => {
     const { ui } = setup();
     const onMore = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(false);
@@ -2471,7 +2697,19 @@ describe('emptyState', () => {
       ui,
       ui.emptyState({ action: { label: 'Go', href: 'javascript:alert(1)' } })
     );
-    expect(unsafe.querySelector('a')?.hasAttribute('href')).toBe(false);
+    expect(unsafe.querySelector('a')).toBeNull();
+    expect(within(unsafe).getByRole('button', { name: 'Go' }).hasAttribute('href')).toBe(false);
+    // not even the virtual node carries it (a host may render that itself)
+    for (const href of ['javascript:alert(1)', 'java\tscript:alert(1)', 'data:text/html,x']) {
+      const vnode = /** @type {any} */ (ui.emptyState({ action: { label: 'Go', href } }));
+      expect(JSON.stringify(vnode)).not.toContain('script:');
+      expect(JSON.stringify(vnode)).not.toContain('data:');
+    }
+    expect(
+      mountAtom(ui, ui.emptyState({ action: { label: 'Mail', href: 'mailto:help@ota.com' } }))
+        .querySelector('a')
+        ?.getAttribute('href')
+    ).toBe('mailto:help@ota.com');
     // only what is given is rendered
     expect(
       mountAtom(ui, ui.emptyState({ title: 'Just this' })).querySelector('.wf-empty-state')
@@ -2525,6 +2763,22 @@ describe('errorState', () => {
     expect(mountAtom(ui, ui.errorState(new Error('secret detail'))).textContent).not.toContain(
       'secret'
     );
+  });
+
+  it('trusts only a real builder error state to carry user-safe text', () => {
+    const { ui } = setup();
+    // a server payload that happens to have a message and a source is not one
+    const payload = { message: 'duplicate key value violates "pnr_idx"', source: 'postgres' };
+    const box = mountAtom(ui, ui.errorState(payload, { retry: () => {} }));
+    expect(box.textContent).not.toContain('pnr_idx');
+    expect(box.textContent).toContain('Something went wrong');
+    const thrown = Object.assign(new Error('raw: stack at db.js:7'), {
+      source: 'load',
+      error: null,
+      issues: [],
+      retryable: true,
+    });
+    expect(mountAtom(ui, ui.errorState(thrown)).textContent).not.toContain('db.js');
   });
 
   it('takes a builder error state, a translate function, a label and a host partial', async () => {
@@ -2955,6 +3209,39 @@ describe('tooltip', () => {
     expect(handle.getState().open).toBe(false);
   });
 
+  it('takes Escape for itself: the dialog it is shown in stays open', () => {
+    const { ui } = setup();
+    const modal = ui.modal({ title: 'Fare', content: h('button', { type: 'button' }, 'Rules') });
+    modal.open();
+    const rules = within(modal.el).getByRole('button', { name: 'Rules' });
+    const outside = vi.fn();
+    document.addEventListener('keydown', outside);
+    cleanups.push(() => document.removeEventListener('keydown', outside));
+    const tip = ui.tooltip(rules, 'Changes are free');
+    tip.show();
+    expect(tip.getState().open).toBe(true);
+    // the first Escape dismisses the tooltip only, and the focus does not move
+    press(rules, 'Escape');
+    expect(tip.getState().open).toBe(false);
+    expect(modal.getState().open).toBe(true);
+    expect(document.activeElement).toBe(rules);
+    expect(outside).not.toHaveBeenCalled();
+    // the next one is the dialog's
+    press(rules, 'Escape');
+    expect(modal.getState().open).toBe(false);
+    expect(outside).toHaveBeenCalledTimes(1);
+
+    // a popover that does not trap the focus dismisses the same way
+    const anchor = hostButton('More');
+    const sheet = ui.sheet({ title: 'Seats', content: 'Pick one' });
+    sheet.open();
+    const pop = ui.popover(anchor, 'Legend', { trigger: 'manual', trapFocus: false });
+    pop.show();
+    press(document.activeElement, 'Escape');
+    expect(pop.getState().open).toBe(false);
+    expect(sheet.getState().open).toBe(true);
+  });
+
   it('is placed above its element and flips when it does not fit', async () => {
     const { ui } = setup();
     const anchor = hostButton('Seat');
@@ -3331,6 +3618,29 @@ describe('formField', () => {
     expectNoA11yBasics(box);
   });
 
+  it('shows an error object by its user-safe copy, never by its own text', () => {
+    const { ui } = setup();
+    const row = (error) =>
+      mountAtom(
+        ui,
+        ui.formField({ id: 'card', label: 'Card', input: h('input', { type: 'text' }), error })
+      );
+    const server = row(new ApiError('ORA-00942: table BOOKINGS does not exist', { status: 500 }));
+    const alert = within(server).getByRole('alert');
+    expect(alert.textContent).not.toContain('ORA-00942');
+    expect(plain(alert.textContent || '').length).toBeGreaterThan(10);
+    expect(server.querySelector('input')?.getAttribute('aria-invalid')).toBe('true');
+    expect(server.querySelector('input')?.getAttribute('aria-describedby')).toBe('card-error');
+    const plainError = row(new Error('ECONNRESET 10.0.0.7:5432'));
+    expect(within(plainError).getByRole('alert').textContent).not.toContain('10.0.0.7');
+    const validation = row(
+      new ValidationError('internal: schema v7 mismatch', {
+        issues: [{ path: 'card', code: 'luhn', message: 'x' }],
+      })
+    );
+    expect(within(validation).getByRole('alert').textContent).not.toContain('schema v7');
+  });
+
   it('keeps the id and the descriptions a control already has, and finds it inside wrappers', () => {
     const { ui } = setup();
     const box = mountAtom(ui, [
@@ -3635,9 +3945,13 @@ describe('radioGroup', () => {
     press(radios()[3], 'ArrowLeft');
     expect(state.value).toBe('ms');
     expect(onChange.mock.calls.map((c) => c[0])).toEqual(['dr', 'mr', 'dr', 'ms']);
-    // other keys are not taken
+    // other keys are not taken, nor an arrow with a modifier
     expect(press(radios()[1], 'Home').defaultPrevented).toBe(false);
     expect(press(radios()[1], 'a').defaultPrevented).toBe(false);
+    expect(press(radios()[1], 'ArrowLeft', { altKey: true }).defaultPrevented).toBe(false);
+    expect(press(radios()[1], 'ArrowDown', { metaKey: true }).defaultPrevented).toBe(false);
+    expect(state.value).toBe('ms');
+    expect(onChange).toHaveBeenCalledTimes(4);
 
     click(radios()[0]);
     expect(state.value).toBe('mr');
@@ -3857,8 +4171,14 @@ describe('phoneInput', () => {
     expect(view({ value: '98765 43210', country: 'IN' })).toEqual(['IN', '98765 43210']);
     expect(view({ value: '020 7946 0958', country: 'GB' })).toEqual(['GB', '020 7946 0958']);
     expect(view({})).toEqual(['IN', '']);
-    // an unknown calling code: the digits, under the first country
-    expect(view({ value: '+8613800138000' })).toEqual(['IN', '8613800138000']);
+    // a calling code the list does not have: the number as it is, never under another code
+    expect(view({ value: '+8613800138000' })).toEqual(['IN', '+8613800138000']);
+    expect(view({ value: '0086 138 0013 8000', country: 'GB' })).toEqual([
+      'GB',
+      '0086 138 0013 8000',
+    ]);
+    // the international call prefix 00 is a plus
+    expect(view({ value: '0044 20 7946 0958' })).toEqual(['GB', '2079460958']);
     // the domain's Phone ({ countryCode, number }) is a value too
     expect(view({ value: { countryCode: '+44', number: '20 7946 0958' } })).toEqual([
       'GB',
@@ -3870,7 +4190,11 @@ describe('phoneInput', () => {
     ]);
     expect(view({ value: { countryCode: '+999', number: '123' }, country: 'US' })).toEqual([
       'US',
-      '123',
+      '+999123',
+    ]);
+    expect(view({ value: { countryCode: '', number: '+8801712345678' } })).toEqual([
+      'IN',
+      '+8801712345678',
     ]);
     expect(view({ value: { countryCode: '+91' } })).toEqual(['IN', '']);
     // a broken list entry is left out
@@ -3891,6 +4215,98 @@ describe('phoneInput', () => {
         (o) => o.textContent
       )
     ).toEqual(['FR (+33)']);
+  });
+
+  it('never puts a number under a calling code it was not given with', () => {
+    const { ui } = setup();
+    const { onChange, number, country, state } = build(ui);
+    const last = () => /** @type {any[]} */ (onChange.mock.calls.at(-1));
+    // a calling code the list does not have: kept as typed, reported whole, and not valid
+    change(number(), '+880 1712 345678');
+    expect(onChange).toHaveBeenLastCalledWith('+8801712345678', {
+      country: 'IN',
+      dialCode: '+91',
+      national: '+880 1712 345678',
+      e164: '+8801712345678',
+      phone: { countryCode: '', number: '+8801712345678' },
+      valid: false,
+      issues: [{ path: 'phone', code: 'phone', message: 'Please enter a valid phone number' }],
+    });
+    expect(number().value).toBe('+880 1712 345678');
+    expect(country().value).toBe('IN');
+    // picking a country does not make it a number of that country
+    change(country(), 'GB');
+    expect(last()[0]).toBe('+8801712345678');
+    expect(last()[1]).toMatchObject({ country: 'GB', valid: false });
+    expect(country().value).toBe('GB');
+    expect(number().value).toBe('+880 1712 345678');
+    // the same with the international call prefix, and edited further
+    change(number(), '00880 1712 34567');
+    expect(last()[0]).toBe('+880171234567');
+    expect(last()[1].valid).toBe(false);
+
+    // typed stroke by stroke: the plus stays, and the calling code selects its country once it
+    // is complete
+    change(country(), 'IN');
+    type(number(), '+44 20 7946 0958');
+    const typed = onChange.mock.calls.slice(-16).map((call) => [call[0], call[1].country]);
+    expect(typed.slice(0, 4)).toEqual([
+      ['+', 'IN'],
+      ['+4', 'IN'],
+      ['', 'GB'],
+      ['', 'GB'],
+    ]);
+    expect(last()[0]).toBe('+442079460958');
+    expect(last()[1]).toMatchObject({ country: 'GB', valid: true, issues: [] });
+    expect(state.value.country).toBe('GB');
+    // 00 for the plus, and the (0) some write after the calling code
+    change(number(), '0091 98765 43210');
+    expect(last()[0]).toBe('+919876543210');
+    expect(country().value).toBe('IN');
+    change(number(), '+44 (0)20 7946 0958');
+    expect(last()[0]).toBe('+442079460958');
+    expect(last()[1].phone).toEqual({ countryCode: '+44', number: '2079460958' });
+    // a lone plus is not a number, required or not
+    change(number(), '+');
+    expect(last()).toEqual(['+', expect.objectContaining({ valid: false })]);
+  });
+
+  it('knows where a leading zero or another trunk prefix belongs to the number', () => {
+    const { ui } = setup();
+    const onChange = vi.fn();
+    const field = (country) =>
+      /** @type {HTMLInputElement} */ (
+        mountAtom(
+          ui,
+          ui.phoneInput({
+            countries: [
+              { code: 'IT', dialCode: '+39' },
+              { code: 'CI', dialCode: '+225' },
+              { code: 'FR', dialCode: '+33' },
+              { code: 'RU', dialCode: '+7', trunkPrefix: '8' },
+              { code: 'SM', dialCode: '+378', trunkPrefix: '0' },
+            ],
+            country,
+            onChange,
+          })
+        ).querySelector('input[type="tel"]')
+      );
+    const e164 = (country, text) => {
+      change(field(country), text);
+      return onChange.mock.calls.at(-1)?.[0];
+    };
+    // Italy and Côte d'Ivoire dial the zero from abroad too: it stays without the list saying so
+    expect(e164('IT', '06 6982 1234')).toBe('+390669821234');
+    expect(e164('FR', '+39 06 6982 1234')).toBe('+390669821234');
+    expect(e164('CI', '07 08 09 10 11')).toBe('+2250708091011');
+    // everywhere else it is the trunk prefix and goes
+    expect(e164('FR', '01 23 45 67 89')).toBe('+33123456789');
+    expect(e164('IT', '+33 (0)1 23 45 67 89')).toBe('+33123456789');
+    // what the list says wins over what is known
+    expect(e164('SM', '0549 123456')).toBe('+378549123456');
+    // a trunk prefix that is not a zero is taken off a national number only
+    expect(e164('RU', '8 912 345-67-89')).toBe('+79123456789');
+    expect(e164('FR', '+7 800 555 35 35')).toBe('+78005553535');
   });
 
   it('selects the country of a pasted international number and validates what it gets', () => {
@@ -4297,6 +4713,11 @@ describe('dateInput', () => {
     change(input(), '2026-12-31');
     expect(state.value).toBe('2026-12-31');
     expect(input().value).toBe('31/12/2026');
+    // four digits in front are the year, whatever separates them
+    change(input(), '2027/1/9');
+    expect(state.value).toBe('2027-01-09');
+    change(input(), '2027.10.31');
+    expect(state.value).toBe('2027-10-31');
     change(input(), ' 07 - 08 - 2026 ');
     expect(state.value).toBe('2026-08-07');
     // emptied
@@ -4322,6 +4743,12 @@ describe('dateInput', () => {
     expect(verdict('1/1/26')).toBe('date'); // the year in full
     expect(verdict('tomorrow')).toBe('date');
     expect(verdict('1/2/3/4')).toBe('date');
+    expect(verdict('2026/02/30')).toBe('date');
+    // digits around other text are not a date
+    expect(verdict('22/11/2026x')).toBe('date');
+    expect(verdict('22nd 11 2026')).toBe('date');
+    expect(verdict('2026-11-22T10:00')).toBe('date');
+    expect(verdict('2026\u5e7411\u670822\u65e5')).toBe('2026-11-22'); // year, month, day signs
     expect(verdict('2026-13-01')).toBe('date');
     // the text that is not a date stays in the field for the user to fix
     expect(input().value).toBe('2026-13-01');
@@ -4440,6 +4867,8 @@ describe('dateInput', () => {
     expect(odd.input().getAttribute('placeholder')).toMatch(/^(DD|MM)\/(DD|MM)\/YYYY$/);
     // digits of other scripts are read as digits
     change(odd.input(), '٢٠٢٦-١١-٢٢'.replace(/-/g, '/'));
+    expect(odd.state.value).toBe('2026-11-22');
+    change(odd.input(), '٢٠٢٦/١٣/٢٢');
     expect(odd.onChange.mock.calls.at(-1)?.[1].valid).toBe(false);
     const arabic = build(ui, '', { format: 'DD/MM/YYYY' });
     change(arabic.input(), '٢٢/١١/٢٠٢٦');

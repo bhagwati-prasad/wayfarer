@@ -86,8 +86,12 @@ const SCROLL_LOCK = Symbol.for('wayfarer.ui.scrollLock');
 const TOASTER = Symbol.for('wayfarer.ui.toaster');
 /** The loading overlays of a ui by container, kept on the ui. */
 const OVERLAYS = Symbol.for('wayfarer.ui.loadingOverlays');
+/** Per-document record of who opened each dialog (by its root element), kept on the document. */
+const DIALOG_OPENERS = Symbol.for('wayfarer.ui.dialogOpeners');
 /** Attribute an atom puts on the element a `formField` label belongs to. */
 const CONTROL_ATTR = 'data-wf-control';
+/** The longest delay a timer takes (a longer one would fire at once). */
+const MAX_TIMEOUT = 2147483647;
 
 const TOAST_TYPES = Object.freeze(['info', 'success', 'warning', 'error']);
 /** How long a toast stays, by type (an error is read more slowly and matters more). */
@@ -335,6 +339,33 @@ function lockScroll(doc) {
 }
 
 /**
+ * Who opened the dialogs of a document, by dialog root. A dialog opened from inside another one
+ * remembers that one's record, so the focus can still go somewhere sensible when the two are
+ * closed in the other order than they were opened.
+ * @param {Document} doc
+ * @returns {WeakMap<Element, { opener: any, parent: any }>}
+ */
+function dialogOpeners(doc) {
+  const host = /** @type {any} */ (doc);
+  if (!host[DIALOG_OPENERS]) {
+    Object.defineProperty(host, DIALOG_OPENERS, {
+      value: new WeakMap(),
+      configurable: true,
+      enumerable: false,
+    });
+  }
+  return host[DIALOG_OPENERS];
+}
+
+/**
+ * Move the focus without scrolling the page.
+ * @param {any} el
+ */
+function focusQuietly(el) {
+  if (el && typeof el.focus === 'function') el.focus({ preventScroll: true });
+}
+
+/**
  * A button or, with `href`, a link for an action a host passes in as
  * `{ label, onClick?, href?, variant? }`.
  * @param {UI} ui @param {string} block @param {Record<string, any>} action
@@ -344,9 +375,9 @@ function actionNode(ui, block, action) {
   const variant = token(action.variant, 'primary');
   const cls = ui.cls(block, 'action', [variant]);
   const onClick = typeof action.onClick === 'function' ? action.onClick : undefined;
-  if (typeof action.href === 'string' && action.href) {
-    return h('a', { class: cls, href: action.href, onClick }, action.label);
-  }
+  // checked here as well as by the renderer: a host may render the virtual node itself
+  const href = typeof action.href === 'string' && action.href ? safeUrl(action.href) : null;
+  if (href) return h('a', { class: cls, href, onClick }, action.label);
   return h(
     'button',
     { type: 'button', class: cls, disabled: action.disabled === true, onClick },
@@ -421,6 +452,10 @@ function buildDialog(ui, name, options) {
     let unlock = noop;
     let active = false;
     let pressed = false;
+    /** @type {HTMLElement|null} */
+    let activeRoot = null;
+    /** @type {{ opener: any, parent: any }|null} */
+    let record = null;
 
     const register = () => {
       const { title, size, variant } = ctx.options;
@@ -479,9 +514,21 @@ function buildDialog(ui, name, options) {
     const activate = (root) => {
       if (active) return;
       active = true;
+      const doc = root.ownerDocument;
+      // who gets the focus back; opened from inside another dialog, that one's opener is next in
+      // line should the first be gone by then
+      const opener = /** @type {any} */ (doc.activeElement);
+      const openers = dialogOpeners(doc);
+      let outer = null;
+      for (let node = opener; node && !outer; node = node.parentElement) {
+        if (node !== root) outer = openers.get(node) || null;
+      }
+      record = { opener, parent: outer };
+      openers.set(root, record);
+      activeRoot = root;
       const parent = root.parentNode;
       if (parent && parent.lastChild !== root) parent.appendChild(root);
-      unlock = ctx.options.lockScroll === false ? noop : lockScroll(root.ownerDocument);
+      unlock = ctx.options.lockScroll === false ? noop : lockScroll(doc);
       const dialog = /** @type {HTMLElement} */ (
         root.querySelector('[role="dialog"], [role="alertdialog"]') || root
       );
@@ -492,10 +539,39 @@ function buildDialog(ui, name, options) {
       active = false;
       const release = releaseTrap;
       const free = unlock;
+      const root = activeRoot;
+      const own = record;
       releaseTrap = noop;
       unlock = noop;
+      activeRoot = null;
+      record = null;
+      const doc = root ? root.ownerDocument : null;
+      const before = /** @type {any} */ (doc ? doc.activeElement : null);
       release();
       free();
+      if (!doc || !root) return;
+      const now = /** @type {any} */ (doc.activeElement);
+      if (
+        before &&
+        before !== now &&
+        before !== doc.body &&
+        before.isConnected &&
+        !root.contains(before)
+      ) {
+        // closed underneath another layer (a dialog opened later, a popover) that holds the
+        // focus: the focus stays where the user is
+        focusQuietly(before);
+      } else if (!now || now === doc.body || root.contains(now)) {
+        // the trap could not give the focus back (the opener went away with a dialog that was
+        // closed first): it goes to whoever opened that one
+        for (let from = own ? own.parent : null; from; from = from.parent) {
+          const target = from.opener;
+          if (target && target !== doc.body && target.isConnected) {
+            focusQuietly(target);
+            break;
+          }
+        }
+      }
     };
 
     const actions = {
@@ -643,7 +719,9 @@ function buildDialog(ui, name, options) {
  * `ui.dialogs`; `close()` (also Escape, the close button, a backdrop click unless
  * `closeOnBackdrop: false`, a footer action) undoes all of it and gives the focus back to the
  * element that had it. Several dialogs stack: the one opened last is on top and is the one Escape
- * closes. `update(options)` changes title, content or actions in place; state is `{ open }`.
+ * closes; closed in another order, the focus stays with the user in the dialog on top and, once
+ * that closes, goes to whoever opened the one its own opener was in. `update(options)` changes
+ * title, content or actions in place; state is `{ open }`.
  * Effects: dom (portal) · state `ui.dialogs` · focus · scroll lock (all undone by `close()` and
  * `destroy()`).
  * @param {UI} ui
@@ -757,7 +835,10 @@ function toaster(ui) {
     let seq = 0;
     let hovered = false;
     let focused = false;
-    const held = () => hovered || focused || ctx.get().paused === true;
+    const page = globalDocument();
+    /** Nobody sees a toast in a hidden tab: its time does not run there. */
+    const away = () => !!page && page.visibilityState === 'hidden';
+    const held = () => hovered || focused || away() || ctx.get().paused === true;
     const current = () => readUiSlice(ui, 'toasts') || toList(ctx.get().toasts);
 
     /** @param {string} id */
@@ -766,10 +847,13 @@ function toaster(ui) {
       if (!clock || clock.timer !== null || held()) return;
       if (!(clock.remaining > 0) || !Number.isFinite(clock.remaining)) return;
       clock.startedAt = Date.now();
-      clock.timer = ctx.timers.setTimeout(() => {
-        clock.timer = null;
-        actions.dismiss(id, 'timeout');
-      }, clock.remaining);
+      clock.timer = ctx.timers.setTimeout(
+        () => {
+          clock.timer = null;
+          actions.dismiss(id, 'timeout');
+        },
+        Math.min(clock.remaining, MAX_TIMEOUT)
+      );
     };
     /** @param {string} id */
     const stop = (id) => {
@@ -794,6 +878,11 @@ function toaster(ui) {
     const sync = (list) => {
       const items = list.filter((item) => isObject(item) && typeof item.id === 'string');
       const ids = new Set(items.map((item) => item.id));
+      // the last toast took the pointer and the focus with it; no mouseleave or focusout says so
+      if (items.length === 0) {
+        hovered = false;
+        focused = false;
+      }
       for (const id of Array.from(clocks.keys())) {
         if (ids.has(id)) continue;
         stop(id);
@@ -902,6 +991,7 @@ function toaster(ui) {
     };
 
     ctx.set({ toasts: current(), paused: false });
+    ctx.onDom(page, 'visibilitychange', settle);
     ctx.watch(
       (s) => (s.ui ? s.ui.toasts : undefined),
       (list) => {
@@ -1007,7 +1097,7 @@ function toaster(ui) {
  * portal inside a live region: assertive (`role="alert"`) for `'error'`, polite (`role="status"`)
  * for the other types. A toast leaves by itself after `durationMs` (default 5 s; 8 s for a
  * warning, 10 s for an error; `0` keeps it until dismissed); the timers pause while the pointer or
- * the keyboard focus is on the stack. `action` adds a button that runs `onClick` and dismisses the
+ * the keyboard focus is on the stack and while the page is hidden (a background tab). `action` adds a button that runs `onClick` and dismisses the
  * toast (unless it returns `false`). Hosts restyle a toast with the `toast` partial (`{ id,
  * message, type, action, dismiss(), activate() }`). Without a document the stack is headless:
  * state and timers work, nothing is rendered. The returned function carries the toast's `id` and
@@ -1073,7 +1163,8 @@ function clockText(ui, ms, format) {
  * `onExpire` exactly once; the interval stops by itself then, and on `destroy()`. State:
  * `{ remainingMs, expired, warning }`; events: `tick`, `warn`, `expire`. `update({ until })`
  * starts over with a new deadline. A deadline that has already passed at creation expires in the
- * next microtask, so the caller holds the handle when `onExpire` runs. Effects: dom · timer.
+ * next microtask, so the caller holds the handle when `onExpire` runs (and not at all when the
+ * countdown got another deadline or was stopped before that). Effects: dom · timer.
  * @param {UI} ui
  * @param {Element|string|null} container  `null` for headless use.
  * @param {{ until?: string|number|Date|null, onExpire?: () => void, onWarn?: (remainingMs: number) => void, format?: 'clock'|'long'|((remainingMs: number, parts: { hours: number, minutes: number, seconds: number }) => string), warnAtMs?: number, label?: string, expiredText?: string, intervalMs?: number, now?: () => number }} [options]
@@ -1092,9 +1183,13 @@ export function countdown(ui, container, options = {}) {
       let warned = false;
       let fired = false;
       let starting = false;
+      /** Counts the deadlines: what was put off for one is dropped once another took its place. */
+      let run = 0;
 
       /**
-       * Run host-facing work now, or (while the countdown is being started) in the next microtask.
+       * Run host-facing work now, or (while the countdown is being started) in the next
+       * microtask, unless the countdown was started over or stopped by then: a deadline that is
+       * no longer the one counted to neither warns nor expires.
        * @param {() => void} fn @param {string} source
        */
       const report = (fn, source) => {
@@ -1102,7 +1197,10 @@ export function countdown(ui, container, options = {}) {
           fn();
           return;
         }
-        const later = ctx.action(fn, source);
+        const mine = run;
+        const later = ctx.action(() => {
+          if (mine === run) fn();
+        }, source);
         Promise.resolve().then(later);
       };
 
@@ -1138,6 +1236,7 @@ export function countdown(ui, container, options = {}) {
       const start = () => {
         halt();
         halt = noop;
+        run += 1;
         warned = false;
         fired = false;
         const until = ctx.options.until;
@@ -1175,6 +1274,7 @@ export function countdown(ui, container, options = {}) {
         stop() {
           halt();
           halt = noop;
+          run += 1;
         },
       };
 
@@ -1338,6 +1438,8 @@ export function tabs(ui, container, options = {}) {
         },
         /** @param {any} event */
         key(event) {
+          // Alt + Arrow is the browser's back / forward, not ours
+          if (event.altKey || event.ctrlKey || event.metaKey) return;
           const vertical = ctx.options.orientation === 'vertical';
           const to = roveKey(event.key, vertical, ui.direction(ctx.el) === 'rtl');
           if (!to) return;
@@ -1514,7 +1616,7 @@ export function stepper(ui, container, options = {}) {
             ),
             el(
               'ol',
-              { class: cls('list') },
+              { class: cls('list', { vertical: o.orientation === 'vertical' }) },
               list.map((step, index) => {
                 const status =
                   index < current ? 'complete' : index === current ? 'current' : 'upcoming';
@@ -1614,6 +1716,7 @@ export function accordion(ui, container, options = {}) {
         },
         /** @param {any} event */
         key(event) {
+          if (event.altKey || event.ctrlKey || event.metaKey) return;
           const to = roveKey(event.key, true, false);
           if (!to || !ctx.el) return;
           const index = rove(items(), eventIndex(event, 'button'), to);
@@ -1971,7 +2074,8 @@ function pageList(page, count, siblings, boundaries) {
  * current one (which carries `aria-current="page"`); pages left out show as an ellipsis. State:
  * `{ page }` (1-based); `getValue()` / `setValue(page)`; a user change emits `change` `{ value }`,
  * calls `onChange(page)` and announces "Page 3 of 10". Nothing is rendered for a single page.
- * Effects: dom.
+ * `siblings` and `boundaries` (both 1 by default) are capped at 50, so the list stays a list
+ * however many pages there are. Effects: dom.
  * @param {UI} ui
  * @param {Element|string|null} container
  * @param {{ page?: number, pageCount?: number, onChange?: (page: number) => void, siblings?: number, boundaries?: number, label?: string, disabled?: boolean }} [options]
@@ -2019,8 +2123,9 @@ export function pagination(ui, container, options = {}) {
           const total = count();
           if (total <= 1) return null;
           const page = clamp(state.page, 1, total);
-          const siblings = Number(o.siblings) >= 0 ? Math.floor(Number(o.siblings)) : 1;
-          const boundaries = Number(o.boundaries) >= 1 ? Math.floor(Number(o.boundaries)) : 1;
+          // bounded, so a careless option cannot ask for a button per page of a huge result
+          const siblings = Number(o.siblings) >= 0 ? Math.floor(Math.min(o.siblings, 50)) : 1;
+          const boundaries = Number(o.boundaries) >= 1 ? Math.floor(Math.min(o.boundaries, 50)) : 1;
           const off = o.disabled === true;
           let gaps = 0;
           /** @param {'prev'|'next'} kind @param {boolean} blocked */
@@ -2104,8 +2209,9 @@ export function pagination(ui, container, options = {}) {
  * @param {UI} ui
  * @param {Element|string|null} container
  * @param {{ onMore?: () => unknown, threshold?: number, root?: Element|null, hasMore?: boolean, disabled?: boolean, showButton?: boolean, endText?: VChild }} [options]
- *   `threshold` defaults to 200. `hasMore: false` (or `update({ hasMore: false })`) ends the list;
- *   `endText` is shown then.
+ *   `threshold` defaults to 200 (`update({ threshold })` and `update({ root })` take effect at
+ *   once). `hasMore: false` (or `update({ hasMore: false })`) ends the list; `endText` is shown
+ *   then.
  * @returns {Handle & { load: () => Promise<void>, check: () => void, reset: () => void }}
  * @throws {ConfigError} on a bad ui · {ValidationError} when the container selector matches nothing
  */
@@ -2193,31 +2299,38 @@ export function infiniteScroll(ui, container, options = {}) {
         },
       };
 
+      /**
+       * Watch the sentinel with an observer made for the current `root` and `threshold` (in
+       * place of the one before).
+       * @returns {boolean} `false` where there is no `IntersectionObserver`
+       */
+      const observe = () => {
+        const el = ctx.el;
+        const view = el && el.ownerDocument.defaultView;
+        const Observer = view ? /** @type {any} */ (view).IntersectionObserver : null;
+        if (!el || typeof Observer !== 'function') return false;
+        if (observer) observer.disconnect();
+        const root = ctx.options.root;
+        observer = new Observer(
+          (/** @type {any[]} */ entries) => {
+            if (entries.some((entry) => entry && entry.isIntersecting) && idle()) actions.load();
+          },
+          {
+            root: root && root.nodeType === 1 ? root : null,
+            rootMargin: `0px 0px ${threshold()}px 0px`,
+          }
+        );
+        observer.observe(el);
+        return true;
+      };
+
       /** Start watching once the sentinel is in the document. */
       const arm = () => {
         const el = ctx.el;
         const view = el && el.ownerDocument.defaultView;
         if (!el || !view) return;
         armed = true;
-        const Observer = /** @type {any} */ (view).IntersectionObserver;
-        if (typeof Observer === 'function') {
-          const root = ctx.options.root;
-          observer = new Observer(
-            (/** @type {any[]} */ entries) => {
-              if (entries.some((entry) => entry && entry.isIntersecting) && idle()) actions.load();
-            },
-            {
-              root: root && root.nodeType === 1 ? root : null,
-              rootMargin: `0px 0px ${threshold()}px 0px`,
-            }
-          );
-          observer.observe(el);
-          ctx.onDestroy(() => {
-            if (observer) observer.disconnect();
-            observer = null;
-          });
-          return;
-        }
+        if (observe()) return;
         ctx.onDom(view, 'scroll', onScroll, { capture: true, passive: true });
         ctx.onDom(view, 'resize', onScroll, { passive: true });
         actions.check();
@@ -2226,12 +2339,22 @@ export function infiniteScroll(ui, container, options = {}) {
       };
 
       ctx.set({ loading: false, done: ctx.options.hasMore === false, failed: false });
+      ctx.onDestroy(() => {
+        if (observer) observer.disconnect();
+        observer = null;
+      });
 
       return {
         actions,
         onUpdate: (next, prev) => {
           if (next.hasMore !== prev.hasMore) ctx.set({ done: next.hasMore === false });
-          if (next.hasMore !== prev.hasMore || next.disabled !== prev.disabled) recheck();
+          if (armed && (next.root !== prev.root || next.threshold !== prev.threshold)) {
+            // the observer carries both: a new one reports from scratch; the fallback reads them
+            // at every check, so it only looks again
+            if (!observe()) onScroll();
+          } else if (next.hasMore !== prev.hasMore || next.disabled !== prev.disabled) {
+            recheck();
+          }
         },
         afterRender: () => {
           if (!armed) arm();
@@ -2441,8 +2564,18 @@ export function emptyState(ui, options = {}) {
  */
 function errorCopy(err, t) {
   if (typeof err === 'string') return { title: '', message: err, retryable: false };
-  if (isObject(err) && !isSdkError(err) && typeof err.message === 'string' && 'source' in err) {
-    // a UiError of createBuilder: its copy is user-safe already
+  if (
+    isObject(err) &&
+    !isSdkError(err) &&
+    !(err instanceof Error) &&
+    typeof err.message === 'string' &&
+    Array.isArray(err.issues) &&
+    'source' in err &&
+    'error' in err &&
+    'retryable' in err
+  ) {
+    // a UiError of createBuilder (by its whole shape, so no server payload passes for one): its
+    // copy is user-safe already
     return {
       title: typeof err.title === 'string' ? err.title : '',
       message: err.message,
@@ -2832,9 +2965,16 @@ function buildFloating(ui, kind, anchor, options) {
       node.setAttribute('data-placement', spot.placement);
     };
 
-    /** @param {any} event */
-    const onDocumentKey = (event) => {
-      if (event.key === 'Escape' || event.key === 'Esc') actions.hide('escape');
+    /**
+     * Escape dismisses the bubble, and only the bubble: it is the top layer, so the key stops
+     * here and a dialog the anchor sits in stays open (WCAG 1.4.13: dismissible without moving
+     * the focus).
+     * @param {any} event
+     */
+    const onEscapeKey = (event) => {
+      if (event.key !== 'Escape' && event.key !== 'Esc') return;
+      event.stopPropagation();
+      actions.hide('escape');
     };
     /** @param {any} event */
     const onOutside = (event) => {
@@ -2853,7 +2993,8 @@ function buildFloating(ui, kind, anchor, options) {
         const doc = ctx.el.ownerDocument;
         const view = doc.defaultView;
         whileOpen = [
-          trapped ? noop : ctx.onDom(doc, 'keydown', onDocumentKey, true),
+          // on the window, ahead of the document listener of a dialog's focus trap
+          trapped ? noop : ctx.onDom(view || doc, 'keydown', onEscapeKey, true),
           hover ? noop : ctx.onDom(doc, 'mousedown', onOutside, true),
           ctx.onDom(view, 'scroll', position, { capture: true, passive: true }),
           ctx.onDom(view, 'resize', position, { passive: true }),
@@ -3010,8 +3151,8 @@ function buildFloating(ui, kind, anchor, options) {
 /**
  * Tooltip for an element of the host: a `role="tooltip"` bubble in the ui's portal that describes
  * `el` (`aria-describedby`), shows on hover (after `delayMs`, default 300) and on keyboard focus
- * (at once), and goes on pointer leave, blur or Escape; the pointer may move onto the bubble
- * itself. It is placed on the `placement` side (`'top'` by default; `'bottom'`, `'start'`, `'end'`;
+ * (at once), and goes on pointer leave, blur or Escape (which closes the tooltip only, not a
+ * dialog it is shown in); the pointer may move onto the bubble itself. It is placed on the `placement` side (`'top'` by default; `'bottom'`, `'start'`, `'end'`;
  * logical, so start / end follow the text direction) and flips to the opposite side when it does
  * not fit. State: `{ open }`; `show()` / `hide()`; `update({ text })` changes the text.
  * `destroy()` takes the listeners and the description off the element. Effects: dom (portal,
@@ -3093,8 +3234,9 @@ function patchVNode(node, pick, patch) {
  * `helpers.id(name)`) so the ids stay the same from one render to the next. Effects: none.
  * @param {UI} ui
  * @param {{ label?: VChild, input?: VChild, hint?: VChild, error?: VChild|boolean|ValidationIssue, required?: boolean, optional?: boolean, id?: string }} [options]
- *   `error`: the message (a validation issue is shown by its `message`); `true` marks the field
- *   invalid without one. `optional` adds "(Optional)".
+ *   `error`: the message (a validation issue is shown by its `message`, an error object by its
+ *   `toUserMessage` copy); `true` marks the field invalid without one. `optional` adds
+ *   "(Optional)".
  * @returns {VNode}
  * @throws {ConfigError} on a bad ui
  */
@@ -3102,9 +3244,19 @@ export function formField(ui, options = {}) {
   prime(ui, 'formField');
   const o = isObject(options) ? options : {};
   const hasError = present(o.error);
-  // a validation issue is shown by its message
-  const issue = isObject(o.error) && !isVNode(o.error) && !isDomNode(o.error) ? o.error : null;
-  const errorText = o.error === true ? null : issue ? issue.message : o.error;
+  // a validation issue is shown by its message; something thrown by its user-safe copy, never by
+  // its own (possibly server-written) text
+  const thrown = isSdkError(o.error) || o.error instanceof Error;
+  const issue =
+    !thrown && isObject(o.error) && !isVNode(o.error) && !isDomNode(o.error) ? o.error : null;
+  const errorText =
+    o.error === true
+      ? null
+      : thrown
+        ? toUserMessage(isSdkError(o.error) ? o.error : wrap(o.error), ui.t).message
+        : issue
+          ? issue.message
+          : o.error;
   const required = o.required === true;
   let base = typeof o.id === 'string' && o.id ? o.id : '';
   let controlId = '';
@@ -3383,7 +3535,7 @@ export function radioGroup(ui, options = {}) {
   const onKeyDown = (event) => {
     const group = event.currentTarget;
     const from = eventIndex(event, 'input[type="radio"]');
-    if (from === -1 || !group) return;
+    if (from === -1 || !group || event.altKey || event.ctrlKey || event.metaKey) return;
     const rtl = ui.direction(group) === 'rtl';
     const key = event.key;
     /** @type {'next'|'prev'|null} */
@@ -3488,6 +3640,25 @@ function digitsOf(text) {
 }
 
 /**
+ * Calling codes of numbering plans without a trunk prefix whose national numbers may begin with a
+ * zero that belongs to the number and is dialled from abroad too: Italy and the Vatican (39), San
+ * Marino (378), Côte d'Ivoire (225), Benin (229), the Republic of the Congo (242).
+ */
+const KEEPS_LEADING_ZERO = Object.freeze(['39', '378', '225', '229', '242']);
+
+/**
+ * A phone number written in international form, as `+` and whatever follows: one that starts with
+ * `+`, or with the international call prefix `00` (no national number starts with two zeros).
+ * @param {unknown} text
+ * @returns {string|null} `null` for a national number
+ */
+function internationalForm(text) {
+  const source = String(text === null || text === undefined ? '' : text).trim();
+  if (source.startsWith('+')) return source;
+  return digitsOf(source.slice(0, 2)) === '00' ? `+${source.slice(2)}` : null;
+}
+
+/**
  * The country list of a phone input, cleaned up: `{ code, dial, name, trunk }`.
  * @param {unknown} countries
  * @returns {Array<{ code: string, dial: string, name: string, trunk: string }>}
@@ -3504,7 +3675,12 @@ function dialCodes(countries) {
       code,
       dial,
       name: typeof entry.name === 'string' && entry.name ? entry.name : code,
-      trunk: typeof entry.trunkPrefix === 'string' ? digitsOf(entry.trunkPrefix) : '0',
+      trunk:
+        typeof entry.trunkPrefix === 'string'
+          ? digitsOf(entry.trunkPrefix)
+          : KEEPS_LEADING_ZERO.includes(dial)
+            ? ''
+            : '0',
     });
   }
   return out;
@@ -3516,13 +3692,17 @@ function dialCodes(countries) {
  * longest matching calling code, `country` deciding between countries that share one), the
  * domain's `Phone` (`{ countryCode, number }`) or the national number as typed;
  * `onChange(e164, detail)` reports every edit with `detail = { country, dialCode, national, e164,
- * phone, valid, issues }`, `phone` being the same number as a `Phone`. The E.164 form is `+`, the
- * calling code and the
- * national digits without the trunk prefix (`0` unless the country entry says otherwise with
- * `trunkPrefix`); it is `''` while the field is empty. `issues` holds what is wrong, with
- * translated messages: `required`, `phone` (not a possible E.164 number) or what the `validate`
- * hook returns for a number that passed; `valid` means there is none. A number pasted with its
- * `+` and calling code selects the country. A pure atom. Effects: none.
+ * phone, valid, issues }`, `phone` being the same number as a `Phone`: keep `detail.country` next
+ * to the value and pass both back. The E.164 form is `+`, the calling code and the national digits
+ * without the trunk prefix (`0`; none for the calling codes where a leading zero belongs to the
+ * number, such as Italy's +39; `trunkPrefix` on the country entry says otherwise); it is `''`
+ * while there is no national number. `issues` holds what is wrong, with translated messages:
+ * `required`, `phone` (not a possible E.164 number) or what the `validate` hook returns for a
+ * number that passed; `valid` means there is none. A number typed or pasted in international form
+ * (`+44 20 …`, `0044 20 …`) selects its country. One whose calling code is not in the list is
+ * never put under another country's code: it stays in the field as it is, is reported as
+ * `+<digits>` with a `phone` issue, and a `Phone` value with such a code is shown the same way.
+ * A pure atom. Effects: none.
  * @param {UI} ui
  * @param {{ countries?: Array<{ code: string, dialCode: string, name?: string, trunkPrefix?: string }>, value?: string|{ countryCode: string, number: string }, country?: string, onChange?: (e164: string, detail: { country: string, dialCode: string, national: string, e164: string, phone: { countryCode: string, number: string }, valid: boolean, issues: ValidationIssue[] }) => void, validate?: (e164: string) => string|{ code?: string, message: string }|null|undefined|void, id?: string, name?: string, label?: string, placeholder?: string, disabled?: boolean, required?: boolean, invalid?: boolean, describedBy?: string }} [options]
  *   `country` is the ISO code of the selected country (default: the first of the list).
@@ -3538,17 +3718,25 @@ export function phoneInput(ui, options = {}) {
   const phone = isObject(o.value) ? o.value : null;
   const raw = typeof o.value === 'string' ? o.value : '';
   const wanted = typeof o.country === 'string' ? o.country.trim().toUpperCase() : '';
-  /** @param {string} text @returns {{ country: any, national: string }|null} an international number, split */
+  /**
+   * A number in international form, split at its calling code.
+   * @param {string} text
+   * @returns {{ country: any, national: string, digits: string }|null} `null` for a national
+   *   number; `country: null` when no country of the list has the calling code
+   */
   const split = (text) => {
-    if (!text.trim().startsWith('+')) return null;
-    const digits = digitsOf(text);
+    const international = internationalForm(text);
+    if (international === null) return null;
+    const digits = digitsOf(international);
     const preferred = countries.find((c) => c.code === wanted && digits.startsWith(c.dial));
     const match =
       preferred ||
       countries
         .filter((c) => digits.startsWith(c.dial))
         .sort((a, b) => b.dial.length - a.dial.length)[0];
-    return match ? { country: match, national: digits.slice(match.dial.length) } : null;
+    return match
+      ? { country: match, national: digits.slice(match.dial.length), digits }
+      : { country: null, national: '', digits };
   };
   /** @param {Record<string, any>} value @returns {{ country: any, national: string }} a `Phone`, placed in the list */
   const fromPhone = (value) => {
@@ -3558,27 +3746,41 @@ export function phoneInput(ui, options = {}) {
       countries.find((c) => c.code === wanted && c.dial === dial) ||
       countries.find((c) => c.dial === dial) ||
       null;
-    return { country, national: number };
+    // a calling code the list does not have stays in front of its number
+    return { country, national: !country && dial ? `+${dial}${number}` : number };
   };
-  const parsed = phone ? fromPhone(phone) : split(raw);
+  const given = phone ? null : split(raw);
+  const parsed = phone ? fromPhone(phone) : given && given.country ? given : null;
   const current =
     (parsed && parsed.country) || countries.find((c) => c.code === wanted) || countries[0] || null;
-  const national = parsed ? parsed.national : raw.trim().startsWith('+') ? digitsOf(raw) : raw;
+  const national = parsed ? parsed.national : raw;
 
   /** @param {any} country @param {string} text @param {any} event */
   const report = (country, text, event) => {
-    const pasted = split(text);
-    const chosen = pasted ? pasted.country : country;
-    const typed = pasted ? pasted.national : text;
-    let digits = digitsOf(typed);
-    if (chosen && chosen.trunk && digits.startsWith(chosen.trunk)) {
+    const international = split(text);
+    // international, but to a calling code the list does not have (or one not typed to its end)
+    const unresolved = !!international && !international.country;
+    const chosen = international && international.country ? international.country : country;
+    const typed = international && international.country ? international.national : text;
+    let digits = unresolved ? international.digits : digitsOf(typed);
+    // the trunk prefix goes: `098…`, and the `(0)` of `+44 (0)20 …`; any other prefix is only
+    // taken off a national number (after a calling code the same digit starts the number itself)
+    if (
+      !unresolved &&
+      chosen &&
+      chosen.trunk &&
+      digits.startsWith(chosen.trunk) &&
+      (!international || /^0+$/.test(chosen.trunk))
+    ) {
       digits = digits.slice(chosen.trunk.length);
     }
-    const e164 = chosen && digits ? `+${chosen.dial}${digits}` : '';
+    const e164 = unresolved ? `+${digits}` : chosen && digits ? `+${chosen.dial}${digits}` : '';
     /** @type {ValidationIssue[]} */
     const issues = [];
     const path = typeof o.name === 'string' && o.name ? o.name : 'phone';
-    if (!digits) {
+    if (unresolved) {
+      issues.push({ path, code: 'phone', message: ui.t('validation.phone') });
+    } else if (!digits) {
       if (o.required === true) {
         issues.push({ path, code: 'required', message: ui.t('validation.required') });
       }
@@ -3596,7 +3798,11 @@ export function phoneInput(ui, options = {}) {
         dialCode: chosen ? `+${chosen.dial}` : '',
         national: typed,
         e164,
-        phone: { countryCode: chosen ? `+${chosen.dial}` : '', number: digits },
+        // without a calling code of the list the number is kept whole, so nothing reads it as a
+        // national number of the selected country
+        phone: unresolved
+          ? { countryCode: '', number: e164 }
+          : { countryCode: chosen ? `+${chosen.dial}` : '', number: digits },
         valid: issues.length === 0,
         issues,
       },
@@ -3843,23 +4049,26 @@ function datePattern(ui, format) {
 }
 
 /**
- * Read a typed date: three groups of digits in the order of the pattern (any separator), the same
- * eight digits without separators, or an ISO date.
+ * Read a typed date: three groups of digits in the order of the pattern (any separator; a group
+ * of four digits in front is the year, as in an ISO date, whatever the pattern), or the same
+ * eight digits without separators. Nothing but digits and separators may be there (the year,
+ * month and day signs of East Asian dates count as separators): a text with a letter in it is not
+ * a date.
  * @param {string} text @param {{ order: string[] }} pattern
  * @returns {string|null} `YYYY-MM-DD` when the text is a real calendar date, else `null`
  */
 function parseTypedDate(text, pattern) {
   const source = String(text).trim();
+  if (/\p{L}/u.test(source.replace(/[\u5e74\u6708\u65e5]/g, ' '))) return null;
   /** @type {Record<string, string>} */
   const got = {};
-  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(source);
   const groups = (source.match(/[0-9\u0660-\u0669\u06f0-\u06f9\u0966-\u096f]+/g) || []).map(
     digitsOf
   );
-  if (iso) {
-    [, got.YYYY, got.MM, got.DD] = iso;
-  } else if (groups.length === 3) {
-    pattern.order.forEach((name, i) => {
+  if (groups.length === 3) {
+    // year first cannot be read any other way (no day or month has four digits)
+    const order = groups[0].length === 4 ? ['YYYY', 'MM', 'DD'] : pattern.order;
+    order.forEach((name, i) => {
       got[name] = groups[i];
     });
   } else if (groups.length === 1 && groups[0].length === 8) {

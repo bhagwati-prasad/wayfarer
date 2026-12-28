@@ -115,6 +115,8 @@
   flex-direction: column;
   inline-size: 100%;
   max-block-size: 100%;
+  /* a transparent edge: forced-colours modes paint it, where the shadow and the fill are gone */
+  border: var(--wf-border-width) solid transparent;
   border-radius: var(--wf-radius-lg);
   background: var(--wf-color-surface-raised);
   color: var(--wf-color-text);
@@ -400,6 +402,11 @@
   display: block;
 }
 
+.wf-stepper__list--vertical {
+  flex-direction: column;
+  gap: var(--wf-space-3);
+}
+
 .wf-stepper__step {
   display: flex;
   flex: 1;
@@ -503,6 +510,9 @@
   block-size: var(--wf-range-slider-rail);
   border-radius: var(--wf-radius-pill);
   background: var(--wf-color-border);
+  /* seen only where colours are forced and the fill is gone */
+  outline: var(--wf-border-width) solid transparent;
+  outline-offset: calc(-1 * var(--wf-border-width));
   content: '';
 }
 
@@ -918,6 +928,7 @@
   max-inline-size: var(--wf-tooltip-width);
   padding-block: var(--wf-space-1);
   padding-inline: var(--wf-space-2);
+  border: var(--wf-border-width) solid transparent;
   border-radius: var(--wf-radius-sm);
   background: var(--wf-color-text);
   color: var(--wf-color-surface);
@@ -1122,6 +1133,9 @@
   margin-inline-start: calc(var(--wf-space-1) / 2);
   border-radius: var(--wf-radius-pill);
   background: var(--wf-color-border-strong);
+  /* the knob keeps an edge where colours are forced: on and off differ by where it sits */
+  outline: var(--wf-border-width) solid transparent;
+  outline-offset: calc(-1 * var(--wf-border-width));
   content: '';
   transition: margin var(--wf-duration) var(--wf-easing);
 }
