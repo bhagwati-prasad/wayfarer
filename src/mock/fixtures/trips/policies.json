@@ -1,0 +1,44 @@
+{
+  "quoteTtlMinutes": 15,
+  "voidWindowHours": 24,
+  "changePenalty": "3000.00",
+  "fareDifference": "2500.00",
+  "cheaperFareDifference": "-4500.00",
+  "cancelPenaltyPerPassenger": "1500.00",
+  "nonRefundablePct": 8,
+  "refundEtaDays": 7,
+  "refundEtaText": "5-7 business days",
+  "refundMethods": ["original", "wallet", "voucher"],
+  "checkIn": {
+    "opensHoursBefore": 48,
+    "closesMinutesBefore": 60,
+    "links": {
+      "AI": "https://checkin.airindia.example/web-checkin?pnr={pnr}&lastName={lastName}",
+      "default": "https://checkin.example.com/{carrier}?pnr={pnr}&lastName={lastName}"
+    }
+  },
+  "defaultActions": {
+    "active": [
+      "change",
+      "cancel",
+      "cancel_partial",
+      "add_seats",
+      "add_bags",
+      "add_meals",
+      "name_correction",
+      "special_assistance",
+      "update_contact",
+      "update_documents",
+      "split_pnr",
+      "download_eticket",
+      "invoice",
+      "gst_invoice",
+      "resend",
+      "support"
+    ],
+    "unpaid": ["pay_now", "cancel", "update_contact", "resend", "support"],
+    "past": ["download_eticket", "invoice", "gst_invoice", "rebook", "support"],
+    "cancelled": ["rebook", "support"],
+    "restricted": ["download_eticket", "invoice", "resend", "support"]
+  }
+}

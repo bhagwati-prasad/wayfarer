@@ -1,0 +1,10 @@
+[
+  {
+    "id": "rf_trip_0001",
+    "bookingId": "bkg_cancelled_1",
+    "amount": { "amount": "24955.74", "currency": "INR" },
+    "method": "original",
+    "status": "processing",
+    "etaDays": 5
+  }
+]

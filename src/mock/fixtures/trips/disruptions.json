@@ -1,0 +1,19 @@
+{
+  "bkg_disrupted": [
+    {
+      "id": "dsr_0001",
+      "type": "schedule_change",
+      "segmentIndexes": [0],
+      "summary": "Your first flight now departs 90 minutes later than booked.",
+      "shiftMinutes": 90,
+      "respondWithinHours": 72,
+      "options": [
+        { "id": "opt_accept", "type": "accept" },
+        { "id": "opt_alternative", "type": "alternative" },
+        { "id": "opt_refund", "type": "refund" },
+        { "id": "opt_voucher", "type": "voucher" }
+      ],
+      "status": "open"
+    }
+  ]
+}

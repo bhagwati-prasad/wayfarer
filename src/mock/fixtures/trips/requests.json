@@ -1,0 +1,13 @@
+{
+  "eJzTd9f3NjIJdzUGAAp%2FAiY%3D": [
+    {
+      "id": "srq_seed_0001",
+      "type": "special_assistance",
+      "status": "in_progress",
+      "createdAt": "2027-10-19T09:30:00Z",
+      "note": "WCHR requested for passenger 2",
+      "passengerId": "2",
+      "codes": ["WCHR"]
+    }
+  ]
+}

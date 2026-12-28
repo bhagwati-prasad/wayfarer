@@ -219,6 +219,8 @@ import { documentValid, isEmail, isGstin, isNameValid, isPhone } from '../utils/
 const SLICE = 'trips';
 /** Tag of every request of this module: aborted by `destroy()` and when the signed‑in user changes. */
 const TAG = 'trips';
+/** Header that carries the scoped token of a booking found by reference (as `modules/booking.js`). */
+const SCOPED_TOKEN_HEADER = 'X-Booking-Token';
 /** Tag of the reshop searches of `trips.changes.search` (docs/api/08-trips.md). */
 const CHANGE_TAG = 'change';
 /** @type {ReadonlyArray<Phase>} */
@@ -552,11 +554,12 @@ function codeOf(place) {
 /**
  * A domain booking (or trip) as a `TripRecord`: the list members every consumer iterates are
  * arrays, `phase` / `nextSegment` / `flightStatuses` come from `orders.toTrip` unless the backend
- * stated them (its phase and its live flight statuses win over the derived ones).
- * @param {Record<string, any>} booking @param {number} now
+ * stated them (its phase and its live flight statuses win over the derived ones; a trip listed
+ * under a phase without stating one is of that phase — the backend's index is authoritative).
+ * @param {Record<string, any>} booking @param {number} now @param {Phase} [listedPhase]
  * @returns {TripRecord}
  */
-function toTripRecord(booking, now) {
+function toTripRecord(booking, now, listedPhase) {
   /** @type {Record<string, any>} */
   const base = { ...booking, id: String(booking.id).trim() };
   for (const key of ['airlineLocators', 'tickets', 'travelers', 'documents', 'protections']) {
@@ -569,6 +572,7 @@ function toTripRecord(booking, now) {
   /** @type {Record<string, any>} */
   const trip = { ...derived };
   if (PHASES.includes(booking.phase)) trip.phase = booking.phase;
+  else if (listedPhase) trip.phase = listedPhase;
   if (Array.isArray(booking.flightStatuses)) {
     const live = objects(booking.flightStatuses).map(asFlightStatus);
     if (live.length) trip.flightStatuses = live;
@@ -939,9 +943,11 @@ export function createTripsModule(ctx) {
 
   /**
    * Store trips: `byId`, the phase buckets, and `current` when it is one of them (or `select`ed).
-   * The service requests raised on a trip survive a re‑read that does not carry them.
+   * The service requests raised on a trip survive a re‑read that does not carry them. `how.page`
+   * records a page of `trips.list` in the bucket of its phase: the first page replaces the ids
+   * listed so far, a page asked with a cursor is appended.
    * @param {TripRecord[]} trips @param {string} action
-   * @param {{ select?: boolean, patch?: (s: TripsState) => Partial<TripsState> }} [how]
+   * @param {{ select?: boolean, page?: { phase: Phase, append: boolean, cursor?: string, hasMore: boolean, total?: number } }} [how]
    * @returns {TripRecord[]} the trips as stored
    */
   function putTrips(trips, action, how = {}) {
@@ -961,9 +967,20 @@ export function createTripsModule(ctx) {
       let current = s.current;
       if (how.select && stored.length) current = stored[stored.length - 1];
       else if (current) current = stored.find((trip) => trip.id === current.id) || current;
-      /** @type {TripsState} */
-      const next = { ...s, byId, byPhase: rebucket(s.byPhase, stored), current };
-      return how.patch ? { ...next, ...how.patch(next) } : next;
+      let byPhase = s.byPhase;
+      if (how.page) {
+        const { phase, append, cursor, hasMore, total } = how.page;
+        /** @type {PhaseBucket} */
+        const bucket = {
+          ids: uniq([...(append ? s.byPhase[phase].ids : []), ...stored.map((trip) => trip.id)]),
+          cursor,
+          loaded: true,
+          hasMore,
+        };
+        if (total !== undefined) bucket.total = total;
+        byPhase = { ...byPhase, [phase]: bucket };
+      }
+      return { ...s, byId, byPhase: rebucket(byPhase, stored), current };
     }, action);
     for (const trip of stored) stale.delete(trip.id);
     return stored;
@@ -1060,29 +1077,59 @@ export function createTripsModule(ctx) {
   }
 
   /**
-   * Options of one request: the module tag, then the caller's `RequestOpts`, then what the call fixes.
+   * The token a guest was granted for servicing one booking (`booking.retrieve` keeps it on
+   * `session.scopedTokens[bookingId]`), as the header the backend reads it from.
+   * @param {string|undefined} bookingId
+   * @returns {Record<string, string>}
+   */
+  function scopedHeaders(bookingId) {
+    if (!bookingId) return {};
+    let tokens;
+    try {
+      tokens = ctx.store.get('session.scopedTokens');
+    } catch {
+      tokens = undefined;
+    }
+    const token = str(own(tokens, bookingId));
+    return token ? { [SCOPED_TOKEN_HEADER]: token } : {};
+  }
+
+  /**
+   * Options of one request: the module tag, then the caller's `RequestOpts`, then what the call
+   * fixes; for a request about one booking, the guest's scoped token of that booking (the caller's
+   * headers win).
    * @param {RequestOpts|undefined} opts @param {Record<string, unknown>} [extra]
+   * @param {string} [bookingId]
    * @returns {Record<string, any>}
    */
-  function requestOpts(opts, extra) {
+  function requestOpts(opts, extra, bookingId) {
     const given = isPlainObject(opts) ? opts : {};
-    return { tag: TAG, ...given, ...(extra || {}) };
+    /** @type {Record<string, any>} */
+    const out = { tag: TAG, ...given, ...(extra || {}) };
+    const scoped = scopedHeaders(bookingId);
+    if (Object.keys(scoped).length) {
+      out.headers = { ...scoped, ...(isPlainObject(given.headers) ? given.headers : {}) };
+    }
+    return out;
   }
 
   /**
    * Options of a state‑changing `POST` that must not be applied twice: an idempotency key derived
    * from the payload unless the caller brought one (CONTRIBUTING §4).
-   * @param {RequestOpts|undefined} opts
+   * @param {RequestOpts|undefined} opts @param {string} [bookingId]
    */
-  function onceOpts(opts) {
+  function onceOpts(opts, bookingId) {
     const given = isPlainObject(opts) ? opts : {};
-    return { tag: TAG, idempotencyKey: true, ...given };
+    return requestOpts({ idempotencyKey: true, ...given }, undefined, bookingId);
   }
 
-  /** @param {RequestOpts|undefined} opts @param {Record<string, unknown>} query */
-  function withQuery(opts, query) {
+  /**
+   * @param {RequestOpts|undefined} opts @param {Record<string, unknown>} query
+   * @param {string} [bookingId]
+   */
+  function withQuery(opts, query, bookingId) {
     const given = isPlainObject(opts) && isPlainObject(opts.query) ? opts.query : {};
-    return requestOpts(opts, { query: { ...given, ...query } });
+    return requestOpts(opts, { query: { ...given, ...query } }, bookingId);
   }
 
   /** @param {string} name @returns {Record<string, any>|null} a sibling module, when it exists */
@@ -1146,25 +1193,28 @@ export function createTripsModule(ctx) {
 
   /**
    * A booking out of a servicing answer: the wire order itself (Amadeus‑shaped envelope), a wire or
-   * domain booking under `booking` / `trip` / `order`, or a domain booking.
+   * domain booking under `booking` / `trip` / `order` of the data (or `booking` / `trip` of the
+   * envelope `meta`), or a domain booking.
    * @param {Record<string, any>} res
    * @returns {TripRecord|undefined}
    */
   function tripFromAnswer(res) {
     const data = res.data;
     if (isWireOrder(data)) return tripFromOrder(res);
-    if (!isPlainObject(data)) return undefined;
-    const inner = [data.booking, data.trip, data.order].find((v) => isPlainObject(v));
+    const meta = isPlainObject(res.meta) ? res.meta : {};
+    const body = isPlainObject(data) ? data : {};
+    const inner = [body.booking, body.trip, body.order, meta.booking, meta.trip].find((v) =>
+      isPlainObject(v)
+    );
     if (isWireOrder(inner)) {
-      const meta = isPlainObject(res.meta) ? res.meta : {};
       return tripFromOrder({
         data: inner,
         meta,
-        raw: { data: inner, meta, dictionaries: data.dictionaries || meta.dictionaries },
+        raw: { data: inner, meta, dictionaries: body.dictionaries || meta.dictionaries },
       });
     }
     if (isDomainBooking(inner)) return toTripRecord(inner, ctx.now());
-    if (isDomainBooking(data) && (isPlainObject(data.itinerary) || str(data.status))) {
+    if (isDomainBooking(data) && isPlainObject(data.itinerary)) {
       return toTripRecord(data, ctx.now());
     }
     return undefined;
@@ -1177,7 +1227,10 @@ export function createTripsModule(ctx) {
    */
   async function fetchTrip(id, opts, how = {}) {
     const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('trips.get', { id }), requestOpts(opts));
+    const res = await ctx.http.get(
+      ctx.endpoints.get('trips.get', { id }),
+      requestOpts(opts, undefined, id)
+    );
     const trip = tripFromOrder(res);
     if (!trip) throw malformed('flight order');
     if (!isCurrent(gen)) return trip;
@@ -1323,6 +1376,7 @@ export function createTripsModule(ctx) {
     const meta = isPlainObject(res.meta) ? res.meta : {};
     const body = /** @type {Record<string, any>} */ (isPlainObject(res.data) ? res.data : {});
     const now = ctx.now();
+    const listed = phase === 'all' ? undefined : /** @type {Phase} */ (phase);
     /** @type {TripRecord[]} */
     const trips = [];
     for (const row of rowsOf(res.data, 'trip')) {
@@ -1330,12 +1384,14 @@ export function createTripsModule(ctx) {
       let trip;
       if (isWireOrder(row)) {
         const booking = fromFlightOrder(row, { ...orderCtx(), dictionaries: meta.dictionaries });
-        if (booking && str(booking.id) && safeKey(booking.id)) trip = toTripRecord(booking, now);
+        if (booking && str(booking.id) && safeKey(booking.id)) {
+          trip = toTripRecord(overlayFacade(booking, {}), now, listed);
+        }
       } else if (isDomainBooking(row)) {
-        trip = toTripRecord(row, now);
+        trip = toTripRecord(row, now, listed);
       }
-      if (trip && !trips.some((t) => t.id === /** @type {TripRecord} */ (trip).id))
-        trips.push(trip);
+      const id = trip ? trip.id : undefined;
+      if (trip && !trips.some((known) => known.id === id)) trips.push(trip);
     }
     const next = str(body.cursor) || str(meta.cursor) || str(meta.nextCursor);
     const totalValue = [body.total, meta.total].find((v) => Number.isInteger(v) && v >= 0);
@@ -1344,17 +1400,21 @@ export function createTripsModule(ctx) {
 
     let stored = trips;
     if (isCurrent(gen)) {
-      stored = putTrips(trips, 'trips/list', {
-        patch: (s) => {
-          if (phase === 'all') return {};
-          const before = s.byPhase[/** @type {Phase} */ (phase)];
-          const ids = stored_ids(cursor ? before.ids : [], trips);
-          /** @type {PhaseBucket} */
-          const bucket = { ids, cursor: next, loaded: true, hasMore };
-          if (totalValue !== undefined) bucket.total = totalValue;
-          return { byPhase: { ...s.byPhase, [phase]: bucket } };
-        },
-      });
+      stored = putTrips(
+        trips,
+        'trips/list',
+        listed
+          ? {
+              page: {
+                phase: listed,
+                append: Boolean(cursor),
+                cursor: next,
+                hasMore,
+                total: totalValue,
+              },
+            }
+          : {}
+      );
     }
     /** @type {import('../types.js').Page<Trip>} */
     const page = { items: stored, hasMore };
@@ -1370,15 +1430,6 @@ export function createTripsModule(ctx) {
       append: Boolean(cursor),
     });
     return page;
-  }
-
-  /**
-   * Ids of a bucket after a page: what was listed before (an appended page), then the new ones.
-   * @param {ReadonlyArray<string>} before @param {TripRecord[]} trips
-   * @returns {string[]}
-   */
-  function stored_ids(before, trips) {
-    return uniq([...before, ...trips.map((trip) => trip.id)]);
   }
 
   /**
@@ -1711,7 +1762,12 @@ export function createTripsModule(ctx) {
       /** @type {ValidationIssue[]} */
       const issues = [];
       const carrier = (str(target.carrier) || '').toUpperCase();
-      const flightNumber = (str(String(target.flightNumber ?? '')) || '').toUpperCase();
+      const designator = (str(String(target.flightNumber ?? '')) || '').toUpperCase();
+      // `AI865` names the same flight as carrier `AI`, number `865`
+      const flightNumber =
+        carrier && designator.startsWith(carrier) && designator.length > carrier.length
+          ? designator.slice(carrier.length)
+          : designator;
       if (!CARRIER_RE.test(carrier)) {
         issues.push(issue('carrier', 'pattern', 'carrier must be an airline code such as AI'));
       }
@@ -1728,7 +1784,10 @@ export function createTripsModule(ctx) {
       query = { bookingId };
     }
     const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('trips.flightStatus'), withQuery(opts, query));
+    const res = await ctx.http.get(
+      ctx.endpoints.get('trips.flightStatus'),
+      withQuery(opts, query, bookingId)
+    );
     const statuses = objects(rowsOf(res.data, 'flight status')).map(asFlightStatus);
     if (bookingId && isCurrent(gen)) {
       patchTrip(bookingId, () => ({ flightStatuses: statuses }), 'trips/flightStatus');
@@ -1746,7 +1805,10 @@ export function createTripsModule(ctx) {
   async function checkIn(bookingId, opts = {}) {
     alive();
     const id = requireId(bookingId, 'bookingId');
-    const res = await ctx.http.get(ctx.endpoints.get('trips.checkIn', { id }), requestOpts(opts));
+    const res = await ctx.http.get(
+      ctx.endpoints.get('trips.checkIn', { id }),
+      requestOpts(opts, undefined, id)
+    );
     return asCheckIn(res.data);
   }
 
@@ -1762,7 +1824,7 @@ export function createTripsModule(ctx) {
     const id = requireId(bookingId, 'bookingId');
     const res = await ctx.http.get(
       ctx.endpoints.get('trips.boardingPasses', { id }),
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     return /** @type {Document[]} */ (
       rowsOf(res.data, 'boarding pass').map(toDocument).filter(Boolean)
@@ -1784,7 +1846,7 @@ export function createTripsModule(ctx) {
     if (booking && typeof booking.documents === 'function') return booking.documents(id, opts);
     const res = await ctx.http.get(
       ctx.endpoints.get('booking.documents', { id }),
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     return /** @type {Document[]} */ (rowsOf(res.data, 'document').map(toDocument).filter(Boolean));
   }
@@ -1807,7 +1869,7 @@ export function createTripsModule(ctx) {
     if (booking && typeof booking.download === 'function') return booking.download(id, kind, opts);
     return ctx.http.download(
       ctx.endpoints.get('booking.download', { id, type: kind }),
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
   }
 
@@ -1856,7 +1918,7 @@ export function createTripsModule(ctx) {
     const res = await ctx.http.post(
       ctx.endpoints.get('trips.invoice.request', { id }),
       body,
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     const document = toDocument(res.data);
     if (!document) throw malformed('invoice document');
@@ -1889,7 +1951,7 @@ export function createTripsModule(ctx) {
     const gen = generation;
     const res = await ctx.http.get(
       ctx.endpoints.get('trips.changes.options', { id }),
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     const data = res.data;
     /** @type {ChangeOptions} */
@@ -2080,7 +2142,7 @@ export function createTripsModule(ctx) {
     const res = await ctx.http.post(
       ctx.endpoints.get('trips.changes.quote', { id }),
       body,
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     const data = res.data;
     const total = isPlainObject(data) ? asMoney(data.total) : undefined;
@@ -2138,6 +2200,86 @@ export function createTripsModule(ctx) {
     return held;
   }
 
+  /**
+   * Flag the quote under `key` as expired (it stays on file until it is replaced or invalidated).
+   * @param {'changeQuote'|'cancelQuote'|'pendingAmendment'} key @param {string|undefined} id
+   */
+  function expireQuote(key, id) {
+    disarm(key);
+    commit((s) => {
+      const held = /** @type {any} */ (s[key]);
+      if (!held || held.id !== id || held.expired === true) return s;
+      return { ...s, [key]: { ...held, expired: true } };
+    }, `trips/${key}Expired`);
+  }
+
+  /**
+   * Whether a confirm was refused because its quote is no longer valid on the backend.
+   * @param {unknown} e
+   * @returns {boolean}
+   */
+  function isQuoteExpiry(e) {
+    if (e instanceof OfferExpiredError) return true;
+    if (e instanceof ServicingError) return e.reason === 'quote_expired';
+    return e instanceof ApiError && (e.code === 'QUOTE_EXPIRED' || e.status === 410);
+  }
+
+  /**
+   * The documented error of a confirm whose quote expired (docs/api/08-trips.md): `OfferExpiredError`
+   * for a change, `ServicingError{ reason: 'quote_expired' }` for a cancellation or an amendment.
+   * A backend error that already is the documented one is handed back as it is.
+   * @param {'changeQuote'|'cancelQuote'|'pendingAmendment'} key
+   * @param {Record<string, any>} quote @param {unknown} [cause]
+   * @returns {ApiError}
+   */
+  function quoteExpiredError(key, quote, cause) {
+    /** @type {Record<string, any>} */
+    const options = { details: { quoteId: quote.id, bookingId: quote.bookingId } };
+    if (cause instanceof ApiError) {
+      options.cause = cause;
+      options.requestId = cause.requestId;
+      options.problem = cause.problem;
+    }
+    if (key === 'changeQuote') {
+      if (cause instanceof OfferExpiredError) return cause;
+      return new OfferExpiredError('The change quote expired; request a new one', {
+        ...options,
+        offerId: isPlainObject(quote.newOffer) ? quote.newOffer.id : undefined,
+      });
+    }
+    if (cause instanceof ServicingError) return cause;
+    if (key === 'pendingAmendment') {
+      return new ServicingError('The amendment quote expired; request a new one', {
+        ...options,
+        reason: 'quote_expired',
+      });
+    }
+    const scope = isPlainObject(quote.scope) ? quote.scope : {};
+    const whole = strings(scope.passengerIds).length === 0 && strings(scope.sliceIds).length === 0;
+    return new ServicingError('The cancellation quote expired; request a new one', {
+      ...options,
+      action: whole ? 'cancel' : 'cancel_partial',
+      reason: 'quote_expired',
+    });
+  }
+
+  /**
+   * Send the confirm of a quote; a backend that reports the quote expired flags it on file and
+   * rejects with the documented error.
+   * @param {'changeQuote'|'cancelQuote'|'pendingAmendment'} key @param {Record<string, any>} quote
+   * @param {string} path @param {Record<string, unknown>} body @param {Record<string, any>} options
+   * @returns {Promise<Record<string, any>>}
+   */
+  async function postConfirm(key, quote, path, body, options) {
+    try {
+      return await ctx.http.post(path, body, options);
+    } catch (e) {
+      if (!isQuoteExpiry(e)) throw e;
+      expireQuote(key, quote.id);
+      throw quoteExpiredError(key, quote, e);
+    }
+  }
+
   /** @param {'changeQuote'|'cancelQuote'|'pendingAmendment'} key @param {string|undefined} id */
   function dropQuote(key, id) {
     disarm(key);
@@ -2173,11 +2315,8 @@ export function createTripsModule(ctx) {
     const quote = heldQuote('changeQuote', quoteId);
     const bookingId = /** @type {string} */ (quote.bookingId);
     if (hasExpired(quote)) {
-      dropQuote('changeQuote', quote.id);
-      throw new OfferExpiredError('The change quote expired; request a new one', {
-        offerId: isPlainObject(quote.newOffer) ? quote.newOffer.id : undefined,
-        details: { quoteId: quote.id, bookingId },
-      });
+      expireQuote('changeQuote', quote.id);
+      throw quoteExpiredError('changeQuote', quote);
     }
     /** @type {{ intent?: PaymentIntent }|undefined} */
     let paid;
@@ -2195,10 +2334,12 @@ export function createTripsModule(ctx) {
     const body = {};
     const intent = paid && isPlainObject(paid.intent) ? paid.intent : undefined;
     if (intent && str(intent.id)) body.paymentIntentId = intent.id;
-    const res = await ctx.http.post(
+    const res = await postConfirm(
+      'changeQuote',
+      quote,
       ctx.endpoints.get('trips.changes.confirm', { id: bookingId, quoteId: quote.id }),
       body,
-      onceOpts(opts)
+      onceOpts(opts, bookingId)
     );
     dropQuote('changeQuote', quote.id);
     const trip = await settleTrip(res, bookingId, opts, gen, 'trips/changed');
@@ -2305,7 +2446,7 @@ export function createTripsModule(ctx) {
     const res = await ctx.http.post(
       ctx.endpoints.get('trips.cancellation.quote', { id }),
       body,
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     const data = res.data;
     const meta = isPlainObject(res.meta) ? res.meta : {};
@@ -2431,21 +2572,19 @@ export function createTripsModule(ctx) {
     const scope = isPlainObject(quote.scope) ? quote.scope : {};
     const whole = strings(scope.passengerIds).length === 0 && strings(scope.sliceIds).length === 0;
     if (hasExpired(quote)) {
-      dropQuote('cancelQuote', quote.id);
-      throw new ServicingError('The cancellation quote expired; request a new one', {
-        action: whole ? 'cancel' : 'cancel_partial',
-        reason: 'quote_expired',
-        details: { quoteId: quote.id, bookingId },
-      });
+      expireQuote('cancelQuote', quote.id);
+      throw quoteExpiredError('cancelQuote', quote);
     }
     /** @type {Record<string, unknown>} */
     const body = { refundMethod: p.refundMethod, acknowledge: true };
     if (reason) body.reason = reason;
     const gen = generation;
-    const res = await ctx.http.post(
+    const res = await postConfirm(
+      'cancelQuote',
+      quote,
       ctx.endpoints.get('trips.cancellation.confirm', { id: bookingId, quoteId: quote.id }),
       body,
-      onceOpts(opts)
+      onceOpts(opts, bookingId)
     );
     dropQuote('cancelQuote', quote.id);
     const data = /** @type {Record<string, any>} */ (isPlainObject(res.data) ? res.data : {});
@@ -2488,7 +2627,10 @@ export function createTripsModule(ctx) {
       return /** @type {Refund[]} */ (own(read().refunds, id) || []).slice();
     }
     const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('trips.refunds', { id }), requestOpts(opts));
+    const res = await ctx.http.get(
+      ctx.endpoints.get('trips.refunds', { id }),
+      requestOpts(opts, undefined, id)
+    );
     const rows = /** @type {Refund[]} */ (
       rowsOf(res.data, 'refund')
         .map((row) => toRefund(row, id))
@@ -2545,7 +2687,7 @@ export function createTripsModule(ctx) {
     const gen = generation;
     const res = await ctx.http.get(
       ctx.endpoints.get('trips.disruptions', { id }),
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     const rows = /** @type {Disruption[]} */ (
       rowsOf(res.data, 'disruption').map(toDisruption).filter(Boolean)
@@ -2594,11 +2736,12 @@ export function createTripsModule(ctx) {
     const res = await ctx.http.post(
       ctx.endpoints.get('trips.disruptions.respond', { id, did }),
       { optionId },
-      onceOpts(opts)
+      onceOpts(opts, id)
     );
     const trip = await settleTrip(res, id, opts, gen, 'trips/disruptionAnswered');
-    const data = /** @type {Record<string, any>} */ (isPlainObject(res.data) ? res.data : {});
-    const refund = toRefund(data.refund, id);
+    // the refund of a refund / voucher answer travels beside the trip, in the envelope `meta`
+    const answerMeta = /** @type {Record<string, any>} */ (isPlainObject(res.meta) ? res.meta : {});
+    const refund = toRefund(answerMeta.refund, id);
     if (isCurrent(gen)) {
       commit((s) => {
         const list = /** @type {Disruption[]|undefined} */ (own(s.disruptions, id));
@@ -2689,7 +2832,7 @@ export function createTripsModule(ctx) {
     const res = await ctx.http.post(
       ctx.endpoints.get('trips.amendment.quote', { id }),
       {},
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     const data = res.data;
     const total = isPlainObject(data) ? asMoney(data.total) : undefined;
@@ -2718,16 +2861,15 @@ export function createTripsModule(ctx) {
   }
 
   /**
-   * Pay for and apply the quoted add‑ons of a booking (quoted first when no quote is on file). A
-   * total above zero is paid through `payments.pay`. Effects: net `POST
-   * /v1/bookings/{id}/amendments/confirm` (+ quote, payments) · state `trips.byId`,
-   * `trips.pendingAmendment` (cleared) · emit `trip:changed`.
+   * Pay for and apply the add‑ons of a booking that `amendment.quote` priced. A total above zero
+   * is paid through `payments.pay`. Effects: net `POST /v1/bookings/{id}/amendments/confirm`
+   * (+ payments) · state `trips.byId`, `trips.pendingAmendment` (cleared) · emit `trip:changed`.
    * @param {string} bookingId
    * @param {{ payment?: PayParams }} [options]
    * @param {PaymentUiOptions} [ui]
    * @param {RequestOpts} [opts]
    * @returns {Promise<{ booking: Booking, intent?: PaymentIntent }>}
-   * @throws {ValidationError} for a missing booking id or a malformed `payment`
+   * @throws {ValidationError} for a missing booking id, a malformed `payment`, or no quote on file
    * @throws {ServicingError} `{ reason: 'quote_expired' }` when the quote on file expired
    * @throws {UnsupportedError} when money is due and no payments package is configured
    */
@@ -2740,22 +2882,19 @@ export function createTripsModule(ctx) {
         issue('payment', 'type', 'payment must be the parameters of payments.pay'),
       ]);
     }
-    let pending = read().pendingAmendment;
+    const pending = read().pendingAmendment;
     if (!pending || pending.bookingId !== id || pending.quoted !== true) {
-      await amendmentQuote(id, opts);
-      alive();
-      pending = read().pendingAmendment;
-      if (!pending || pending.bookingId !== id || pending.quoted !== true) {
-        throw new AbortError('The amendment quote was dropped before it could be confirmed', {
-          reason: 'session_changed',
-        });
-      }
-    } else if (hasExpired(pending)) {
-      dropQuote('pendingAmendment', pending.id);
-      throw new ServicingError('The amendment quote expired; request a new one', {
-        reason: 'quote_expired',
-        details: { bookingId: id },
-      });
+      throw invalid('No amendment quote is on file for this booking; request a quote first', [
+        issue(
+          'bookingId',
+          'unknown_quote',
+          'No amendment quote is on file for this booking; request a quote first'
+        ),
+      ]);
+    }
+    if (hasExpired(pending)) {
+      expireQuote('pendingAmendment', pending.id);
+      throw quoteExpiredError('pendingAmendment', pending);
     }
     const quote = pending;
     /** @type {{ intent?: PaymentIntent }|undefined} */
@@ -2771,10 +2910,12 @@ export function createTripsModule(ctx) {
     if (quote.id) body.quoteId = quote.id;
     const intent = paid && isPlainObject(paid.intent) ? paid.intent : undefined;
     if (intent && str(intent.id)) body.paymentIntentId = intent.id;
-    const res = await ctx.http.post(
+    const res = await postConfirm(
+      'pendingAmendment',
+      quote,
       ctx.endpoints.get('trips.amendment.confirm', { id }),
       body,
-      Object.keys(body).length ? onceOpts(opts) : requestOpts(opts)
+      Object.keys(body).length ? onceOpts(opts, id) : requestOpts(opts, undefined, id)
     );
     disarm('pendingAmendment');
     commit(
@@ -2840,8 +2981,8 @@ export function createTripsModule(ctx) {
     const path = ctx.endpoints.get(key, { id });
     const res =
       typeof FormData !== 'undefined' && body instanceof FormData
-        ? await ctx.http.upload(path, body, requestOpts(opts))
-        : await ctx.http.post(path, body, requestOpts(opts));
+        ? await ctx.http.upload(path, body, requestOpts(opts, undefined, id))
+        : await ctx.http.post(path, body, requestOpts(opts, undefined, id));
     const request = toServiceRequest(res.data, id);
     if (!request) throw malformed('service request');
     if (isCurrent(gen)) {
@@ -2963,7 +3104,11 @@ export function createTripsModule(ctx) {
    */
   async function patchOrder(key, id, type, body, opts) {
     const gen = generation;
-    const res = await ctx.http.patch(ctx.endpoints.get(key, { id }), body, requestOpts(opts));
+    const res = await ctx.http.patch(
+      ctx.endpoints.get(key, { id }),
+      body,
+      requestOpts(opts, undefined, id)
+    );
     const answered = tripFromAnswer(res);
     if (isCurrent(gen)) {
       if (answered && answered.id === id) putTrips([answered], `trips/${type}`);
@@ -3239,7 +3384,7 @@ export function createTripsModule(ctx) {
     const gen = generation;
     const res = await ctx.http.get(
       ctx.endpoints.get('trips.requests.list', { id }),
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     const data = res.data;
     /** @type {ServiceRequest[]} */
@@ -3297,7 +3442,7 @@ export function createTripsModule(ctx) {
     const res = await ctx.http.post(
       ctx.endpoints.get('trips.alerts.subscribe', { id }),
       { channels },
-      requestOpts(opts)
+      requestOpts(opts, undefined, id)
     );
     const data = /** @type {Record<string, any>} */ (isPlainObject(res.data) ? res.data : {});
     const answered = strings(data.channels).filter((channel) => ALERT_CHANNELS.includes(channel));
@@ -3319,7 +3464,10 @@ export function createTripsModule(ctx) {
   async function unsubscribeAlerts(bookingId, opts = {}) {
     alive();
     const id = requireId(bookingId, 'bookingId');
-    await ctx.http.delete(ctx.endpoints.get('trips.alerts.unsubscribe', { id }), requestOpts(opts));
+    await ctx.http.delete(
+      ctx.endpoints.get('trips.alerts.unsubscribe', { id }),
+      requestOpts(opts, undefined, id)
+    );
   }
 
   /**
@@ -3400,7 +3548,10 @@ export function createTripsModule(ctx) {
     );
     if (!ticketed && DELETABLE_STATUSES.includes(trip.status)) {
       const gen = generation;
-      await ctx.http.delete(ctx.endpoints.get('trips.void', { id }), requestOpts(opts));
+      await ctx.http.delete(
+        ctx.endpoints.get('trips.void', { id }),
+        requestOpts(opts, undefined, id)
+      );
       /** @type {Cancellation} */
       const cancellation = { id: `${id}:void`, bookingId: id, status: 'cancelled' };
       /** @type {TripRecord|undefined} */
@@ -3467,7 +3618,11 @@ export function createTripsModule(ctx) {
     /** @type {Record<string, unknown>} */
     const body = { score: p.score };
     if (comment) body.comment = comment;
-    await ctx.http.post(ctx.endpoints.get('trips.rate', { id }), body, requestOpts(opts));
+    await ctx.http.post(
+      ctx.endpoints.get('trips.rate', { id }),
+      body,
+      requestOpts(opts, undefined, id)
+    );
   }
 
   /**

@@ -1,0 +1,92 @@
+[
+  {
+    "id": "eJzTd9f3NjIJdzUGAAp%2FAiY%3D",
+    "order": "ticketed",
+    "phase": "upcoming",
+    "reference": "WF8K2Q4M",
+    "availableActions": [
+      "change",
+      "cancel",
+      "cancel_partial",
+      "add_seats",
+      "add_bags",
+      "add_meals",
+      "name_correction",
+      "special_assistance",
+      "update_contact",
+      "update_documents",
+      "split_pnr",
+      "download_eticket",
+      "invoice",
+      "gst_invoice",
+      "resend",
+      "rebook",
+      "support"
+    ]
+  },
+  {
+    "id": "eJzTd9cPCzMxMzcBAAyBAjc%3D",
+    "order": "held",
+    "phase": "upcoming",
+    "reference": "WF3H7T2P",
+    "availableActions": ["pay_now", "cancel", "update_contact", "resend", "support"]
+  },
+  {
+    "id": "bkg_disrupted",
+    "order": "ticketed",
+    "phase": "upcoming",
+    "shiftDays": 63,
+    "pnr": "T4NM8K",
+    "airlineLocator": "L9W3RX",
+    "reference": "WF5D9X1C",
+    "availableActions": [
+      "change",
+      "cancel",
+      "cancel_partial",
+      "add_seats",
+      "add_bags",
+      "add_meals",
+      "special_assistance",
+      "update_contact",
+      "update_documents",
+      "download_eticket",
+      "invoice",
+      "resend",
+      "support"
+    ]
+  },
+  {
+    "id": "bkg_past_1",
+    "order": "ticketed",
+    "phase": "past",
+    "shiftDays": -602,
+    "flown": true,
+    "pnr": "P6RT2W",
+    "airlineLocator": "J3QK7N",
+    "reference": "WF2P6R8T",
+    "availableActions": ["download_eticket", "invoice", "gst_invoice", "rebook", "support"]
+  },
+  {
+    "id": "bkg_past_2",
+    "order": "ticketed",
+    "phase": "past",
+    "shiftDays": -896,
+    "flown": true,
+    "pnr": "N8VB3C",
+    "airlineLocator": "D5XZ1L",
+    "reference": "WF9N4V7B",
+    "availableActions": ["download_eticket", "invoice", "gst_invoice", "rebook", "support"]
+  },
+  {
+    "id": "bkg_cancelled_1",
+    "order": "ticketed",
+    "phase": "cancelled",
+    "shiftDays": 21,
+    "cancelled": true,
+    "status": "cancelled",
+    "pnr": "C7YH5D",
+    "airlineLocator": "F2MS9G",
+    "reference": "WF6C1Y3H",
+    "availableActions": ["rebook", "support"]
+  }
+]
