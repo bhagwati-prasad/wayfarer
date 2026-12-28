@@ -1954,6 +1954,33 @@ describe('session changes', () => {
     expect(expired.state()).toEqual(INITIAL);
   });
 
+  it('keeps session.user on the latest profile across a token refresh', async () => {
+    const t = setup();
+    const updated = await t.account.update({ firstName: 'Rohan K' });
+    expect(t.store.get('session').user).toEqual(updated);
+
+    // The refresh route belongs to the auth backend: answered inline, wherever it is mounted.
+    server.use(http.post(/\/auth\/refresh$/, () => HttpResponse.json({ accessToken: 'acc_2' })));
+    await t.auth.refresh();
+    expect(t.auth.getAccessToken()).toBe('acc_2');
+    // `auth` only knows the user of the login; the module puts the updated one back.
+    expect(t.auth.getUser().firstName).toBe('Rohan');
+    expect(t.store.get('session').user).toEqual(updated);
+    expect(t.state().user).toEqual(updated);
+
+    // A refresh that does carry a user is the backend's word: both copies take it.
+    const fromServer = { ...USER, firstName: 'Server' };
+    server.use(
+      http.post(/\/auth\/refresh$/, () =>
+        HttpResponse.json({ accessToken: 'acc_3', user: fromServer })
+      )
+    );
+    await t.auth.refresh();
+    expect(t.store.get('session').user).toEqual(fromServer);
+    expect(t.state().user).toEqual(fromServer);
+    expect(await t.account.me()).toEqual(fromServer);
+  });
+
   it('signs a visitor in later: the slice follows', async () => {
     const t = setup({ authenticated: false });
     expect(t.state()).toEqual(INITIAL);
@@ -1975,6 +2002,9 @@ describe('destroy', () => {
 
     const t = setup({ inProcess: true });
     expect(t.events.listenerCount('auth:login')).toBe(baseline + 1);
+    expect(t.events.listenerCount('auth:refreshed')).toBe(
+      before.events.listenerCount('auth:refreshed') + 1
+    );
     const addresses = await t.account.addresses.list();
     await t.account.notifications.unreadCount();
     await t.account.consents.set({ marketing: true });
@@ -1983,7 +2013,7 @@ describe('destroy', () => {
 
     t.account.destroy();
     t.account.destroy();
-    for (const event of ['auth:login', 'auth:logout', 'auth:expired']) {
+    for (const event of ['auth:login', 'auth:logout', 'auth:expired', 'auth:refreshed']) {
       expect(t.events.listenerCount(event)).toBe(before.events.listenerCount(event));
     }
     expect(await rejection(() => t.account.me())).toBeInstanceOf(AbortError);

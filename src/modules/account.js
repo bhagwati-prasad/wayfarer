@@ -801,7 +801,8 @@ function preferencesIssues(body) {
  * Create the `account` module (`client.account`). Registers the `account` slice (memory only,
  * flagged `secret` so the customer's PII stays out of `store.snapshot()` and devtools payloads),
  * seeds `account.user` with the user `ctx.auth` already holds and listens to
- * `auth:login|logout|expired` to drop the data of a previous user. Every function is guarded under
+ * `auth:login|logout|expired` to drop the data of a previous user (and to `auth:refreshed` to keep
+ * `session.user` on the latest profile). Every function is guarded under
  * `account.<fn>` (`'auth'` by default) except `requestPasswordReset` / `resetPassword`, which are
  * documented guest‑ok: they pass the guard only when the access policy names them explicitly.
  * Effects: state `account` (initial) · listeners on `ctx.events` until `destroy()`.
@@ -841,18 +842,23 @@ export function createAccountModule(ctx) {
 
   /** @returns {AccountState} the slice, with every member of the expected kind */
   function slice() {
-    const s = /** @type {any} */ (ctx.store.get(SLICE));
-    if (!isPlainObject(s)) return INITIAL;
-    const n = isPlainObject(s.notifications) ? s.notifications : NOTIFICATIONS_INITIAL;
+    const stored = ctx.store.get(SLICE);
+    if (!isPlainObject(stored)) return INITIAL;
+    const s = /** @type {Record<string, any>} */ (stored);
+    /** @param {unknown} v @returns {any} the object, `null` for anything else */
+    const object = (v) => (isPlainObject(v) ? v : null);
+    /** @param {unknown} v @returns {any} the list, `null` for anything else */
+    const list = (v) => (Array.isArray(v) ? v : null);
+    const n = object(s.notifications);
     return {
-      user: isPlainObject(s.user) ? s.user : null,
-      preferences: isPlainObject(s.preferences) ? s.preferences : null,
-      addresses: Array.isArray(s.addresses) ? s.addresses : null,
-      billingProfiles: Array.isArray(s.billingProfiles) ? s.billingProfiles : null,
-      notifications: Array.isArray(n.items) ? n : NOTIFICATIONS_INITIAL,
-      consents: Array.isArray(s.consents) ? s.consents : null,
-      sessions: Array.isArray(s.sessions) ? s.sessions : null,
-      mfa: isPlainObject(s.mfa) ? s.mfa : null,
+      user: object(s.user),
+      preferences: object(s.preferences),
+      addresses: list(s.addresses),
+      billingProfiles: list(s.billingProfiles),
+      notifications: n && Array.isArray(n.items) ? n : NOTIFICATIONS_INITIAL,
+      consents: list(s.consents),
+      sessions: list(s.sessions),
+      mfa: object(s.mfa),
     };
   }
 
@@ -935,10 +941,22 @@ export function createAccountModule(ctx) {
     }, 'account/session');
   }
 
+  /**
+   * A token refresh whose answer carries no user makes `auth` write its own copy of the user back
+   * into `session.user` — the one from the login, older than what `me` / `update` /
+   * `verifyChange` stored since (`auth` has no way to be told). Put the fresher one back.
+   */
+  function onRefreshed() {
+    const known = slice().user;
+    const held = sessionUser();
+    if (known && (!held || held.id === known.id)) storeUser(known, 'account/user');
+  }
+
   let owner = sessionKey();
   const seed = sessionUser();
   if (seed) commit((s) => (s.user ? s : { ...s, user: seed }), 'account/user');
   const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
+  const offRefreshed = ctx.events.on('auth:refreshed', onRefreshed);
 
   // ── plumbing ──
 
@@ -1715,7 +1733,7 @@ export function createAccountModule(ctx) {
         return /** @type {Readonly<Notification>} */ (deepFreeze({ ...n, read: true }));
       });
       let unread = before.unread;
-      if (reported !== undefined) unread = Math.floor(reported);
+      if (reported !== undefined) unread = Math.floor(Number(reported));
       else if (all) unread = 0;
       else if (unread !== null) unread = Math.max(0, unread - marked);
       if (marked === 0 && unread === before.unread) return s;
@@ -2204,15 +2222,16 @@ export function createAccountModule(ctx) {
       requestOpts(opts)
     );
     const consents = asConsents(res.data);
-    if (typeof body.analytics === 'boolean' && !destroyed) {
-      const recorded = consents.find((c) => c.type === 'analytics');
-      try {
-        ctx.telemetry.setConsent(recorded ? recorded.granted : body.analytics);
-      } catch (e) {
-        ctx.logger.warn('account: telemetry consent not applied', { error: e });
-      }
-    }
+    // A decision that arrives after the user changed belongs to nobody on this client any more.
     if (isCurrent(gen)) {
+      if (typeof body.analytics === 'boolean') {
+        const recorded = consents.find((c) => c.type === 'analytics');
+        try {
+          ctx.telemetry.setConsent(recorded ? recorded.granted : body.analytics);
+        } catch (e) {
+          ctx.logger.warn('account: telemetry consent not applied', { error: e });
+        }
+      }
       commit((s) => ({ ...s, consents: Object.freeze(consents.slice()) }), 'account/consents');
     }
     return consents.map((c) => clone(c));
@@ -2312,7 +2331,7 @@ export function createAccountModule(ctx) {
   // ── lifecycle ──
 
   /**
-   * Stop the module: drop the session listener, abort its requests in flight; later calls reject
+   * Stop the module: drop the session listeners, abort its requests in flight; later calls reject
    * with `AbortError` and no late answer reaches the store. Effects: none besides the aborts.
    */
   function destroy() {
@@ -2320,6 +2339,7 @@ export function createAccountModule(ctx) {
     destroyed = true;
     generation += 1;
     offSession();
+    offRefreshed();
     for (const tag of [TAG, PUBLIC_TAG]) {
       try {
         ctx.http.abort(tag, 'destroyed');
