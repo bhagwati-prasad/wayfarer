@@ -285,7 +285,6 @@ describe('wallet.balance', () => {
       reason: 'balance',
       balance: balanceFixture,
       previous: null,
-      changed: true,
     });
 
     const second = await t.wallet.balance();
@@ -300,7 +299,7 @@ describe('wallet.balance', () => {
     expect(t.state().balance).toEqual(balanceFixture);
   });
 
-  it('refetches with fresh, forwards RequestOpts and reports whether the balance changed', async () => {
+  it('refetches with fresh, forwards RequestOpts and announces a balance only when it changed', async () => {
     const t = setup();
     await t.wallet.balance();
     t.db.collection('wallet.balance').get('me').cash = INR('99.00');
@@ -310,17 +309,31 @@ describe('wallet.balance', () => {
     expect(t.state().balance.cash).toEqual(INR('99.00'));
     expect(seen.map((r) => r.headers['x-trace'])).toEqual(['abc']);
     expect(t.emitted('wallet:updated')[1].payload).toMatchObject({
+      reason: 'balance',
       balance: { cash: INR('99.00') },
       previous: balanceFixture,
-      changed: true,
     });
 
-    // the same balance again: announced as unchanged, the stored object stays the same
+    // the same balance again: nothing to announce, the stored object stays the same
     const stored = t.state().balance;
     await t.wallet.balance({ fresh: true });
     expect(t.state().balance).toBe(stored);
-    expect(t.emitted('wallet:updated')[2].payload.changed).toBe(false);
+    expect(t.emitted('wallet:updated')).toHaveLength(2);
     expect(calls(t)).toHaveLength(3);
+  });
+
+  it('lets a listener answer wallet:updated with a fresh read without looping', async () => {
+    const t = setup();
+    const reads = [];
+    t.events.on('wallet:updated', () => {
+      reads.push(t.wallet.balance({ fresh: true }));
+    });
+    await t.wallet.balance();
+    await Promise.all(reads);
+    await Promise.all(reads);
+    // the first load is announced, the read it triggers finds the same balance and ends the round
+    expect(reads).toHaveLength(1);
+    expect(calls(t)).toHaveLength(2);
   });
 
   it('trusts the store for five minutes on the injected clock', async () => {
@@ -976,7 +989,6 @@ describe('wallet.giftCards', () => {
       reason: 'gift_card',
       balance: { cash: INR('1600.00') },
       previous: { cash: INR('1500.00') },
-      changed: true,
       credited: INR('100.00'),
     });
     expect(seen[0].body).toEqual({ code: 'GC-100' });
@@ -1268,6 +1280,23 @@ describe('cached reads', () => {
     await readAll();
     expect(calls(t)).toHaveLength(12);
   });
+
+  it('stop trusting the store when the payments package reserves credits on a booking', async () => {
+    const t = setup();
+    await t.wallet.balance();
+    await t.wallet.loyalty.status();
+    // what payments.credits.apply emits: the same event name, another payload
+    t.events.emit('wallet:updated', { bookingId: 'bkg_1', reserved: [], quote: null });
+    t.db.collection('wallet.balance').get('me').cash = INR('500.00');
+    expect((await t.wallet.balance()).cash).toEqual(INR('500.00'));
+    await t.wallet.loyalty.status();
+    expect(calls(t)).toHaveLength(4);
+    // the announcement of the new balance is this module's own: the store is trusted again
+    expect(t.emitted('wallet:updated')).toHaveLength(3);
+    await t.wallet.balance();
+    await t.wallet.loyalty.status();
+    expect(calls(t)).toHaveLength(4);
+  });
 });
 
 // ── session changes ──────────────────────────────────────────────────────────────────────────────
@@ -1385,7 +1414,15 @@ describe('destroy', () => {
   it('removes its listeners, starts no timer and refuses further work', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const t = setup();
-    const events = ['auth:login', 'auth:logout', 'auth:expired', 'payment:succeeded'];
+    const events = [
+      'auth:login',
+      'auth:logout',
+      'auth:expired',
+      'payment:succeeded',
+      'trip:cancelled',
+      'trip:refundUpdated',
+      'wallet:updated',
+    ];
     const before = Object.fromEntries(events.map((e) => [e, t.events.listenerCount(e)]));
     for (const event of events) expect(before[event], event).toBeGreaterThan(0);
 

@@ -117,13 +117,13 @@ import { schemas, validate as runSchema } from '../utils/validation.js';
  */
 
 /**
- * Payload of `wallet:updated` as this module emits it (the payments package emits the same event
- * with `{ bookingId, reserved, quote }` when credits are reserved on a booking).
+ * Payload of `wallet:updated` as this module emits it, whenever a fetched balance differs from the
+ * stored one (the payments package emits the same event with `{ bookingId, reserved, quote }` when
+ * credits are reserved on a booking).
  * @typedef {Object} WalletUpdate
  * @property {'balance'|'gift_card'} reason  what fetched the balance
  * @property {WalletBalance} balance         the balance now
- * @property {WalletBalance|null} previous   the balance the store held before
- * @property {boolean} changed               whether the two differ
+ * @property {WalletBalance|null} previous   the balance the store held before (`null`: none yet)
  * @property {Money} [credited]              amount a gift card added (`reason: 'gift_card'`)
  */
 
@@ -676,7 +676,8 @@ function asReferralStats(data) {
  * Create the `wallet` module (`client.wallet`). Registers the `wallet` slice (memory only, flagged
  * `secret` so balances and voucher codes stay out of `store.snapshot()` and devtools payloads) and
  * listens to `auth:login|logout|expired` to drop the data of a previous user, and to
- * `payment:succeeded` / `trip:cancelled` / `trip:refundUpdated` to stop trusting what it cached.
+ * `payment:succeeded` / `trip:cancelled` / `trip:refundUpdated` and the `wallet:updated` of the
+ * payments package (credits reserved on a booking) to stop trusting what it cached.
  * Every function is guarded under `wallet.<fn>` (`'auth'` by default) except `coupons.eligible`,
  * `coupons.validate` and `giftCards.check`, which are documented guest‑ok: they pass the guard
  * only when the access policy names them (or their group) explicitly.
@@ -782,6 +783,11 @@ export function createWalletModule(ctx) {
   let owner = sessionKey();
   const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
   const offStale = ctx.events.on([...STALE_EVENTS], markStale);
+  // The payments package announces credits reserved on a booking under the event name this module
+  // uses for a new balance; only its payload carries `reserved`.
+  const offReserved = ctx.events.on('wallet:updated', (payload) => {
+    if (isPlainObject(payload) && hasOwn(payload, 'reserved')) markStale();
+  });
 
   // ── plumbing ──
 
@@ -907,24 +913,20 @@ export function createWalletModule(ctx) {
   }
 
   /**
-   * Store a balance that came from the network and announce it. A late answer for a previous user
-   * is neither stored nor announced.
+   * Keep a balance that came from the network: stored and announced when it differs from the one
+   * the store holds (so a listener that answers `wallet:updated` with a fresh read settles after
+   * one round). A late answer for a previous user is neither stored nor announced.
    * @param {Readonly<WalletBalance>} next @param {number} gen
    * @param {WalletUpdate['reason']} reason @param {Money} [credited]
    */
   function storeBalance(next, gen, reason, credited) {
     if (!isCurrent(gen)) return;
-    const previous = slice().balance;
-    const changed = !deepEqual(previous, next);
-    if (changed) commit((s) => ({ ...s, balance: next }), `wallet/${reason}`);
     loadedAt.balance = ctx.now();
+    const previous = slice().balance;
+    if (deepEqual(previous, next)) return;
+    commit((s) => ({ ...s, balance: next }), `wallet/${reason}`);
     /** @type {WalletUpdate} */
-    const payload = {
-      reason,
-      balance: clone(next),
-      previous: previous ? clone(previous) : null,
-      changed,
-    };
+    const payload = { reason, balance: clone(next), previous: previous ? clone(previous) : null };
     if (credited) payload.credited = credited;
     ctx.events.emit('wallet:updated', payload);
   }
@@ -934,7 +936,7 @@ export function createWalletModule(ctx) {
   /**
    * The wallet balance of the signed‑in customer, from the store while it is fresh (`fresh`
    * refetches). Effects: net `GET /v1/me/wallet` (first call, stale or `fresh`) · state
-   * `wallet.balance` · emit `wallet:updated` (after every fetch).
+   * `wallet.balance` · emit `wallet:updated` (when the balance differs from the stored one).
    * @param {{ fresh?: boolean }} [options]
    * @param {RequestOpts} [opts]
    * @returns {Promise<WalletBalance>}
@@ -1173,7 +1175,7 @@ export function createWalletModule(ctx) {
    * Move the value of a gift card into the wallet and resolve with the new balance (read back
    * when the backend does not send it). Sent with an idempotency key.
    * Effects: net `POST /v1/me/gift-cards/redeem` (+ `GET /v1/me/wallet` when needed) · state
-   * `wallet.balance` · emit `wallet:updated` (`reason: 'gift_card'`).
+   * `wallet.balance` · emit `wallet:updated` (`reason: 'gift_card'`, with the amount `credited`).
    * @param {string} code
    * @param {RequestOpts} [opts]
    * @returns {Promise<WalletBalance>}
@@ -1322,7 +1324,7 @@ export function createWalletModule(ctx) {
   // ── lifecycle ──
 
   /**
-   * Stop the module: unsubscribe from the session and payment events and abort its requests.
+   * Stop the module: unsubscribe from the session, payment and trip events and abort its requests.
    * Later calls reject with `AbortError`; nothing is written any more.
    * Effects: http abort tags `wallet`, `wallet.lookup` · listeners removed.
    * @returns {void}
@@ -1330,7 +1332,7 @@ export function createWalletModule(ctx) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
-    for (const off of [offSession, offStale]) {
+    for (const off of [offSession, offStale, offReserved]) {
       if (typeof off === 'function') off();
     }
     for (const tag of [TAG, LOOKUP_TAG]) {
