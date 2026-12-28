@@ -91,7 +91,10 @@ function orderRoutes(options = {}) {
     http.get(`${BASE}${ORDERS}/by-reference`, ({ request }) => {
       const reference = new URL(request.url).searchParams.get('reference');
       if (reference !== 'Q8ZX4M') return HttpResponse.json({ data: [] });
-      return HttpResponse.json(structuredClone(byReferenceOrder));
+      // the facade verifies the surname and grants a token scoped to the booking
+      const body = structuredClone(byReferenceOrder);
+      body.meta = { ...body.meta, accessToken: 'bt_granted' };
+      return HttpResponse.json(body);
     }),
     http.get(`${BASE}${ORDERS}/:id`, ({ params }) => {
       const id = String(params.id);
@@ -608,12 +611,29 @@ describe('trips.get, trips.current', () => {
 
   it('serves a listed trip from the store and switches current', async () => {
     const { trips, log } = setup();
-    await trips.list();
+    const listed = (await trips.list()).items;
     await trips.get(TKT);
     const held = await trips.get(HLD);
     expect(log).toHaveLength(1);
     expect(held.status).toBe('on_hold');
     expect(trips.current()).toBe(held);
+    // a fresh read of the order keeps what only the facade's listing knew, while the status holds
+    const fresh = await trips.get(HLD, { fresh: true });
+    expect(log).toHaveLength(2);
+    expect(fresh.raw.id).toBe(HLD);
+    expect(fresh.reference).toBe('WF3H7T2P');
+    expect(fresh.availableActions).toEqual(listed[1].availableActions);
+    expect(fresh.availableActions).toContain('pay_now');
+  });
+
+  it('drops the cached actions once the status has changed', async () => {
+    const { trips } = setup({
+      orders: { meta: (id) => (id === HLD ? { status: 'cancelled' } : undefined) },
+    });
+    await trips.list();
+    const fresh = await trips.get(HLD, { fresh: true });
+    expect(fresh).toMatchObject({ status: 'cancelled', phase: 'cancelled', reference: 'WF3H7T2P' });
+    expect(fresh.availableActions).toEqual([]);
   });
 
   it('takes the policy fields the facade adds to the order', async () => {
@@ -688,7 +708,7 @@ describe('trips.byReference', () => {
   });
 
   it('asks the by-reference order route itself when there is no booking module', async () => {
-    const { trips, state, log } = setup();
+    const { trips, state, log, store } = setup();
     const trip = await trips.byReference({ reference: 'Q8ZX4M', lastName: 'Sharma' });
     expect(log).toHaveLength(1);
     expect(log[0]).toMatchObject({
@@ -702,6 +722,10 @@ describe('trips.byReference', () => {
       phase: 'upcoming',
     });
     expect(state().current).toBe(trip);
+    // the token the lookup was granted services that booking from now on
+    expect(store.get('session.scopedTokens')).toEqual({ [trip.id]: 'bt_granted' });
+    await trips.checkIn(trip.id);
+    expect(log[1].headers['x-booking-token']).toBe('bt_granted');
     const unknown = await rejection(() =>
       trips.byReference({ reference: 'NOPE99', lastName: 'Sharma' })
     );
@@ -2529,6 +2553,10 @@ describe('trips.requests', () => {
     const trip = state().byId[TKT];
     expect(trip.contact.email).toBe('new.address@example.com');
     expect(trip.requests).toEqual([request]);
+    // the order route knows nothing of the facade's policy: what the listing said is kept
+    expect(trip.reference).toBe('WF8K2Q4M');
+    expect(trip.availableActions).toEqual(expect.arrayContaining(['change', 'cancel']));
+    expect(trip.raw.id).toBe(TKT);
     expect(emitted('trip:requestSubmitted')[0].payload).toMatchObject({ bookingId: TKT, request });
     // the GST details travel only when they are changed
     await trips.requests.updateContact(TKT, {

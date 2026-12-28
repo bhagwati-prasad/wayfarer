@@ -821,6 +821,12 @@ export function createTripsModule(ctx) {
   const stale = new Set();
   /** Bookings whose whole refund list was fetched (a refund learnt on the way does not count). @type {Set<string>} */
   const refundsLoaded = new Set();
+  /**
+   * Facade fields an order answer did not state, by trip read from it (Amadeus has no source for
+   * them): what the cached trip says about them stays valid — see `putTrips`.
+   * @type {WeakMap<object, { actions: boolean, voidUntil: boolean, reference: boolean }>}
+   */
+  const unstated = new WeakMap();
 
   // ── session ──
 
@@ -942,8 +948,39 @@ export function createTripsModule(ctx) {
   }
 
   /**
+   * A trip about to replace the cached one, with what only the cached one knows: the service
+   * requests raised on it, and — when the trip was read from an Amadeus order that does not state
+   * them — the OTA reference and, while the status is unchanged, the actions and void deadline the
+   * backend's policy gave it.
+   * @param {TripRecord} trip @param {TripRecord|undefined} before
+   * @returns {TripRecord}
+   */
+  function inherit(trip, before) {
+    if (!isPlainObject(before)) return trip;
+    /** @type {Record<string, any>} */
+    const carried = {};
+    if (Array.isArray(before.requests) && !Array.isArray(trip.requests)) {
+      carried.requests = before.requests;
+    }
+    const gaps = unstated.get(trip);
+    if (gaps) {
+      if (gaps.reference && str(before.reference) && before.reference !== before.id) {
+        carried.reference = before.reference;
+      }
+      if (before.status === trip.status) {
+        if (gaps.actions && strings(before.availableActions).length) {
+          carried.availableActions = before.availableActions;
+        }
+        if (gaps.voidUntil && str(before.voidUntil)) carried.voidUntil = before.voidUntil;
+      }
+    }
+    if (Object.keys(carried).length === 0) return trip;
+    return /** @type {TripRecord} */ (Object.freeze({ ...trip, ...carried }));
+  }
+
+  /**
    * Store trips: `byId`, the phase buckets, and `current` when it is one of them (or `select`ed).
-   * The service requests raised on a trip survive a re‑read that does not carry them. `how.page`
+   * What only the cached trip knows survives a re‑read that does not carry it (`inherit`). `how.page`
    * records a page of `trips.list` in the bucket of its phase: the first page replaces the ids
    * listed so far, a page asked with a cursor is appended.
    * @param {TripRecord[]} trips @param {string} action
@@ -956,11 +993,7 @@ export function createTripsModule(ctx) {
     commit((s) => {
       const byId = { ...s.byId };
       stored = trips.map((trip) => {
-        const before = own(s.byId, trip.id);
-        const keep =
-          before && Array.isArray(before.requests) && !Array.isArray(trip.requests)
-            ? /** @type {TripRecord} */ (Object.freeze({ ...trip, requests: before.requests }))
-            : trip;
+        const keep = inherit(trip, own(s.byId, trip.id));
         byId[trip.id] = keep;
         return keep;
       });
@@ -1095,6 +1128,25 @@ export function createTripsModule(ctx) {
   }
 
   /**
+   * Keep the token a by‑reference lookup was granted for servicing that booking, where
+   * `scopedHeaders` (and the booking module) read it: `session.scopedTokens[bookingId]`.
+   * @param {string} bookingId @param {string|undefined} token
+   */
+  function keepScopedToken(bookingId, token) {
+    if (!token || destroyed) return;
+    if (typeof ctx.store.hasSlice !== 'function' || !ctx.store.hasSlice('session')) return;
+    ctx.store.set(
+      'session',
+      (s) => {
+        const base = /** @type {Record<string, any>} */ (isPlainObject(s) ? s : {});
+        const tokens = isPlainObject(base.scopedTokens) ? base.scopedTokens : {};
+        return { ...base, scopedTokens: { ...tokens, [bookingId]: token } };
+      },
+      { action: 'trips/byReference' }
+    );
+  }
+
+  /**
    * Options of one request: the module tag, then the caller's `RequestOpts`, then what the call
    * fixes; for a request about one booking, the guest's scoped token of that booking (the caller's
    * headers win).
@@ -1188,7 +1240,16 @@ export function createTripsModule(ctx) {
     const booking = fromFlightOrder(/** @type {any} */ (res), { ...orderCtx(), ...(extra || {}) });
     if (!booking || !str(booking.id) || !safeKey(booking.id)) return undefined;
     const meta = isPlainObject(res.meta) ? res.meta : {};
-    return toTripRecord(overlayFacade(booking, meta), ctx.now());
+    const order = /** @type {Record<string, any>} */ (
+      isPlainObject(booking.raw) ? booking.raw : {}
+    );
+    const trip = toTripRecord(overlayFacade(booking, meta), ctx.now());
+    unstated.set(trip, {
+      actions: !Array.isArray(meta.availableActions) && !Array.isArray(order.availableActions),
+      voidUntil: !str(meta.voidUntil) && !str(order.voidUntil),
+      reference: !str(meta.reference) && !str(order.reference),
+    });
+    return trip;
   }
 
   /**
@@ -1516,6 +1577,8 @@ export function createTripsModule(ctx) {
           details: { reference: lookup.reference },
         });
       }
+      const meta = isPlainObject(res.meta) ? res.meta : {};
+      keepScopedToken(trip.id, str(meta.accessToken) || str(meta.scopedToken) || str(meta.token));
     }
     if (!isCurrent(gen)) return trip;
     return putTrips([trip], 'trips/byReference', { select: true })[0];
@@ -1920,18 +1983,18 @@ export function createTripsModule(ctx) {
       body,
       requestOpts(opts, undefined, id)
     );
-    const document = toDocument(res.data);
-    if (!document) throw malformed('invoice document');
+    const invoiceDoc = toDocument(res.data);
+    if (!invoiceDoc) throw malformed('invoice document');
     /** @type {ServiceRequest} */
     const request = {
-      id: `${id}:rq:${document.type}:${ctx.now()}`,
+      id: `${id}:rq:${invoiceDoc.type}:${ctx.now()}`,
       bookingId: id,
       type: body.gst ? 'gst_invoice' : 'invoice',
-      status: document.available ? 'done' : 'submitted',
+      status: invoiceDoc.available ? 'done' : 'submitted',
       createdAt: isoOf(ctx.now()),
     };
-    ctx.events.emit('trip:requestSubmitted', { bookingId: id, request, document });
-    return document;
+    ctx.events.emit('trip:requestSubmitted', { bookingId: id, request, document: invoiceDoc });
+    return invoiceDoc;
   }
 
   // ── changes ──
@@ -2135,8 +2198,14 @@ export function createTripsModule(ctx) {
     const offerId = requireId(p.offerId, 'offerId');
     /** @type {Record<string, unknown>} */
     const body = { offerId };
+    // the session the offer came from: the current search when it lists the offer, else the scope
+    // of the offer id
+    const currentSession = str(ctx.store.get('search.sessionId'));
     const searchSessionId =
-      str(ctx.store.get('search.sessionId')) || unscopeId(offerId).sessionId || undefined;
+      (searchedOffer(offerId) && currentSession) ||
+      unscopeId(offerId).sessionId ||
+      currentSession ||
+      undefined;
     if (searchSessionId) body.searchSessionId = searchSessionId;
     const gen = generation;
     const res = await ctx.http.post(

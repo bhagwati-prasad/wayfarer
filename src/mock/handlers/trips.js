@@ -1245,12 +1245,12 @@ export function createHandlers(options = {}) {
       const at = now();
       const ready = new Set(
         checkInOf(trip)
-          .filter((window) => {
-            const segment = segmentsOf(trip).find((s) => s.id === window.segmentId);
+          .filter((slot) => {
+            const segment = segmentsOf(trip).find((s) => s.id === slot.segmentId);
             const departure = ms(segment && segment.departureAt);
-            return at >= /** @type {number} */ (ms(window.opensAt)) && at < (departure ?? 0);
+            return at >= /** @type {number} */ (ms(slot.opensAt)) && at < (departure ?? 0);
           })
-          .map((window) => window.segmentId)
+          .map((slot) => slot.segmentId)
       );
       const passes = segmentsOf(trip)
         .filter((segment) => ready.has(segment.id))
@@ -1299,15 +1299,15 @@ export function createHandlers(options = {}) {
       const ready = invoices.has(key);
       invoices.set(key, { type, bookingId: trip.id, requestedAt: iso(now()) });
       /** @type {Record<string, unknown>} */
-      const document = {
+      const invoiceDoc = {
         type,
         label: gst ? `GST invoice ${trip.reference}` : `Invoice ${trip.reference}`,
         available: ready,
       };
       if (ready) {
-        document.url = `${baseUrl}/v1/bookings/${encodeURIComponent(trip.id)}/documents/${type}`;
+        invoiceDoc.url = `${baseUrl}/v1/bookings/${encodeURIComponent(trip.id)}/documents/${type}`;
       }
-      return ok(document, undefined, ready ? 200 : 202);
+      return ok(invoiceDoc, undefined, ready ? 200 : 202);
     })
   );
 
