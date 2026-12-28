@@ -1262,7 +1262,7 @@ export function createAccountModule(ctx) {
 
   /**
    * Mirror saved preferences into the client: the `prefs` slice (persisted by the store), i18n for
-   * the locale, and one `prefs:change` `{ prefs, previous, changed }` when anything differs.
+   * the locale, then one `prefs:change` `{ prefs, previous, changed }` when anything differs.
    * @param {Record<string, unknown>} partial  members of `CLIENT_PREF_KEYS` to apply
    */
   function applyClientPrefs(partial) {
@@ -1287,19 +1287,21 @@ export function createAccountModule(ctx) {
     }
     if (changed.length === 0) return;
     ctx.store.set('prefs', next, { action: 'account/preferences' });
-    ctx.events.emit('prefs:change', { prefs: ctx.store.get('prefs'), previous, changed });
-    if (!changed.includes('locale') || typeof next.locale !== 'string') return;
-    // The slice is already in step, so the client's own i18n listener has nothing left to report.
-    try {
-      if (ctx.i18n.getLocale() !== next.locale) ctx.i18n.setLocale(next.locale);
-      const active = ctx.i18n.getLocale();
-      const stored = /** @type {any} */ (ctx.store.get('prefs'));
-      if (isPlainObject(stored) && stored.locale !== active) {
-        ctx.store.set('prefs', { locale: active }, { action: 'prefs/canonical' });
+    if (changed.includes('locale') && typeof next.locale === 'string') {
+      // The slice is written first, so the client's own i18n listener (which mirrors a locale change
+      // into `prefs`) finds nothing left to report and `prefs:change` is emitted once, below.
+      try {
+        if (ctx.i18n.getLocale() !== next.locale) ctx.i18n.setLocale(next.locale);
+        const active = ctx.i18n.getLocale();
+        const stored = /** @type {any} */ (ctx.store.get('prefs'));
+        if (isPlainObject(stored) && stored.locale !== active) {
+          ctx.store.set('prefs', { locale: active }, { action: 'prefs/canonical' });
+        }
+      } catch (e) {
+        ctx.logger.warn('account: locale not applied to i18n', { error: e, locale: next.locale });
       }
-    } catch (e) {
-      ctx.logger.warn('account: locale not applied to i18n', { error: e, locale: next.locale });
     }
+    ctx.events.emit('prefs:change', { prefs: ctx.store.get('prefs'), previous, changed });
   }
 
   /**

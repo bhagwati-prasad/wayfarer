@@ -3,9 +3,9 @@
 // to SdkError subclasses, events, slice transitions, the client preferences mirror (store, i18n,
 // storage through fake timers), telemetry consent, access gating, session changes and destroy().
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { http, HttpResponse, delay } from 'msw';
+import { http, HttpResponse, delay, getResponse } from 'msw';
 import { server } from '../setup.js';
-import { createTestContext, TEST_GUEST } from '../helpers/ctx.js';
+import { createTestClient, createTestContext, TEST_GUEST } from '../helpers/ctx.js';
 import { createAccountModule } from '../../src/modules/account.js';
 import { createHandlers } from '../../src/mock/handlers/account.js';
 import { createMockDb } from '../../src/mock/db.js';
@@ -110,13 +110,33 @@ async function requests() {
 const calls = () => seen.map((r) => `${r.method} ${r.url}`);
 
 /**
- * A module on a fresh context, talking to a fresh mock backend.
- * @param {{ backend?: object, authenticated?: boolean, user?: object|null, guest?: boolean, config?: object }} [options]
+ * A `fetch` that hands each request straight to `handlers`, without the socket layer under the
+ * MSW server: Node's HTTP client keeps timers of its own there, which fake timers would count. The
+ * tests that assert `vi.getTimerCount()` use it, so that only the SDK's own timers are counted.
+ * @param {import('msw').HttpHandler[]} handlers
+ * @returns {typeof fetch}
+ */
+function inProcessFetch(handlers) {
+  return async (input, init) => {
+    const request = new Request(input, init);
+    record({ request });
+    const response = await getResponse(handlers, request);
+    if (!response) throw new TypeError(`No mock handler for ${request.method} ${request.url}`);
+    return response;
+  };
+}
+
+/**
+ * A module on a fresh context, talking to a fresh mock backend (through the MSW server, or in
+ * process with `inProcess: true`).
+ * @param {{ backend?: object, authenticated?: boolean, user?: object|null, guest?: boolean, config?: object, inProcess?: boolean }} [options]
  */
 function setup(options = {}) {
-  const { backend, authenticated = true, user = USER, ...rest } = options;
+  const { backend, authenticated = true, user = USER, inProcess = false, ...rest } = options;
   const db = createMockDb({ now: () => NOW });
-  server.use(...createHandlers({ db, now: () => NOW, ...(backend || {}) }));
+  const handlers = createHandlers({ db, now: () => NOW, ...(backend || {}) });
+  if (inProcess) rest.fetch = inProcessFetch(handlers);
+  else server.use(...handlers);
   const t = createTestContext({ now: NOW, ...rest });
   open.push(t);
   if (authenticated) t.authenticateAs(user);
@@ -632,7 +652,7 @@ describe('changeEmail / changePhone / verifyChange', () => {
     expect(wrong).toBeInstanceOf(AuthError);
     expect(wrong).toMatchObject({ reason: 'otp_invalid', status: 403, code: 'OTP_INVALID' });
     // A refused code is no session problem: nothing was refreshed or retried.
-    expect(calls().filter((c) => c.includes('/v1/auth/'))).toEqual([]);
+    expect(calls().filter((c) => c.includes('auth/refresh'))).toEqual([]);
     expect(calls().filter((c) => c === 'POST /v1/me/verify')).toHaveLength(1);
 
     const unknown = await rejection(() =>
@@ -782,7 +802,7 @@ describe('requestPasswordReset / resetPassword', () => {
       signedIn.account.resetPassword({ token: 'rst_x', password: 'Fr3shPassword' })
     );
     expect(refused).toBeInstanceOf(AuthError);
-    expect(calls().filter((c) => c.includes('/v1/auth/refresh'))).toEqual([]);
+    expect(calls().filter((c) => c.includes('auth/refresh'))).toEqual([]);
     expect(signedIn.auth.isAuthenticated()).toBe(true);
   });
 });
@@ -812,7 +832,7 @@ describe('preferences', () => {
 
   it('saves a patch and mirrors it into prefs, i18n and storage', async () => {
     vi.useFakeTimers(FAKE);
-    const t = setup();
+    const t = setup({ inProcess: true });
     const before = t.store.get('prefs');
     expect(before).toMatchObject({ locale: null, currency: null, homeAirport: null, hour12: null });
     expect(t.ctx.i18n.getLocale()).toBe('en');
@@ -891,6 +911,26 @@ describe('preferences', () => {
     const next = (await requests()).at(-1);
     expect(next.headers['accept-language']).toBe('hi-IN');
     expect(next.headers['x-currency']).toBe('USD');
+  });
+
+  it('keeps a real client in step: one prefs:change, getPrefs() and i18n follow', async () => {
+    server.use(...createHandlers({ now: () => NOW }));
+    const client = createTestClient({ modules: { account: createAccountModule }, isolate: true });
+    open.push(client);
+    client.auth.setTokens({ accessToken: 'acc_test', user: USER });
+    const changes = [];
+    client.on('prefs:change', (e) => changes.push(e.changed));
+    await client.account.preferences.set({ locale: 'fr_fr', currency: 'eur', mealPref: 'AVML' });
+    expect(changes).toEqual([['locale', 'currency']]);
+    expect(client.getPrefs()).toMatchObject({ locale: 'fr-FR', currency: 'EUR' });
+    expect(client.i18n.getLocale()).toBe('fr-FR');
+    expect(client.store.get('account').preferences).toMatchObject({ mealPref: 'AVML' });
+    // The other way round stays the client's own business: no request, no account event.
+    const before = calls().length;
+    client.setCurrency('USD');
+    expect(changes).toEqual([['locale', 'currency'], ['currency']]);
+    expect(calls()).toHaveLength(before);
+    expect(client.store.get('account').preferences.currency).toBe('EUR');
   });
 
   it('emits prefs:change only for client preferences that really changed', async () => {
@@ -1841,7 +1881,7 @@ describe('delete', () => {
     const t = setup();
     await expectInvalid(() => t.account.delete('now'), ['input:type']);
     await expectInvalid(
-      () => t.account.delete({ password: '', otpChallenge: 5, reason: 7 }),
+      () => t.account.delete({ password: '', otpChallenge: true, reason: 7 }),
       ['password:required', 'otpChallenge:type', 'reason:type']
     );
     await expectInvalid(
@@ -1901,7 +1941,8 @@ describe('session changes', () => {
     const expired = setup();
     await expired.account.consents.get();
     server.use(
-      http.post(`${BASE}/v1/auth/refresh`, () =>
+      // The refresh route belongs to the auth backend: answered inline, wherever it is mounted.
+      http.post(/\/auth\/refresh$/, () =>
         HttpResponse.json(
           { type: 'about:blank', title: 'Gone', status: 401, code: 'SESSION_EXPIRED' },
           { status: 401, headers: { 'Content-Type': 'application/problem+json' } }
@@ -1932,10 +1973,11 @@ describe('destroy', () => {
     open.push(before);
     const baseline = before.events.listenerCount('auth:login');
 
-    const t = setup();
+    const t = setup({ inProcess: true });
     expect(t.events.listenerCount('auth:login')).toBe(baseline + 1);
-    await t.account.addresses.list();
+    const addresses = await t.account.addresses.list();
     await t.account.notifications.unreadCount();
+    await t.account.consents.set({ marketing: true });
     // The module itself never arms a timer: its requests are settled, nothing is pending.
     expect(vi.getTimerCount()).toBe(0);
 
@@ -1944,7 +1986,6 @@ describe('destroy', () => {
     for (const event of ['auth:login', 'auth:logout', 'auth:expired']) {
       expect(t.events.listenerCount(event)).toBe(before.events.listenerCount(event));
     }
-    const snapshot = t.state();
     expect(await rejection(() => t.account.me())).toBeInstanceOf(AbortError);
     expect(await rejection(() => t.account.addresses.list())).toBeInstanceOf(AbortError);
     expect(await rejection(() => t.account.preferences.set({ currency: 'USD' }))).toBeInstanceOf(
@@ -1953,9 +1994,13 @@ describe('destroy', () => {
     expect(
       await rejection(() => t.account.requestPasswordReset({ identifier: 'a@b.example' }))
     ).toMatchObject({ reason: 'destroyed' });
+    // Another user signs in: `auth` itself writes `account.user`, but the module no longer
+    // listens, so the lists of the previous user are not dropped by it any more.
     t.authenticateAs(OTHER);
-    expect(t.state()).toBe(snapshot);
-    expect(calls()).toHaveLength(2);
+    expect(t.state().user).toEqual(OTHER);
+    expect(t.state().addresses).toEqual(addresses);
+    expect(t.state().notifications.unread).toBe(3);
+    expect(calls()).toHaveLength(3);
 
     t.destroy();
     expect(vi.getTimerCount()).toBe(0);
