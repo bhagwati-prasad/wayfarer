@@ -964,6 +964,7 @@
  * @property {Money} amount amount
  * @property {{ type: PaymentMethodType, gateway: string, savedMethodId?: string }} [method] chosen method
  * @property {string} [clientSecret] gateway client secret
+ * @property {string} [gatewayOrderId] order the gateway's checkout opens on (PayPal order id, Razorpay `order_id`)
  * @property {PaymentAction} [action] action required
  * @property {{ code: string, message: string, retryable: boolean }} [failure] failure details
  * @property {{ type: PaymentMethodType, amount: Money, status: string }[]} [splits] split payments
@@ -982,6 +983,16 @@
  * @property {string} [deepLink] UPI intent deep link
  * @property {DateTime} [expiresAt] action expiry
  * @property {object} [params] gateway parameters
+ * @property {number} [remainingMs] ms left until `expiresAt`: set by the SDK on `payment.action` while it counts down, never sent by the backend
+ */
+
+/**
+ * What a gateway adapter's `confirm` / `handleAction` resolves with (docs/api/07-booking.md §2). A
+ * failure the gateway reports is a result, not a rejection; an adapter rejects (with an `SdkError`)
+ * only when it could not do its work (script load, vendor exception, invalid input).
+ * @typedef {Object} GatewayResult
+ * @property {string} status the gateway's word or the SDK's: `succeeded`, `processing`, `requires_action`, `failed`, `cancelled` (the port maps the gateways' synonyms; an unknown word reads as `processing`)
+ * @property {{ error?: SdkError, [key: string]: unknown }} [payload] the proof the port posts to the backend as `gatewayPayload` (ids, signatures); on `failed` / `cancelled`, `error` is the `SdkError` the port rejects with (never posted), else `code` / `message` describe the failure
  */
 
 /**
@@ -989,10 +1000,10 @@
  * @typedef {Object} GatewayAdapter
  * @property {string} name gateway name
  * @property {(opts: object) => Promise<void>} load load the vendor script
- * @property {(container: HTMLElement, opts: object) => Promise<GatewayElement>} [mount] mount hosted fields
+ * @property {(container: HTMLElement, opts: { intent: PaymentIntent, [key: string]: unknown }) => Promise<GatewayElement>} [mount] mount hosted fields for `opts.intent` (`opts`: the caller's mount options over `clientSecret`, `amount`, `currency`, `returnUrl`, `locale`, plus `payments`, the port)
  * @property {(el: GatewayElement, billing?: Address) => Promise<{ token: string, brand?: string, last4?: string }>} [tokenize] tokenize the instrument
- * @property {(intent: PaymentIntent, el?: GatewayElement) => Promise<{ status: string, payload?: object }>} [confirm] confirm with the gateway
- * @property {(action: PaymentAction, host: HTMLElement) => Promise<{ status: string, payload?: object }>} [handleAction] drive a gateway action
+ * @property {(intent: PaymentIntent, el?: GatewayElement) => Promise<GatewayResult>} [confirm] confirm with the gateway
+ * @property {(action: PaymentAction, host: HTMLElement|null) => Promise<GatewayResult>} [handleAction] drive a gateway action (`action.params.clientSecret`: the intent's; `action.params.returnParams`: the query of the return URL after a redirect; `host`: `ui.container`, or `null`)
  * @property {(el: GatewayElement) => void} [unmount] unmount hosted fields
  */
 
@@ -1053,17 +1064,18 @@
  */
 
 /**
- * UI hooks of `payments.pay` / `payments.handleAction`.
+ * UI hooks of `payments.pay` / `payments.retry` / `payments.handleAction` (docs/api/07-booking.md §2).
  * @typedef {Object} PaymentUiOptions
  * @property {HTMLElement} [container] host for iframe / QR
- * @property {(url: string) => boolean} [onRedirect] return `false` to suppress the navigation
+ * @property {(url: string, info?: { persisted: boolean }) => boolean|void} [onRedirect] return `false` to suppress the navigation (`info.persisted`: whether the checkout state was saved for the way back)
+ * @property {(intent: PaymentIntent) => Booking|null|undefined|Promise<Booking|null|undefined>} [onPaid] booking step after a successful payment; what it resolves with is `booking` in the result
  */
 
 /**
- * Result of `payments.pay` / `payments.retry`.
+ * Result of `payments.pay` / `payments.retry` / `payments.resumeAfterRedirect`.
  * @typedef {Object} PaymentResult
- * @property {PaymentIntent} intent final intent
- * @property {Booking} booking booking after ticketing
+ * @property {PaymentIntent} intent final intent (still `requires_action` when a full-page redirect is under way)
+ * @property {Booking|null} booking what the booking step (`onPaid`) resolved with; `null` without one, after a redirect and for an intent that was never confirmed
  */
 
 /**
@@ -1081,9 +1093,9 @@
  * @property {(element: GatewayElement, billing?: Address) => Promise<{ token: string, brand?: string, last4?: string }>} tokenize tokenize the instrument
  * @property {(intentId?: string, params?: ConfirmParams, opts?: RequestOpts) => Promise<PaymentIntent>} confirm submit the instrument
  * @property {(intent?: PaymentIntent, ui?: PaymentUiOptions) => Promise<PaymentIntent>} handleAction drive 3-DS / UPI / redirect
- * @property {(intentId?: string, options?: { timeoutMs?: number }, opts?: RequestOpts) => Promise<PaymentIntent>} waitForResult poll until terminal
+ * @property {(intentId?: string, options?: { timeoutMs?: number, intervalMs?: number }, opts?: RequestOpts) => Promise<PaymentIntent>} waitForResult poll until terminal
  * @property {(bookingId: string|undefined, params: CreateIntentParams & ConfirmParams, ui?: PaymentUiOptions) => Promise<PaymentResult>} pay full pipeline
- * @property {(options?: { url?: string }, opts?: RequestOpts) => Promise<(PaymentResult & { state?: object }) | null>} resumeAfterRedirect resume after a redirect
+ * @property {(options?: { url?: string, timeoutMs?: number, onPaid?: PaymentUiOptions['onPaid'] }, opts?: RequestOpts) => Promise<(PaymentResult & { state?: object }) | null>} resumeAfterRedirect resume after a redirect
  * @property {(intentId?: string, opts?: RequestOpts) => Promise<PaymentIntent>} cancel abort an intent
  * @property {(bookingId: string|undefined, params: CreateIntentParams & ConfirmParams, ui?: PaymentUiOptions) => Promise<PaymentResult>} retry new intent after failure
  * @property {() => PaymentIntent|null} intent current intent

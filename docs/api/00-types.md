@@ -215,14 +215,21 @@ interface EmiPlan { id: string; bank: string; months: number; interestPct: numbe
 interface PaymentQuote { payable: Money; fees: Money; credits: { type: PaymentMethodType; amount: Money; ref?: string }[]; fx?: { from: Money; rate: number }; expiresAt: DateTime }
 interface PaymentIntent { id: string; bookingId: string; status: 'requires_method'|'requires_confirmation'|'requires_action'|'processing'|'succeeded'|'failed'|'cancelled';
   amount: Money; method?: { type: PaymentMethodType; gateway: string; savedMethodId?: string }; clientSecret?: string;
+  gatewayOrderId?: string;         // order the gateway's checkout opens on (PayPal order id, Razorpay order_id)
   action?: PaymentAction; failure?: { code: string; message: string; retryable: boolean }; splits?: { type: PaymentMethodType; amount: Money; status: string }[];
   returnUrl?: string; createdAt: DateTime; expiresAt?: DateTime }
 interface PaymentAction { type: 'redirect'|'iframe'|'upi_collect'|'upi_intent'|'otp'|'poll'|'native_sdk'; url?: string; html?: string;
-  qr?: string; deepLink?: string; expiresAt?: DateTime; params?: object }
-interface GatewayAdapter { name: string; load(opts: object): Promise<void>; mount?(container: HTMLElement, opts: object): Promise<GatewayElement>;
+  qr?: string; deepLink?: string; expiresAt?: DateTime; params?: object;
+  remainingMs?: number }           // ms left until expiresAt: set by the SDK on payment.action while it counts down, never sent by the backend
+// What an adapter's confirm / handleAction resolves with. status: the gateway's word or the SDK's ('succeeded'|'processing'|'requires_action'|'failed'|'cancelled'; an unknown word reads as 'processing').
+// payload: the proof the port posts to the backend as gatewayPayload (ids, signatures); on 'failed' / 'cancelled' payload.error is the SdkError the port rejects with (never posted), else payload.code / payload.message describe the failure.
+interface GatewayResult { status: string; payload?: { error?: SdkError; [key: string]: unknown } }
+interface GatewayAdapter { name: string; load(opts: object): Promise<void>;
+  mount?(container: HTMLElement, opts: { intent: PaymentIntent; [key: string]: unknown }): Promise<GatewayElement>;   // opts: the caller's mount options over clientSecret, amount, currency, returnUrl, locale, plus payments (the port)
   tokenize?(el: GatewayElement, billing?: Address): Promise<{ token: string; brand?: string; last4?: string }>;
-  confirm?(intent: PaymentIntent, el?: GatewayElement): Promise<{ status: string; payload?: object }>;
-  handleAction?(action: PaymentAction, host: HTMLElement): Promise<{ status: string; payload?: object }>; unmount?(el: GatewayElement): void }
+  confirm?(intent: PaymentIntent, el?: GatewayElement): Promise<GatewayResult>;
+  handleAction?(action: PaymentAction, host: HTMLElement|null): Promise<GatewayResult>;   // action.params.clientSecret: the intent's; action.params.returnParams: the query of the return URL after a redirect; host: ui.container or null
+  unmount?(el: GatewayElement): void }
 interface GatewayElement { el: HTMLElement; isComplete(): boolean; on(evt: 'change'|'ready'|'error', fn: Function): () => void }
 // The isolated payments package implements this port; domain modules depend on nothing else from it.
 interface PaymentsPort { methods; quote; credits; emiPlans; createIntent; mount; tokenize; confirm; handleAction; waitForResult; pay; resumeAfterRedirect; cancel; retry; intent; status; quoteState; savedMethods; receipt; refunds; gateways; validateCard; cardBrand; clear }  // see 07-booking.md §2

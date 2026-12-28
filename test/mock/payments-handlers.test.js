@@ -8,6 +8,8 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { server } from '../setup.js';
 import { createHandlers, handlers } from '../../src/mock/handlers/payments.js';
+import { createHandlers as createWalletHandlers } from '../../src/mock/handlers/wallet.js';
+import { createMockDb } from '../../src/mock/db.js';
 import { createEndpoints } from '../../src/core/endpoints.js';
 
 const BASE = 'https://api.ota.com';
@@ -168,6 +170,7 @@ function expectIntent(i) {
     'amount',
     'method',
     'clientSecret',
+    'gatewayOrderId',
     'action',
     'failure',
     'splits',
@@ -175,6 +178,7 @@ function expectIntent(i) {
     'createdAt',
     'expiresAt',
   ]);
+  if (i.gatewayOrderId !== undefined) expect(i.gatewayOrderId).toMatch(/\S/);
   expect(typeof i.id).toBe('string');
   expect(typeof i.bookingId).toBe('string');
   expect(INTENT_STATUSES).toContain(i.status);
@@ -1006,5 +1010,321 @@ describe('saved methods, receipt and refunds', () => {
       409,
       'BOOKING_FAILED'
     );
+  });
+});
+
+// ── gateway orders and PayPal ────────────────────────────────────────────────────────────────────
+
+describe('gateway order ids and the PayPal method', () => {
+  it('sets gatewayOrderId on intents of the gateways that open on an order, and only on those', async () => {
+    const razorpay = await createIntent('card', { gateway: 'razorpay' }, 'key_rzp');
+    expectIntent(razorpay);
+    expect(razorpay.method).toEqual({ type: 'card', gateway: 'razorpay' });
+    expect(razorpay.gatewayOrderId).toBe(`order_${razorpay.id}`);
+    const paypal = await createIntent('card', { gateway: 'paypal' }, 'key_pp');
+    expect(paypal.gatewayOrderId).toMatch(/^ORDER-[A-Z0-9]+$/);
+    expect(paypal.gatewayOrderId).not.toBe(razorpay.gatewayOrderId);
+    for (const gateway of [undefined, 'stripe']) {
+      const other = await createIntent('card', gateway ? { gateway } : {}, `key_${gateway}`);
+      expect(other).not.toHaveProperty('gatewayOrderId');
+    }
+    // The order id is part of the intent for as long as it lives.
+    const polled = await data('GET', `/v1/payments/${razorpay.id}`);
+    expect(polled.gatewayOrderId).toBe(razorpay.gatewayOrderId);
+  });
+
+  it('offers PayPal for a booking charged in a currency PayPal takes', async () => {
+    server.use(...createHandlers({ amount: { amount: '150.00', currency: 'USD' } }));
+    const methods = await data('GET', '/v1/bookings/bkg_usd/payment-methods');
+    methods.forEach(expectMethod);
+    const paypal = methods.find((m) => m.type === 'paypal');
+    expect(paypal).toMatchObject({ gateway: 'paypal', available: true, currency: 'USD' });
+    expect(paypal).not.toHaveProperty('unavailableReason');
+    const quote = await data('POST', '/v1/bookings/bkg_usd/payment-quote', { method: 'paypal' });
+    expect(quote.payable).toEqual({ amount: '150.00', currency: 'USD' });
+    const intent = await data(
+      'POST',
+      '/v1/bookings/bkg_usd/payments',
+      { method: 'paypal' },
+      { status: 201 }
+    );
+    expectIntent(intent);
+    expect(intent.method).toEqual({ type: 'paypal', gateway: 'paypal' });
+    expect(intent.gatewayOrderId).toMatch(/^ORDER-/);
+    // The approval the PayPal adapter hands over settles it.
+    const paid = await data('POST', `/v1/payments/${intent.id}/confirm`, {
+      gatewayPayload: { orderID: intent.gatewayOrderId, payerID: 'PAYER-1' },
+    });
+    expect(paid.status).toBe('succeeded');
+
+    // Elsewhere it stays unavailable, and says for which currency.
+    server.use(...createHandlers({ amount: { amount: '500.00', currency: 'AED' } }));
+    const local = await data('GET', '/v1/bookings/bkg_aed/payment-methods');
+    expect(local.find((m) => m.type === 'paypal')).toMatchObject({
+      available: false,
+      unavailableReason: 'PayPal is not available for bookings charged in AED',
+    });
+    // A catalogue of the host's own is taken as it is.
+    server.use(
+      ...createHandlers({
+        amount: { amount: '150.00', currency: 'USD' },
+        methods: fixture('methods.json'),
+      })
+    );
+    const own = await data('GET', '/v1/bookings/bkg_usd/payment-methods');
+    expect(own.find((m) => m.type === 'paypal').available).toBe(false);
+  });
+});
+
+// ── shared backend state ─────────────────────────────────────────────────────────────────────────
+
+describe('shared mock db (options.db)', () => {
+  const NOW = Date.parse('2026-12-14T10:00:00Z');
+  const INR = (amount) => ({ amount, currency: 'INR' });
+  /** A route of the wallet handlers, signed in (its histories answer `{ data, meta }` pages). */
+  const me = async (path) => {
+    const res = await call('GET', path, undefined, AUTH);
+    expect(res.status, path).toBe(200);
+    return (await res.json()).data;
+  };
+  /** The four kinds of stored value, applied to the default booking and paid by card. */
+  async function payWithCredits() {
+    const quote = await data('POST', `/v1/bookings/${BOOKING}/credits`, {
+      wallet: INR('600.00'),
+      points: 400,
+      giftCardCode: 'gc-100',
+      voucherId: 'vch_refund_1',
+    });
+    expect(quote.credits).toEqual([
+      { type: 'voucher', amount: INR('1200.00'), ref: 'vch_refund_1' },
+      { type: 'gift_card', amount: INR('100.00'), ref: 'GC-100' },
+      { type: 'loyalty_points', amount: INR('100.00'), ref: '400 pts' },
+      { type: 'ota_wallet', amount: INR('600.00') },
+    ]);
+    const intent = await createIntent('card', {}, 'key_shared');
+    return data('POST', `/v1/payments/${intent.id}/confirm`, { token: 'tok_frictionless' });
+  }
+
+  it('spends the stored value the wallet routes show, and they show what was spent', async () => {
+    const db = createMockDb({ now: () => NOW });
+    server.use(...createWalletHandlers({ db }), ...createHandlers({ db }));
+    // The wallet of the wallet handlers: 1500.00 cash + 250.00 promo, 4000 points.
+    expect(await me('/v1/me/wallet')).toMatchObject({ cash: INR('1500.00'), promo: INR('250.00') });
+    const methods = await data('GET', `/v1/bookings/${BOOKING}/payment-methods`);
+    expect(methods.find((m) => m.type === 'ota_wallet').options).toEqual({
+      maxAmount: INR('1750.00'),
+    });
+    const max = await data('POST', `/v1/bookings/${BOOKING}/credits`, { wallet: 'max' });
+    expect(max.credits).toEqual([{ type: 'ota_wallet', amount: INR('1750.00') }]);
+    // Applying a credit reserves nothing in the wallet: only a payment that succeeds spends it.
+    expect(await me('/v1/me/wallet')).toMatchObject({ cash: INR('1500.00'), promo: INR('250.00') });
+
+    const paid = await payWithCredits();
+    expect(paid.status).toBe('succeeded');
+    expect(paid.splits.map((s) => s.status)).toEqual([
+      'captured',
+      'captured',
+      'captured',
+      'captured',
+    ]);
+
+    // Promotional credit goes first, the rest comes out of the cash balance.
+    expect(await me('/v1/me/wallet')).toEqual({
+      cash: INR('1150.00'),
+      promo: INR('0.00'),
+      expiring: [],
+    });
+    const movements = await me('/v1/me/wallet/transactions?limit=3');
+    expect(
+      movements.map((m) => [m.type, m.bucket, m.amount.amount, m.balanceAfter.amount])
+    ).toEqual([
+      ['debit', 'cash', '350.00', '1150.00'],
+      ['debit', 'promo', '250.00', '0.00'],
+      ['credit', 'promo', '150.00', '250.00'],
+    ]);
+    expect(movements[0]).toMatchObject({ source: 'booking', bookingId: BOOKING });
+    expect(await me('/v1/me/loyalty')).toMatchObject({
+      points: 3600,
+      pointsValue: INR('900.00'),
+    });
+    expect((await me('/v1/me/loyalty/history?limit=1'))[0]).toMatchObject({
+      type: 'redeem',
+      points: 400,
+      bookingId: BOOKING,
+      balanceAfter: 3600,
+    });
+    const vouchers = await me('/v1/me/vouchers');
+    expect(vouchers.find((v) => v.id === 'vch_refund_1').remaining).toEqual(INR('0.00'));
+    expect(vouchers.find((v) => v.id === 'vch_100').remaining).toEqual(INR('100.00'));
+    const card = await data('POST', '/v1/gift-cards/check', { code: 'GC-100' });
+    expect(card.balance).toEqual(INR('0.00'));
+    // What is spent cannot be applied again.
+    await expectProblem(
+      await call('POST', '/v1/bookings/bkg_next/credits', { voucherId: 'vch_refund_1' }),
+      422,
+      'VOUCHER_NOT_APPLICABLE'
+    );
+    await expectProblem(
+      await call('POST', '/v1/bookings/bkg_next/credits', { giftCardCode: 'GC-100' }),
+      422,
+      'GIFT_CARD_INVALID'
+    );
+    await expectProblem(
+      await call('POST', '/v1/bookings/bkg_next/credits', { wallet: INR('1150.01') }),
+      422,
+      'INSUFFICIENT_BALANCE'
+    );
+  });
+
+  it('ends in the same state whichever handlers are asked first', async () => {
+    const db = createMockDb({ now: () => NOW });
+    server.use(...createWalletHandlers({ db }), ...createHandlers({ db }));
+    // No wallet route was called before the payment.
+    expect((await payWithCredits()).status).toBe('succeeded');
+    expect(await me('/v1/me/wallet')).toEqual({
+      cash: INR('1150.00'),
+      promo: INR('0.00'),
+      expiring: [],
+    });
+    const movements = await me('/v1/me/wallet/transactions');
+    expect(movements.slice(0, 2).map((m) => m.type)).toEqual(['debit', 'debit']);
+    // The history the wallet handlers seed is still there, under the two new movements.
+    expect(movements.length).toBeGreaterThan(2);
+    expect(movements.slice(2).map((m) => m.id)).toContain('wtx_0008');
+    expect((await me('/v1/me/loyalty/history')).length).toBeGreaterThan(1);
+    // The other collections of the wallet handlers were left to them.
+    expect((await me('/v1/me/coupons')).length).toBeGreaterThan(0);
+    expect((await me('/v1/me/gift-cards')).map((c) => c.code)).toContain('GC-MINE-500');
+  });
+
+  it('spends nothing for a payment that fails or is cancelled, and rejects expired or foreign value', async () => {
+    const db = createMockDb({ now: () => NOW });
+    server.use(...createWalletHandlers({ db }), ...createHandlers({ db }));
+    await data('POST', `/v1/bookings/${BOOKING}/credits`, { wallet: 'max', points: 'max' });
+    const declined = await createIntent('card', {}, 'key_declined');
+    await expectProblem(
+      await call('POST', `/v1/payments/${declined.id}/confirm`, { token: 'tok_declined' }),
+      402,
+      'PAYMENT_DECLINED'
+    );
+    const cancelled = await createIntent('upi', {}, 'key_cancelled');
+    expect((await data('POST', `/v1/payments/${cancelled.id}/cancel`)).status).toBe('cancelled');
+    expect(await me('/v1/me/wallet')).toMatchObject({ cash: INR('1500.00'), promo: INR('250.00') });
+    expect((await me('/v1/me/loyalty')).points).toBe(4000);
+
+    // GC-EXPIRED ended in June, GC-USD-50 is in another currency, GC-PIN-250 needs its PIN (which
+    // the credits route does not take), vch_expired and vch_spent have nothing to give.
+    for (const giftCardCode of ['GC-EXPIRED', 'GC-USD-50', 'GC-PIN-250', 'GC-SPENT']) {
+      await expectProblem(
+        await call('POST', `/v1/bookings/${BOOKING}/credits`, { giftCardCode }),
+        422,
+        'GIFT_CARD_INVALID'
+      );
+    }
+    for (const voucherId of ['vch_expired', 'vch_spent', 'vch_nope']) {
+      await expectProblem(
+        await call('POST', `/v1/bookings/${BOOKING}/credits`, { voucherId }),
+        422,
+        'VOUCHER_NOT_APPLICABLE'
+      );
+    }
+  });
+
+  it('seeds its own options into an empty db, in the shapes of the wallet handlers', async () => {
+    const db = createMockDb({ now: () => NOW });
+    server.use(
+      ...createWalletHandlers({ db }),
+      ...createHandlers({
+        db,
+        wallet: { balance: INR('80.00'), points: 20, pointValue: '0.50' },
+        giftCards: { XMAS: INR('50.00') },
+        vouchers: { vch_x: INR('30.00') },
+      })
+    );
+    const quote = await data('POST', `/v1/bookings/${BOOKING}/credits`, {
+      wallet: 'max',
+      points: 'max',
+      giftCardCode: 'xmas',
+      voucherId: 'vch_x',
+    });
+    expect(quote.credits).toEqual([
+      { type: 'voucher', amount: INR('30.00'), ref: 'vch_x' },
+      { type: 'gift_card', amount: INR('50.00'), ref: 'XMAS' },
+      { type: 'loyalty_points', amount: INR('10.00'), ref: '20 pts' },
+      { type: 'ota_wallet', amount: INR('80.00') },
+    ]);
+    expect(await me('/v1/me/wallet')).toEqual({
+      cash: INR('80.00'),
+      promo: INR('0.00'),
+      expiring: [],
+    });
+    expect(await me('/v1/me/loyalty')).toMatchObject({ points: 20, pointsValue: INR('10.00') });
+    expect((await me('/v1/me/vouchers')).map((v) => v.id)).toEqual(['vch_x']);
+    // Records that are in the db already win over the options.
+    const seeded = createMockDb({ now: () => NOW });
+    seeded.collection('wallet.balance').set('me', {
+      cash: INR('10.00'),
+      promo: INR('5.00'),
+      expiring: [],
+    });
+    server.use(...createHandlers({ db: seeded, wallet: { balance: INR('80.00') } }));
+    const mine = await data('POST', `/v1/bookings/${BOOKING}/credits`, { wallet: 'max' });
+    expect(mine.credits).toEqual([{ type: 'ota_wallet', amount: INR('15.00') }]);
+  });
+
+  it('keeps the stored value of a backend without a db to itself, as before', async () => {
+    server.use(...createHandlers({ now: () => NOW }));
+    const quote = await data('POST', `/v1/bookings/${BOOKING}/credits`, { wallet: 'max' });
+    expect(quote.credits).toEqual([{ type: 'ota_wallet', amount: INR('1500.00') }]);
+    const intent = await createIntent('card', {}, 'key_private');
+    await data('POST', `/v1/payments/${intent.id}/confirm`, { token: 'tok_frictionless' });
+    // Spent: the next booking finds the wallet empty.
+    const methods = await data('GET', '/v1/bookings/bkg_next/payment-methods');
+    expect(methods.find((m) => m.type === 'ota_wallet')).toMatchObject({
+      available: false,
+      unavailableReason: 'Your wallet is empty',
+    });
+  });
+
+  it('reads what a booking owes from the bookings collection, else the default amount', async () => {
+    const db = createMockDb({ now: () => NOW });
+    const EUR = (amount) => ({ amount, currency: 'EUR' });
+    // As the booking handlers keep an order: the Amadeus order, priced per flight offer.
+    db.collection('bookings').set('ord_1', {
+      id: 'ord_1',
+      status: 'created',
+      order: {
+        flightOffers: [
+          { price: { currency: 'EUR', total: '300.00', grandTotal: '300.50' } },
+          { price: { currency: 'EUR', total: '100.00' } },
+        ],
+      },
+    });
+    // A `Booking` record states what is due.
+    db.collection('bookings').set('bkg_due', {
+      id: 'bkg_due',
+      payment: { total: EUR('900.00'), paid: EUR('400.00'), due: EUR('500.00') },
+    });
+    db.collection('bookings').set('bkg_cart', { id: 'bkg_cart', itineraryId: 'itn_9' });
+    db.collection('itineraries').set('itn_9', { id: 'itn_9', price: { total: EUR('75.25') } });
+    server.use(...createHandlers({ db, amount: EUR('42.00') }));
+    const payable = async (id) =>
+      (await data('POST', `/v1/bookings/${id}/payment-quote`, { method: 'upi' })).payable;
+    expect(await payable('ord_1')).toEqual(EUR('400.50'));
+    expect(await payable('bkg_due')).toEqual(EUR('500.00'));
+    expect(await payable('bkg_cart')).toEqual(EUR('75.25'));
+    // Not in the collection: the default amount, as without a db.
+    expect(await payable('bkg_unknown')).toEqual(EUR('42.00'));
+    // The intent is for what the booking owes; the card surcharge is 2 %.
+    const intent = await data(
+      'POST',
+      '/v1/bookings/ord_1/payments',
+      { method: 'card' },
+      { status: 201 }
+    );
+    expect(intent.amount).toEqual(EUR('408.51'));
+    // An explicit seed of this file still wins.
+    server.use(...createHandlers({ db, bookings: { ord_1: { amount: EUR('10.00') } } }));
+    expect(await payable('ord_1')).toEqual(EUR('10.00'));
   });
 });

@@ -46,9 +46,15 @@ async function localFetch(input, init) {
   return response;
 }
 
-/** A mock backend, a test context and a port attached to it with one real adapter. */
-function setup(adapter) {
-  server.use(...createHandlers());
+/** A booking charged in a currency PayPal takes (the mock offers the PayPal method for it). */
+const USD_BOOKING = { amount: { amount: '150.00', currency: 'USD' } };
+
+/**
+ * A mock backend (`backend`: its options), a test context and a port attached to it with one real
+ * adapter.
+ */
+function setup(adapter, backend = {}) {
+  server.use(...createHandlers(backend));
   const port = createPayments({
     gateways: [adapter],
     returnUrl: 'https://www.ota.com/checkout/return',
@@ -112,6 +118,9 @@ describe('stripeAdapter behind the payments port', () => {
       })),
       retrievePaymentIntent: vi.fn(async () => ({
         paymentIntent: { id: 'pi_gw_1', status: 'requires_payment_method' },
+      })),
+      handleNextAction: vi.fn(async () => ({
+        paymentIntent: { id: 'pi_gw_1', status: 'succeeded' },
       })),
     };
     return { stripe, elements, element };
@@ -202,6 +211,57 @@ describe('stripeAdapter behind the payments port', () => {
     expect(confirms).toHaveLength(1);
   });
 
+  it('hands the intent to mount and the client secret to handleAction, as the adapter expects', async () => {
+    const { t, port, stripe, intent, confirms } = await mounted();
+    // mount(container, { intent, … }): the Elements group is bound to the secret of that intent.
+    expect(stripe.elements).toHaveBeenCalledTimes(1);
+    expect(stripe.elements.mock.calls[0][0].clientSecret).toBe(intent.clientSecret);
+
+    // The backend asks for a challenge without repeating the secret in the action.
+    const challenged = await port.confirm(intent.id, { token: 'tok_ok' });
+    expect(challenged.status).toBe('requires_action');
+    expect(challenged.action).toMatchObject({ type: 'iframe' });
+    expect(JSON.stringify(challenged.action)).not.toContain(intent.clientSecret);
+    confirms.length = 0;
+
+    const done = await port.handleAction(challenged);
+    expect(done.status).toBe('succeeded');
+    // handleAction(action, host): Stripe drives its own challenge with the secret of the intent.
+    expect(stripe.handleNextAction).toHaveBeenCalledTimes(1);
+    expect(stripe.handleNextAction).toHaveBeenCalledWith({ clientSecret: intent.clientSecret });
+    expect(confirms).toEqual([{ gatewayPayload: { paymentIntentId: 'pi_gw_1' } }]);
+    // The secret was added for the adapter only: the action of the event is the backend's.
+    const [required] = t.emitted('payment:actionRequired');
+    expect(required.payload.action).toEqual(challenged.action);
+    expect(required.payload.action.params).not.toHaveProperty('clientSecret');
+  });
+
+  it('reads a redirect Stripe.js drove itself: the proof is posted for an intent nobody confirmed', async () => {
+    const { port, stripe, intent, confirms, types } = await mounted();
+    // stripe.confirmPayment left the page for the bank before the port could post the confirm.
+    expect(port.status()).toBe('requires_confirmation');
+    const back = (status) =>
+      `https://www.ota.com/checkout/return?payment_intent=pi_gw_1&payment_intent_client_secret=${intent.clientSecret}&redirect_status=${status}`;
+
+    // The bank declined, or the page was merely reloaded: Stripe holds no payment. The intent is
+    // handed back open, not failed.
+    const unpaid = await port.resumeAfterRedirect({ url: back('failed') });
+    expect(stripe.retrievePaymentIntent).toHaveBeenCalledWith(intent.clientSecret);
+    expect(unpaid.intent.status).toBe('requires_confirmation');
+    expect(unpaid.booking).toBeNull();
+    expect(confirms).toEqual([]);
+    expect(types()).not.toContain('payment:failed');
+
+    stripe.retrievePaymentIntent.mockResolvedValueOnce({
+      paymentIntent: { id: 'pi_gw_1', status: 'succeeded' },
+    });
+    const paid = await port.resumeAfterRedirect({ url: back('succeeded') });
+    expect(paid.intent).toMatchObject({ id: intent.id, status: 'succeeded' });
+    expect(confirms).toEqual([{ gatewayPayload: { paymentIntentId: 'pi_gw_1' } }]);
+    expect(stripe.confirmPayment).not.toHaveBeenCalled();
+    expect(types()).toContain('payment:succeeded');
+  });
+
   it('reports a cancelled gateway intent as a cancellation', async () => {
     const { port, stripe, intent, element, types } = await mounted();
     stripe.confirmPayment.mockResolvedValueOnce({
@@ -231,13 +291,22 @@ describe('paypalAdapter behind the payments port', () => {
 
   it('submits the approval of a button the host merely mounted through payments.confirm, once', async () => {
     const { paypal, callbacks } = fakePaypal();
-    const { port, confirms, types } = setup(paypalAdapter({ paypal }));
-    const intent = await port.createIntent(BOOKING, { method: 'card', gateway: 'paypal' });
+    const { port, confirms, types } = setup(paypalAdapter({ paypal }), USD_BOOKING);
+    // The PayPal method itself, as the backend lists it for a booking PayPal can charge.
+    const methods = await port.methods(BOOKING);
+    expect(methods.find((m) => m.type === 'paypal')).toMatchObject({
+      gateway: 'paypal',
+      available: true,
+    });
+    const intent = await port.createIntent(BOOKING, { method: 'paypal' });
+    expect(intent.method).toEqual({ type: 'paypal', gateway: 'paypal' });
     const element = await port.mount(intent, container);
 
     // The payer clicks the button and approves; nobody called payments.confirm.
     const orderId = await callbacks().createOrder({}, {});
-    expect(orderId).toBe(intent.clientSecret);
+    // mount got the intent: PayPal is answered with the order the backend created for it.
+    expect(intent.gatewayOrderId).toMatch(/^ORDER-/);
+    expect(orderId).toBe(intent.gatewayOrderId);
     await callbacks().onApprove({ orderID: orderId, payerID: 'PAYER-1' });
 
     expect(confirms).toEqual([{ gatewayPayload: { orderID: orderId, payerID: 'PAYER-1' } }]);
@@ -258,8 +327,8 @@ describe('paypalAdapter behind the payments port', () => {
 
   it('lets the pay pipeline collect the approval and post it exactly once', async () => {
     const { paypal, callbacks } = fakePaypal();
-    const { port, confirms } = setup(paypalAdapter({ paypal }));
-    const paying = port.pay(BOOKING, { method: 'card', gateway: 'paypal' }, { container });
+    const { port, confirms } = setup(paypalAdapter({ paypal }), USD_BOOKING);
+    const paying = port.pay(BOOKING, { method: 'paypal' }, { container });
     await until(() => paypal.Buttons.mock.calls.length === 1);
     // Let the pipeline reach the adapter's confirm() before the payer acts.
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -268,13 +337,15 @@ describe('paypalAdapter behind the payments port', () => {
 
     const result = await paying;
     expect(result.intent.status).toBe('succeeded');
+    expect(result.intent.method.type).toBe('paypal');
+    expect(orderId).toBe(result.intent.gatewayOrderId);
     expect(confirms).toEqual([{ gatewayPayload: { orderID: orderId, payerID: 'PAYER-2' } }]);
   });
 
   it('turns a popup the payer closed during pay into a cancelled payment', async () => {
     const { paypal, callbacks } = fakePaypal();
-    const { port, confirms, types } = setup(paypalAdapter({ paypal }));
-    const paying = port.pay(BOOKING, { method: 'card', gateway: 'paypal' }, { container });
+    const { port, confirms, types } = setup(paypalAdapter({ paypal }), USD_BOOKING);
+    const paying = port.pay(BOOKING, { method: 'paypal' }, { container });
     const outcome = rejection(paying);
     await until(() => paypal.Buttons.mock.calls.length === 1);
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -318,9 +389,11 @@ describe('razorpayAdapter behind the payments port', () => {
     await until(() => instances.length === 1);
     const { options } = instances[0];
     const intent = port.intent();
-    // The order comes from the intent as src/types.js types it; the amount is in exact paise.
+    // The order comes from the intent as src/types.js types it (`gatewayOrderId`); the amount is
+    // in exact paise.
     expect(options.key).toBe('rzp_test_1');
-    expect(options.order_id).toBe(intent.clientSecret);
+    expect(intent.gatewayOrderId).toBe(`order_${intent.id}`);
+    expect(options.order_id).toBe(intent.gatewayOrderId);
     expect(options.currency).toBe(intent.amount.currency);
     expect(options.amount).toBe(Math.round(Number(intent.amount.amount) * 100));
     expect(options.method).toMatchObject({ card: true, upi: false });

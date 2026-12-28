@@ -7,12 +7,26 @@
  * `processing`, then `succeeded` after two polls; net‑banking → one `redirect` action, then
  * `succeeded`; wallet → `processing`, then `succeeded`; token `tok_declined` → `402` declined; a
  * `gatewayPayload` settles whatever action is pending), cancel while not terminal, saved
- * instruments, receipt and refunds. Amounts are computed exactly, in minor units (percentage
- * surcharges and EMI instalments rounded half up). URLs are `baseUrl` + the path
- * of `createEndpoints().get(key)`; successes answer `{ data }` envelopes, failures RFC 9457
- * `application/problem+json` documents `{ type, title, status, detail, code, requestId }`. Dev / test
- * only: it never talks to a real gateway, keeps no module‑level mutable state (the state lives in
- * the closure of one `createHandlers()` call) and must never be imported by `src/index.js`.
+ * instruments, receipt and refunds. An intent on a gateway whose checkout opens on an order the
+ * backend created (`paypal`, `razorpay`) carries that order as `gatewayOrderId`; the built‑in
+ * PayPal method is available for a booking charged in a currency PayPal takes (not in INR, the
+ * default). Amounts are computed exactly, in minor units (percentage surcharges and EMI instalments
+ * rounded half up). What a booking owes is read from `db.collection('bookings')` when the booking
+ * handlers keep the booking there (read only), else it is `options.amount`.
+ * Stored value — the wallet balance, loyalty points, gift cards and vouchers — lives in the
+ * `wallet.balance`, `wallet.loyalty`, `wallet.giftCards` and `wallet.vouchers` collections of the
+ * mock db (`options.db`, else a private one), in the shapes of the wallet handlers that own them:
+ * a credit applied to a booking reserves nothing, and a payment that succeeds spends it there
+ * (promotional credit before cash; a movement is added to `wallet.transactions` /
+ * `wallet.loyaltyHistory`), so `GET /v1/me/wallet` shows it. A record that is missing is seeded
+ * from this file's options, else — with a shared db — from the wallet fixtures the wallet handlers
+ * seed, so both files find one state whichever is asked first; records already in the db are never
+ * replaced. URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer
+ * `{ data }` envelopes, failures RFC 9457 `application/problem+json` documents `{ type, title,
+ * status, detail, code, requestId }`. Dev / test only: it never talks to a real gateway, keeps no
+ * module‑level mutable state (bookings, intents and saved instruments live in the closure of one
+ * `createHandlers()` call, stored value in the db) and must never be imported by `src/index.js`.
+ * It must not write a collection of another handlers file other than the stored value named above.
  */
 
 import { http, HttpResponse, delay } from 'msw';
@@ -27,12 +41,19 @@ import {
   toMinor,
   fromMinor,
 } from '../../utils/money.js';
+import { createMockDb, isMockDb } from '../db.js';
 import methodsFixture from '../fixtures/payments/methods.json';
 import emiPlansFixture from '../fixtures/payments/emi-plans.json';
 import savedMethodsFixture from '../fixtures/payments/saved-methods.json';
 import actionsFixture from '../fixtures/payments/actions.json';
 import receiptFixture from '../fixtures/payments/receipt.json';
 import refundsFixture from '../fixtures/payments/refunds.json';
+import walletBalanceFixture from '../fixtures/wallet/balance.json';
+import walletTransactionsFixture from '../fixtures/wallet/transactions.json';
+import walletLoyaltyFixture from '../fixtures/wallet/loyalty.json';
+import walletLoyaltyHistoryFixture from '../fixtures/wallet/loyalty-history.json';
+import walletGiftCardsFixture from '../fixtures/wallet/gift-cards.json';
+import walletVouchersFixture from '../fixtures/wallet/vouchers.json';
 
 /** @typedef {import('../../types.js').Money} Money */
 /** @typedef {import('../../types.js').PaymentMethod} PaymentMethod */
@@ -51,17 +72,28 @@ import refundsFixture from '../fixtures/payments/refunds.json';
  * @property {Record<string, string|{ method?: string, path: string }>} [endpoints]  Endpoint
  *   overrides, as `config.endpoints` (so a host with custom paths mocks the same ones).
  * @property {number} [delayMs]  Artificial latency per response (default `0`: none).
- * @property {() => number} [now]  Clock in epoch ms (default `Date.now`).
- * @property {Money} [amount]  Amount owed by a booking that is not seeded (default `12500.00 INR`).
+ * @property {() => number} [now]  Clock in epoch ms (default: the clock of `db`, which is
+ *   `Date.now` for a private one).
+ * @property {import('../db.js').MockDb} [db]  Shared backend state (default: a private db): the
+ *   stored value is kept in its `wallet.*` collections and what a booking owes is read from its
+ *   `bookings` collection (see the file header).
+ * @property {Money} [amount]  Amount owed by a booking that is neither seeded nor in the `bookings`
+ *   collection of the db (default `12500.00 INR`).
  * @property {Record<string, { amount?: Money, status?: 'pending_payment'|'on_hold'|'paid'|'cancelled' }>} [bookings]
- *   Seeded bookings by id. Unknown ids are created on first use as `pending_payment`; the built‑in
- *   `bkg_missing` answers `404` and `bkg_paid` is already paid (`409` on payment routes).
- * @property {{ balance?: Money, points?: number, pointValue?: string }} [wallet]  Stored value of
- *   the customer (default `1500.00 INR`, `4000` points worth `0.25` each).
- * @property {Record<string, Money>} [giftCards]  Gift card code → value (default `GIFT500`).
- * @property {Record<string, Money>} [vouchers]  Voucher id → value (default `vch_100`).
+ *   Seeded bookings by id (an `amount` given here wins over the db). Unknown ids are created on
+ *   first use as `pending_payment`; the built‑in `bkg_missing` answers `404` and `bkg_paid` is
+ *   already paid (`409` on payment routes).
+ * @property {{ balance?: Money, points?: number, pointValue?: string }} [wallet]  Stored value
+ *   seeded while the db holds none: the cash balance and the points (default without a shared db:
+ *   `1500.00 INR` and `4000` points; with one: the wallet fixtures). `pointValue` is what one point
+ *   pays (default `0.25`; keep it in step with the wallet handlers' `pointValue`).
+ * @property {Record<string, Money>} [giftCards]  Gift card code → value, seeded while the db holds
+ *   no gift card (default without a shared db: `GIFT500`; with one: the wallet fixture).
+ * @property {Record<string, Money>} [vouchers]  Voucher id → value, seeded while the db holds no
+ *   voucher (default without a shared db: `vch_100`; with one: the wallet fixture).
  * @property {PaymentMethod[]} [methods]  Payment methods of the market (default: the fixture), so
- *   another catalogue (gateways, surcharges, availability) can be mocked.
+ *   another catalogue (gateways, surcharges, availability) can be mocked; it is served as given
+ *   (the currency rule of the built‑in PayPal method does not apply to it).
  * @property {SavedMethod[]} [savedMethods]  Saved instruments (default: the fixture).
  * @property {Record<string, Refund[]>} [refunds]  Refunds by booking id (default: the fixture under
  *   `bkg_refunded`).
@@ -82,6 +114,11 @@ const DEFAULT_GIFT_CARDS = Object.freeze({
 const DEFAULT_VOUCHERS = Object.freeze({
   vch_100: Object.freeze({ amount: '100.00', currency: 'INR' }),
 });
+/** Key of the one customer in the `wallet.*` collections (as the wallet handlers key them). */
+const ME = 'me';
+const VOUCHER_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+/** Currencies the built‑in PayPal method charges in (the default market, INR, is not one). */
+const PAYPAL_CURRENCIES = Object.freeze(['AUD', 'CAD', 'CHF', 'EUR', 'GBP', 'JPY', 'SGD', 'USD']);
 /** Conversion rates the quote applies when another charging currency is requested. */
 const FX_RATES = Object.freeze({ USD: '0.012', EUR: '0.011', AED: '0.044' });
 const QUOTE_TTL_MS = 15 * 60 * 1000;
@@ -135,6 +172,54 @@ function iso(ms) {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
+/** @param {unknown} v @returns {Money|undefined} a normalised `Money`, `undefined` when `v` is none */
+function toMoney(v) {
+  if (!isObject(v) || typeof v.currency !== 'string') return undefined;
+  if (typeof v.amount !== 'string' && typeof v.amount !== 'number') return undefined;
+  try {
+    return money(v.amount, v.currency);
+  } catch {
+    return undefined;
+  }
+}
+
+/** @param {unknown} v @returns {string} a code as the wallet handlers key it: no whitespace, upper case */
+function codeKey(v) {
+  return String(v).replace(/\s+/g, '').toUpperCase();
+}
+
+/**
+ * The order a gateway's checkout opens on, for the gateways that need one (PayPal Buttons answer
+ * `createOrder` with it, Razorpay Checkout takes it as `order_id`).
+ * @param {string} gateway
+ * @param {string} intentId
+ * @returns {string|undefined}
+ */
+function gatewayOrderIdOf(gateway, intentId) {
+  if (gateway === 'razorpay') return `order_${intentId}`;
+  if (gateway === 'paypal') return `ORDER-${intentId.replace(/[^A-Za-z0-9]/g, '').toUpperCase()}`;
+  return undefined;
+}
+
+/**
+ * The grand total of an Amadeus order, as the booking handlers store it (`record.order`): the sum
+ * over its flight offers, when they are all priced in one currency.
+ * @param {unknown} order
+ * @returns {Money|undefined}
+ */
+function orderTotal(order) {
+  const offers = isObject(order) && Array.isArray(order.flightOffers) ? order.flightOffers : [];
+  /** @type {Money|undefined} */
+  let total;
+  for (const offer of offers) {
+    const price = isObject(offer) && isObject(offer.price) ? offer.price : {};
+    const one = toMoney({ amount: price.grandTotal ?? price.total, currency: price.currency });
+    if (!one || (total && total.currency !== one.currency)) return undefined;
+    total = total ? add(total, one) : one;
+  }
+  return total;
+}
+
 /** @param {Money} m @returns {Money} zero in the currency of `m` */
 function zero(m) {
   return money('0', m.currency);
@@ -163,7 +248,8 @@ function percentOf(m, pct) {
 
 /**
  * Create the MSW handlers of one stateful, in‑memory payments backend. Effects: none until a
- * request is handled; then in‑memory state of this call only (and a timer when `delayMs` is set).
+ * request is handled; then in‑memory state of this call and the `wallet.*` stored‑value collections
+ * of the db (and a timer when `delayMs` is set).
  * @param {PaymentsMockOptions} [options]
  * @returns {import('msw').HttpHandler[]}
  */
@@ -172,33 +258,37 @@ export function createHandlers(options = {}) {
   const baseUrl = (str(o.baseUrl) || DEFAULT_BASE_URL).replace(/\/+$/, '');
   const endpoints = createEndpoints(isObject(o.endpoints) ? o.endpoints : undefined);
   const delayMs = typeof o.delayMs === 'number' && o.delayMs > 0 ? o.delayMs : 0;
-  const now = typeof o.now === 'function' ? o.now : () => Date.now();
+  /** With a db of its own the backend seeds its own stored value; a shared one is the wallet handlers'. */
+  const shared = isMockDb(o.db);
+  const db = isMockDb(o.db)
+    ? o.db
+    : createMockDb(typeof o.now === 'function' ? { now: o.now } : undefined);
+  const now = typeof o.now === 'function' ? o.now : () => db.now();
   const defaultAmount = isObject(o.amount)
     ? money(o.amount.amount, o.amount.currency)
     : money(DEFAULT_AMOUNT.amount, DEFAULT_AMOUNT.currency);
   const requireAuth = o.requireAuth !== false;
 
   // ── state of this backend ──
-  /** @type {Map<string, { id: string, amount: Money, status: string, credits: { type: PaymentMethodType, amount: Money, ref?: string }[], method: PaymentMethodType|null }>} */
+  /**
+   * `amount` is what the booking owes (`fixed`: seeded through the options, never re‑read from the db).
+   * @type {Map<string, { id: string, amount: Money, fixed: boolean, status: string, credits: { type: PaymentMethodType, amount: Money, ref?: string }[], method: PaymentMethodType|null }>}
+   */
   const bookings = new Map();
-  /** @type {Map<string, { intent: PaymentIntent, script: string[], saveMethod: boolean, failure?: { code: string, message: string } }>} */
+  /**
+   * `credits`: the stored value the intent was created with (spent when it succeeds).
+   * @type {Map<string, { intent: PaymentIntent, script: string[], saveMethod: boolean, credits: { type: PaymentMethodType, amount: Money, ref?: string }[], failure?: { code: string, message: string } }>}
+   */
   const intents = new Map();
   /** @type {Map<string, string>} Idempotency-Key → intent id */
   const intentByKey = new Map();
   const walletSeed = isObject(o.wallet) ? o.wallet : {};
-  const wallet = {
-    balance: isObject(walletSeed.balance)
-      ? money(walletSeed.balance.amount, walletSeed.balance.currency)
-      : money(DEFAULT_WALLET.balance.amount, DEFAULT_WALLET.balance.currency),
-    points: typeof walletSeed.points === 'number' ? walletSeed.points : DEFAULT_WALLET.points,
-    pointValue: str(walletSeed.pointValue) || DEFAULT_WALLET.pointValue,
-  };
-  /** @type {Record<string, Money>} */
-  const giftCards = copy(isObject(o.giftCards) ? o.giftCards : DEFAULT_GIFT_CARDS);
-  /** @type {Record<string, Money>} */
-  const vouchers = copy(isObject(o.vouchers) ? o.vouchers : DEFAULT_VOUCHERS);
+  /** What one loyalty point pays, as a plain decimal. */
+  const pointValue = str(walletSeed.pointValue) || DEFAULT_WALLET.pointValue;
+  /** The built‑in catalogue: its PayPal method follows the currency of the booking. */
+  const builtInMethods = !Array.isArray(o.methods);
   /** @type {PaymentMethod[]} */
-  const catalogue = copy(Array.isArray(o.methods) ? o.methods : methodsFixture);
+  const catalogue = copy(builtInMethods ? methodsFixture : o.methods);
   /** @type {SavedMethod[]} */
   let saved = copy(Array.isArray(o.savedMethods) ? o.savedMethods : savedMethodsFixture);
   /** @type {Record<string, Refund[]>} */
@@ -209,6 +299,7 @@ export function createHandlers(options = {}) {
   bookings.set('bkg_paid', {
     id: 'bkg_paid',
     amount: defaultAmount,
+    fixed: false,
     status: 'paid',
     credits: [],
     method: null,
@@ -218,10 +309,215 @@ export function createHandlers(options = {}) {
     bookings.set(id, {
       id,
       amount: isObject(s.amount) ? money(s.amount.amount, s.amount.currency) : defaultAmount,
+      fixed: isObject(s.amount),
       status: str(s.status) || 'pending_payment',
       credits: [],
       method: null,
     });
+  }
+
+  // ── stored value: the `wallet.*` collections of the db (owned by the wallet handlers) ──
+
+  /** @param {string} name @returns {Map<string, any>} the `wallet.<name>` collection */
+  function bag(name) {
+    return db.collection(`wallet.${name}`);
+  }
+
+  /** @param {unknown} at @returns {boolean} whether the timestamp `at` has passed */
+  function isPast(at) {
+    const ms = typeof at === 'string' ? Date.parse(at) : NaN;
+    return Number.isFinite(ms) && ms <= now();
+  }
+
+  /**
+   * Make sure the stored value is there: each record / collection is seeded only while the db
+   * holds none (so what the wallet handlers or a test put there is never replaced), from this
+   * file's options, else — with a shared db — from the fixtures the wallet handlers seed.
+   */
+  function seedStoredValue() {
+    if (!bag('balance').has(ME)) {
+      const own = toMoney(walletSeed.balance);
+      const cash = own || money(DEFAULT_WALLET.balance.amount, DEFAULT_WALLET.balance.currency);
+      bag('balance').set(
+        ME,
+        own || !shared ? { cash, promo: zero(cash), expiring: [] } : copy(walletBalanceFixture)
+      );
+    }
+    if (!bag('loyalty').has(ME)) {
+      const own = typeof walletSeed.points === 'number';
+      const points = own ? walletSeed.points : DEFAULT_WALLET.points;
+      const { currency } = toMoney(bag('balance').get(ME).cash) || DEFAULT_WALLET.balance;
+      bag('loyalty').set(
+        ME,
+        own || !shared
+          ? {
+              tier: 'Member',
+              points,
+              pointsValue: multiply(money(pointValue, currency), points),
+              benefits: [],
+            }
+          : copy(walletLoyaltyFixture)
+      );
+    }
+    if (bag('giftCards').size === 0) {
+      const own = isObject(o.giftCards) ? o.giftCards : shared ? null : DEFAULT_GIFT_CARDS;
+      const rows = own
+        ? Object.entries(own).map(([code, balance]) => ({ code, balance: toMoney(balance) }))
+        : copy(walletGiftCardsFixture);
+      for (const row of rows) if (row.balance) bag('giftCards').set(codeKey(row.code), row);
+    }
+    if (bag('vouchers').size === 0) {
+      const own = isObject(o.vouchers) ? o.vouchers : shared ? null : DEFAULT_VOUCHERS;
+      const rows = own
+        ? Object.entries(own).map(([id, value]) => ({
+            id,
+            code: id.toUpperCase(),
+            amount: toMoney(value),
+            remaining: toMoney(value),
+            expiresAt: iso(now() + VOUCHER_TTL_MS),
+            source: 'goodwill',
+          }))
+        : copy(walletVouchersFixture);
+      for (const row of rows) if (row.remaining) bag('vouchers').set(String(row.id), row);
+    }
+  }
+
+  /**
+   * What the wallet can pay towards an amount in `currency`: promotional credit and cash (nothing
+   * of a wallet kept in another currency).
+   * @param {string} currency
+   * @returns {{ promo: Money, cash: Money, total: Money }}
+   */
+  function walletFunds(currency) {
+    seedStoredValue();
+    const record = bag('balance').get(ME);
+    const part = (/** @type {string} */ bucket) => {
+      const held = toMoney(record[bucket]);
+      return held && held.currency === currency ? held : money('0', currency);
+    };
+    const promo = part('promo');
+    const cash = part('cash');
+    return { promo, cash, total: add(promo, cash) };
+  }
+
+  /** @returns {number} the loyalty points of the customer */
+  function pointsHeld() {
+    seedStoredValue();
+    const points = Number(bag('loyalty').get(ME).points);
+    return Number.isFinite(points) && points > 0 ? Math.floor(points) : 0;
+  }
+
+  /**
+   * Add a movement to a history of the wallet handlers (newest last, as they store it). A shared
+   * history that is still empty is seeded from their fixture first, as they would have.
+   * @param {'transactions'|'loyaltyHistory'} name
+   * @param {string} prefix  id prefix (`wtx`, `lty`)
+   * @param {Record<string, any>[]} seedRows  the fixture, newest first
+   * @param {Record<string, unknown>} movement
+   */
+  function addMovement(name, prefix, seedRows, movement) {
+    const history = bag(name);
+    if (shared && history.size === 0) {
+      for (const row of copy(seedRows).reverse()) {
+        row.id = str(row.id) || db.nextId(prefix);
+        history.set(row.id, row);
+      }
+    }
+    let id = db.nextId(prefix);
+    while (history.has(id)) id = db.nextId(prefix);
+    history.set(id, { id, ...movement, createdAt: iso(now()) });
+  }
+
+  /**
+   * Take promotional credit from the amounts that expire first.
+   * @param {unknown} expiring  `WalletBalance.expiring`
+   * @param {Money} spent
+   * @returns {{ amount: Money, at: string }[]}
+   */
+  function withoutExpiring(expiring, spent) {
+    const rows = (Array.isArray(expiring) ? expiring : [])
+      .filter((row) => isObject(row) && toMoney(row.amount))
+      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    let left = spent;
+    /** @type {{ amount: Money, at: string }[]} */
+    const kept = [];
+    for (const row of rows) {
+      const amount = /** @type {Money} */ (toMoney(row.amount));
+      if (amount.currency !== left.currency) {
+        kept.push(row);
+        continue;
+      }
+      const taken = least(amount, left);
+      left = subtract(left, taken);
+      if (compare(amount, taken) > 0) kept.push({ ...row, amount: subtract(amount, taken) });
+    }
+    return kept;
+  }
+
+  /**
+   * A payment succeeded: spend the stored value it was split to, in the collections of the wallet
+   * handlers (never more than is there).
+   * @param {{ type: PaymentMethodType, amount: Money, ref?: string }[]} credits
+   * @param {string} bookingId
+   */
+  function spend(credits, bookingId) {
+    if (credits.length === 0) return;
+    seedStoredValue();
+    for (const credit of credits) {
+      const amount = money(credit.amount.amount, credit.amount.currency);
+      if (credit.type === 'ota_wallet') {
+        const balance = bag('balance').get(ME);
+        let left = amount;
+        // Promotional credit expires, so it goes first.
+        for (const bucket of ['promo', 'cash']) {
+          const held = toMoney(balance[bucket]);
+          if (!held || held.currency !== left.currency) continue;
+          const taken = least(held, left);
+          if (isZero(taken)) continue;
+          balance[bucket] = subtract(held, taken);
+          left = subtract(left, taken);
+          if (bucket === 'promo') balance.expiring = withoutExpiring(balance.expiring, taken);
+          addMovement('transactions', 'wtx', walletTransactionsFixture, {
+            type: 'debit',
+            bucket,
+            amount: taken,
+            description: `Paid for booking ${bookingId}`,
+            source: 'booking',
+            bookingId,
+            balanceAfter: balance[bucket],
+          });
+        }
+      } else if (credit.type === 'loyalty_points') {
+        const loyalty = bag('loyalty').get(ME);
+        const perPoint = toMinor(money(pointValue, amount.currency));
+        // Whole points: what covers the amount, rounded up.
+        const needed = perPoint > 0n ? Number((toMinor(amount) + perPoint - 1n) / perPoint) : 0;
+        const points = Math.min(needed, pointsHeld());
+        if (points <= 0) continue;
+        loyalty.points = pointsHeld() - points;
+        const value = toMoney(loyalty.pointsValue) || amount;
+        loyalty.pointsValue = multiply(money(pointValue, value.currency), loyalty.points);
+        addMovement('loyaltyHistory', 'lty', walletLoyaltyHistoryFixture, {
+          type: 'redeem',
+          points,
+          description: `Redeemed on booking ${bookingId}`,
+          bookingId,
+          balanceAfter: loyalty.points,
+        });
+      } else if (credit.type === 'gift_card') {
+        const card = bag('giftCards').get(codeKey(credit.ref));
+        const held = card ? toMoney(card.balance) : undefined;
+        if (held && held.currency === amount.currency) {
+          card.balance = subtract(held, least(held, amount));
+        }
+      } else if (credit.type === 'voucher') {
+        const voucher = bag('vouchers').get(String(credit.ref));
+        const held = voucher ? toMoney(voucher.remaining) : undefined;
+        if (held && held.currency === amount.currency) {
+          voucher.remaining = subtract(held, least(held, amount));
+        }
+      }
+    }
   }
 
   // ── responses ──
@@ -307,6 +603,31 @@ export function createHandlers(options = {}) {
   // ── bookings ──
 
   /**
+   * What is still to pay on a booking the booking handlers keep in `db.collection('bookings')`
+   * (read only; the collection is never created here): the payment summary or the cart of a
+   * `Booking` record, the Amadeus order kept for it, or the cart it was made from.
+   * @param {string} id
+   * @returns {Money|undefined} `undefined` when the db holds no such booking, or no amount for it
+   */
+  function dueOf(id) {
+    if (!db.has('bookings')) return undefined;
+    const kept = db.collection('bookings').get(id);
+    if (!isObject(kept)) return undefined;
+    const payment = isObject(kept.payment) ? kept.payment : {};
+    const cart = isObject(kept.itinerary) ? kept.itinerary : {};
+    const made = str(kept.itineraryId) && db.has('itineraries') ? kept.itineraryId : undefined;
+    const stored = made ? db.collection('itineraries').get(made) : undefined;
+    const source = isObject(stored) && isObject(stored.itinerary) ? stored.itinerary : stored;
+    return (
+      toMoney(payment.due) ||
+      toMoney(payment.total) ||
+      toMoney(isObject(cart.price) ? cart.price.total : undefined) ||
+      orderTotal(kept.order) ||
+      toMoney(isObject(source) && isObject(source.price) ? source.price.total : undefined)
+    );
+  }
+
+  /**
    * @param {string} id
    * @param {{ payable?: boolean }} [rule]  `payable: true` rejects a booking that owes nothing.
    */
@@ -314,10 +635,20 @@ export function createHandlers(options = {}) {
     if (id === 'bkg_missing') throw new Reply(404, 'NOT_FOUND', `Booking ${id} was not found`);
     let booking = bookings.get(id);
     if (!booking) {
-      booking = { id, amount: defaultAmount, status: 'pending_payment', credits: [], method: null };
+      booking = {
+        id,
+        amount: defaultAmount,
+        fixed: false,
+        status: 'pending_payment',
+        credits: [],
+        method: null,
+      };
       bookings.set(id, booking);
     }
-    if (rule.payable && booking.status !== 'pending_payment' && booking.status !== 'on_hold') {
+    const open = booking.status === 'pending_payment' || booking.status === 'on_hold';
+    // What the booking handlers know of it comes first (a booking that is still to pay may change).
+    if (open && !booking.fixed) booking.amount = dueOf(id) || booking.amount;
+    if (rule.payable && !open) {
       throw new Reply(409, 'BOOKING_FAILED', `Booking ${id} is no longer payable`, {
         stage: 'confirm',
         recoverable: false,
@@ -333,8 +664,34 @@ export function createHandlers(options = {}) {
     return catalogue.find((m) => m.type === type);
   }
 
-  /** @param {unknown} type @returns {PaymentMethod} an available method, or a `Reply` */
-  function availableMethod(type) {
+  /**
+   * A catalogue entry as it applies to a booking: the built‑in PayPal method is available when the
+   * booking is charged in a currency PayPal takes, and says so when it is not.
+   * @param {PaymentMethod} entry
+   * @param {{ amount: Money }} booking
+   * @returns {PaymentMethod} a copy
+   */
+  function methodFor(entry, booking) {
+    /** @type {PaymentMethod} */
+    const method = copy(entry);
+    if (!builtInMethods || method.type !== 'paypal') return method;
+    const { currency } = booking.amount;
+    method.available = PAYPAL_CURRENCIES.includes(currency);
+    if (method.available) {
+      method.currency = currency;
+      delete method.unavailableReason;
+    } else {
+      method.unavailableReason = `PayPal is not available for bookings charged in ${currency}`;
+    }
+    return method;
+  }
+
+  /**
+   * @param {{ amount: Money }} booking
+   * @param {unknown} type
+   * @returns {PaymentMethod} an available method of the booking, or a `Reply`
+   */
+  function availableMethod(booking, type) {
     if (!str(type)) {
       throw new Reply(422, 'VALIDATION_FAILED', 'method is required', {
         errors: [
@@ -342,7 +699,8 @@ export function createHandlers(options = {}) {
         ],
       });
     }
-    const method = methodOf(type);
+    const entry = methodOf(type);
+    const method = entry ? methodFor(entry, booking) : undefined;
     if (!method || !method.available) {
       throw new Reply(
         422,
@@ -419,51 +777,60 @@ export function createHandlers(options = {}) {
     const makers = {};
     if (input.voucherId !== undefined && input.voucherId !== null) {
       makers.voucher = () => {
-        const value = vouchers[String(input.voucherId)];
-        if (!value || value.currency !== currency) {
+        const voucher = bag('vouchers').get(String(input.voucherId));
+        const value = voucher ? toMoney(voucher.remaining) : undefined;
+        if (!value || value.currency !== currency || isZero(value) || isPast(voucher.expiresAt)) {
           throw new Reply(
             422,
             'VOUCHER_NOT_APPLICABLE',
             `Voucher ${String(input.voucherId)} cannot be used on this booking`
           );
         }
-        return { amount: money(value.amount, value.currency), ref: String(input.voucherId) };
+        return { amount: value, ref: String(input.voucherId) };
       };
     }
     if (input.giftCardCode !== undefined && input.giftCardCode !== null) {
       makers.gift_card = () => {
-        const code = String(input.giftCardCode).trim().toUpperCase();
-        const value = giftCards[code];
-        if (!value || value.currency !== currency) {
+        const card = bag('giftCards').get(codeKey(input.giftCardCode));
+        const value = card ? toMoney(card.balance) : undefined;
+        // A card protected by a PIN is redeemed into the wallet first (this route takes no PIN).
+        if (
+          !value ||
+          value.currency !== currency ||
+          isZero(value) ||
+          isPast(card.expiresAt) ||
+          str(card.pin)
+        ) {
           throw new Reply(422, 'GIFT_CARD_INVALID', 'This gift card code is not valid');
         }
-        return { amount: money(value.amount, value.currency), ref: code };
+        return { amount: value, ref: String(card.code) };
       };
     }
     if (input.points !== undefined && input.points !== null) {
       makers.loyalty_points = () => {
-        const max = input.points === 'max';
-        const points = max ? wallet.points : Number(input.points);
+        const held = pointsHeld();
+        const points = input.points === 'max' ? held : Number(input.points);
         if (!Number.isInteger(points) || points <= 0) {
           throw new Reply(422, 'VALIDATION_FAILED', 'points must be a positive integer or "max"', {
             errors: [{ code: 'invalid', detail: 'invalid points', source: { pointer: '/points' } }],
           });
         }
-        if (points > wallet.points) {
+        if (points > held) {
           throw new Reply(422, 'INSUFFICIENT_BALANCE', 'Not enough loyalty points', {
             reason: 'insufficient_funds',
-            available: wallet.points,
+            available: held,
           });
         }
         return {
-          amount: multiply(money(wallet.pointValue, currency), points),
+          amount: multiply(money(pointValue, currency), points),
           ref: `${points} pts`,
         };
       };
     }
     if (input.wallet !== undefined && input.wallet !== null) {
       makers.ota_wallet = () => {
-        if (input.wallet === 'max') return { amount: wallet.balance };
+        const funds = walletFunds(currency).total;
+        if (input.wallet === 'max') return { amount: funds };
         // A positive plain decimal only: a negative "credit" would raise the payable.
         if (
           !isObject(input.wallet) ||
@@ -477,15 +844,16 @@ export function createHandlers(options = {}) {
           });
         }
         const wanted = money(input.wallet.amount, input.wallet.currency);
-        if (compare(wanted, wallet.balance) > 0) {
+        if (compare(wanted, funds) > 0) {
           throw new Reply(422, 'INSUFFICIENT_BALANCE', 'Wallet balance is too low', {
             reason: 'insufficient_funds',
-            available: wallet.balance,
+            available: funds,
           });
         }
         return { amount: wanted };
       };
     }
+    seedStoredValue();
     const types = CREDIT_ORDER.filter((type) => makers[type]);
     if (types.length === 0) {
       throw new Reply(422, 'VALIDATION_FAILED', 'No credit to apply', {
@@ -538,6 +906,8 @@ export function createHandlers(options = {}) {
     record.script = [];
     const booking = bookings.get(intent.bookingId);
     if (booking) booking.status = 'paid';
+    spend(record.credits, intent.bookingId);
+    record.credits = [];
     if (record.saveMethod && intent.method && intent.method.type === 'card') {
       saved = [
         ...saved,
@@ -697,14 +1067,14 @@ export function createHandlers(options = {}) {
       url('payments.methods'),
       handle(({ params }) => {
         const booking = bookingOf(String(params.id), { payable: true });
-        /** @type {PaymentMethod[]} */
-        const list = copy(catalogue);
+        const list = catalogue.map((entry) => methodFor(entry, booking));
         for (const method of list) {
           const mine = saved.filter((s) => s.type === method.type);
           if (method.supportsSave && mine.length > 0) method.saved = copy(mine);
           if (method.type === 'ota_wallet') {
-            method.options = { maxAmount: least(wallet.balance, booking.amount) };
-            if (isZero(wallet.balance)) {
+            const funds = walletFunds(booking.amount.currency).total;
+            method.options = { maxAmount: least(funds, booking.amount) };
+            if (isZero(funds)) {
               method.available = false;
               method.unavailableReason = 'Your wallet is empty';
             }
@@ -719,7 +1089,7 @@ export function createHandlers(options = {}) {
       handle(async ({ request, params }) => {
         const booking = bookingOf(String(params.id), { payable: true });
         const body = await bodyOf(request);
-        const method = availableMethod(body.method);
+        const method = availableMethod(booking, body.method);
         if (isObject(body.credits)) applyCredits(booking, body.credits);
         booking.method = method.type;
         return ok(quoteOf(booking, method.type, body.currency));
@@ -793,19 +1163,22 @@ export function createHandlers(options = {}) {
         const key = request.headers.get('idempotency-key');
         const replayed = key ? intentByKey.get(`${booking.id}|${key}`) : undefined;
         if (replayed && intents.has(replayed)) return ok(copy(intentOf(replayed).intent), 200);
-        const method = availableMethod(body.method);
+        const method = availableMethod(booking, body.method);
         booking.method = method.type;
         const quote = quoteOf(booking, method.type, body.currency);
         intentSeq += 1;
         const id = `pi_${String(intentSeq).padStart(4, '0')}`;
+        const gateway = str(body.gateway) || method.gateway;
+        const gatewayOrderId = gatewayOrderIdOf(gateway, id);
         /** @type {PaymentIntent} */
         const intent = {
           id,
           bookingId: booking.id,
           status: 'requires_confirmation',
           amount: quote.payable,
-          method: { type: method.type, gateway: str(body.gateway) || method.gateway },
+          method: { type: method.type, gateway },
           clientSecret: `cs_${id}`,
+          ...(gatewayOrderId ? { gatewayOrderId } : {}),
           splits: booking.credits.map((c) => ({
             type: c.type,
             amount: c.amount,
@@ -820,7 +1193,12 @@ export function createHandlers(options = {}) {
             String(body.savedMethodId);
         }
         if (str(body.returnUrl)) intent.returnUrl = String(body.returnUrl);
-        const record = { intent, script: [], saveMethod: body.saveMethod === true };
+        const record = {
+          intent,
+          script: [],
+          saveMethod: body.saveMethod === true,
+          credits: copy(booking.credits),
+        };
         intents.set(id, record);
         if (key) intentByKey.set(`${booking.id}|${key}`, id);
         // Nothing left to charge (credits cover the booking): settled at once.

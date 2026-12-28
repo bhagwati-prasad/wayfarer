@@ -378,6 +378,65 @@ describe('src/types.js', () => {
       type: 'object',
     });
   });
+
+  it('types the payments contract the port and the gateway adapters rely on', () => {
+    const typedefs = new Map(declaredTypedefs().map((t) => [t.name, t]));
+    const doc = documentedTypes();
+    const member = (source, type, name) => source.get(type)?.members.find((m) => m.name === name);
+    // Declared in the typedef and in the normative doc alike.
+    for (const source of [typedefs, doc]) {
+      // The order a gateway's checkout opens on (PayPal, Razorpay).
+      expect(member(source, 'PaymentIntent', 'gatewayOrderId')).toEqual({
+        name: 'gatewayOrderId',
+        optional: true,
+        type: 'string',
+      });
+      // The countdown the port keeps on `payment.action`.
+      expect(member(source, 'PaymentAction', 'remainingMs')).toEqual({
+        name: 'remainingMs',
+        optional: true,
+        type: 'number',
+      });
+      // What confirm / handleAction resolve with: a status and the proof, the error on a failure.
+      expect(source.get('GatewayResult').members).toEqual([
+        { name: 'status', optional: false, type: 'string' },
+        { name: 'payload', optional: true, type: '{error?:SdkError,[key:string]:unknown}' },
+      ]);
+      // mount receives the intent in its options; handleAction the action and the host (or null).
+      expect(member(source, 'GatewayAdapter', 'mount')).toEqual({
+        name: 'mount',
+        optional: true,
+        type: '(container:HTMLElement,opts:{intent:PaymentIntent,[key:string]:unknown})=>Promise<GatewayElement>',
+      });
+      expect(member(source, 'GatewayAdapter', 'confirm').type).toBe(
+        '(intent:PaymentIntent,el?:GatewayElement)=>Promise<GatewayResult>'
+      );
+      expect(member(source, 'GatewayAdapter', 'handleAction').type).toBe(
+        '(action:PaymentAction,host:HTMLElement|null)=>Promise<GatewayResult>'
+      );
+    }
+    // The helper shapes of 07-booking.md §2 (typedefs only).
+    expect(member(typedefs, 'PaymentResult', 'booking')).toEqual({
+      name: 'booking',
+      optional: false,
+      type: 'Booking|null',
+    });
+    const onPaid = member(typedefs, 'PaymentUiOptions', 'onPaid');
+    expect(onPaid).toEqual({
+      name: 'onPaid',
+      optional: true,
+      type: '(intent:PaymentIntent)=>Booking|null|undefined|Promise<Booking|null|undefined>',
+    });
+    expect(member(typedefs, 'PaymentUiOptions', 'onRedirect').type).toBe(
+      '(url:string,info?:{persisted:boolean})=>boolean|void'
+    );
+    expect(member(typedefs, 'PaymentsPort', 'waitForResult').type).toBe(
+      '(intentId?:string,options?:{timeoutMs?:number,intervalMs?:number},opts?:RequestOpts)=>Promise<PaymentIntent>'
+    );
+    expect(member(typedefs, 'PaymentsPort', 'resumeAfterRedirect').type).toBe(
+      "(options?:{url?:string,timeoutMs?:number,onPaid?:PaymentUiOptions['onPaid']},opts?:RequestOpts)=>Promise<(PaymentResult&{state?:object})|null>"
+    );
+  });
 });
 
 // ── declaration emit ─────────────────────────────────────────────────────────────────────────────
@@ -422,6 +481,15 @@ describe('npm run types (tsc -p tsconfig.types.json)', () => {
     expect(dts).toMatch(/types: TravelDocument\['type'\]\[\];/);
     expect(dts).toMatch(/quoteState: \(\) => PaymentQuote \| null;/);
     expect(dts).toMatch(/gatewayPayload\?: object;/);
+    // The payments contract: the gateway order of an intent, a result without a booking, the
+    // adapter result and the hooks of the pay pipeline.
+    expect(dts).toMatch(/gatewayOrderId\?: string;/);
+    expect(dts).toMatch(/remainingMs\?: number;/);
+    expect(dts).toMatch(/booking: Booking \| null;/);
+    expect(dts).toMatch(/^export type GatewayResult = \{/m);
+    expect(dts).toMatch(/error\?: SdkError;\s*\[key: string\]: unknown;/);
+    expect(dts).toMatch(/intervalMs\?: number;/);
+    expect(dts).toMatch(/onPaid\?: PaymentUiOptions\['onPaid'\];/);
     // Fields the Amadeus adapters set: the wall-clock flag on Segment, Layover and Booking, and a
     // payment method that may come without an amount.
     for (const name of ['Segment', 'Layover', 'Booking']) {

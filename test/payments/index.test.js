@@ -298,11 +298,16 @@ describe('createPayments — options and the detached port', () => {
       { storageKey: ' ' },
       { pollIntervalMs: 0 },
       { pollIntervalMs: '1000' },
+      { actionHtmlMode: 'iframe' },
+      { actionHtmlMode: null },
     ]) {
       expect(() => createPayments(bad), JSON.stringify(bad)).toThrow(ConfigError);
     }
     expect(() => createPayments()).not.toThrow();
     expect(() => createPayments(null)).not.toThrow();
+    for (const actionHtmlMode of ['data', 'sandbox', 'srcdoc']) {
+      expect(() => createPayments({ actionHtmlMode })).not.toThrow();
+    }
   });
 
   it('rejects every network function with ConfigError until it is attached', async () => {
@@ -745,6 +750,9 @@ describe('createIntent', () => {
     expect(calls[0].headers['idempotency-key']).toMatch(/^payment-intent-/);
     expect(types(t)).toEqual(['payment:intentCreated']);
     expect(t.emitted('payment:intentCreated')[0].payload.intent).toBe(intent);
+    // The round-trip state was saved, and the event says so.
+    expect(t.emitted('payment:intentCreated')[0].payload.persisted).toBe(true);
+    expect(t.emitted('payment:intentCreated')[0].payload).not.toHaveProperty('error');
 
     expect(t.storage.get('payment.intent.id')).toBe('pi_0001');
     const saved = t.storage.get('payment.returnState');
@@ -1608,6 +1616,11 @@ describe('redirect round trip', () => {
       expect(event.persisted, name).toBe(false);
       expect(event.error, name).toBeInstanceOf(StorageError);
       expect(event.error.message, name).toMatch(/could not be saved/);
+      expect(event.error.details, name).toMatchObject({ intentId: 'pi_0001' });
+      // A gateway that redirects by itself gives no second chance: the creation event says it too.
+      const created = t.emitted('payment:intentCreated')[0].payload;
+      expect(created.persisted, name).toBe(false);
+      expect(created.error, name).toBeInstanceOf(StorageError);
       expect(
         log.entries.filter((e) => e.level === 'warn').map((e) => e.message),
         name
@@ -2799,6 +2812,17 @@ describe('handleAction — other actions', () => {
     expect(frame.getAttribute('allow')).toBe('payment *; publickey-credentials-get *');
     expect(frame.className).toBe('wf-payment-action__frame');
     expect(host.innerHTML).toBe('');
+
+    // Markup no URL can carry as it is (a lone surrogate) is still shown, as a parser reads it.
+    const again = await port.createIntent('bkg_2002', { method: 'card' });
+    const broken = await port.confirm(again.id, { token: 'tok_ok' });
+    seen.length = 0;
+    await port.handleAction(
+      { ...broken, action: { type: 'iframe', html: '<p>a\uD83Db\uDE00c</p>' } },
+      { container: host }
+    );
+    const odd = new JSDOM(seen[0]).window.document.querySelector('iframe').getAttribute('src');
+    expect(decodeURIComponent(odd.slice(odd.indexOf(',') + 1))).toBe('<p>a\uFFFDb\uFFFDc</p>');
   });
 
   it('actionHtmlMode: sandbox keeps srcdoc without allow-same-origin, srcdoc is the explicit opt-in', async () => {

@@ -7,7 +7,10 @@
  * idempotent intents, gateway adapters (hosted elements, tokenisation, gateway confirm), customer
  * actions (3‑DS iframe, full‑page redirect, UPI collect / intent, OTP, polling), result polling, the
  * `pay` / `retry` pipelines, the redirect round trip (`payment.intent.id` + `payment.returnState` in
- * storage), saved instruments, receipt and refunds, and it emits the `payment:*` events. It must
+ * storage: ids, the intent, the picked offers and ancillaries — never a booking or traveler record,
+ * never a catalogue), saved instruments, receipt and refunds, and it emits the `payment:*` events.
+ * Challenge markup the backend sends (`action.html`) is never given the page's origin unless the
+ * host opts in (`actionHtmlMode`). It must
  * stay isolated: nothing under `src/modules` may import it and it imports nothing from there (the
  * booking step after a successful payment is the optional `onPaid` callback); it only uses
  * `src/errors`, `src/utils` and type references. Card numbers, CVCs and gateway tokens never enter
@@ -134,8 +137,9 @@ import { cardBrand as detectCardBrand, schemas, validate } from '../utils/valida
  */
 
 /**
- * UI hooks of `pay` / `retry` / `handleAction` (`PaymentUiOptions` plus the booking step).
- * @typedef {PaymentUiOptions & { onPaid?: OnPaid }} PaymentsUi
+ * UI hooks of `pay` / `retry` / `handleAction`: `container`, `onRedirect(url, { persisted })` and
+ * the booking step `onPaid`.
+ * @typedef {PaymentUiOptions} PaymentsUi
  */
 
 /**
@@ -1548,9 +1552,9 @@ export function createPayments(options = {}) {
 
   /**
    * Mount the gateway's hosted payment element for `intent.method.gateway` (`adapter.load()` first,
-   * once per adapter). The adapter gets `mountOptions` over the port's context (`clientSecret`,
-   * `amount`, `currency`, `returnUrl`, `locale`), plus `intent` and `payments`. Effects: dom ·
-   * gateway script load.
+   * once per adapter). The adapter gets `mount(container, opts)` with `mountOptions` over the
+   * port's context (`clientSecret`, `amount`, `currency`, `returnUrl`, `locale`), plus `intent`
+   * and `payments`. Effects: dom · gateway script load.
    * @param {PaymentIntent} [intent]  default: the current intent
    * @param {HTMLElement|string} container  host element (or a selector)
    * @param {{ style?: object, fields?: object }} [mountOptions]
@@ -1902,7 +1906,9 @@ export function createPayments(options = {}) {
   /**
    * Create the server‑side intent for the quoted amount (after credits). Idempotent per booking +
    * method (+ the amount last quoted for the booking, credits included): the same call returns the
-   * same intent, a changed amount is a new one. Effects: net
+   * same intent, a changed amount is a new one. The round‑trip state is saved for an intent that
+   * is still open; `payment:intentCreated` then says whether that worked (`persisted`, with the
+   * `StorageError` as `error` when it did not). Effects: net
    * `POST /bookings/{id}/payments` (with `Idempotency-Key`) · state `payment.intent`,
    * `payment.status` · storage `payment.intent.id`, `payment.returnState` · emit
    * `payment:intentCreated`.
@@ -2555,17 +2561,20 @@ export function createPayments(options = {}) {
 
   /**
    * Drive `intent.action`, then continue to `waitForResult`: `redirect` persists the state, emits
-   * `payment:redirecting` and navigates (resolving with the still pending intent; `onRedirect`
-   * returning `false` suppresses the navigation and polls instead); `iframe` / `native_sdk` go to
-   * the gateway adapter's `handleAction(action, container|null)` — its proof is handed to the
-   * backend, its failure rejects with the gateway's own `PaymentError`, and a customer who backed
-   * out cancels the intent (`payment:cancelled`) — or, for an iframe without such an adapter, are
-   * rendered into `container` (`action.url` as it is; `action.html` isolated from the page as
-   * `actionHtmlMode` says, a `data:` frame by default); `upi_collect` / `upi_intent` / `otp` /
-   * `poll` are watched by the SDK with
-   * a countdown from `action.expiresAt` (`payment.action.remainingMs`; a UPI intent is rendered
-   * into `container`, or its deep link opened). A step still open when the action expires rejects
-   * with `PaymentError{reason:'expired'}`. Effects: dom (iframe / QR) · nav · storage
+   * `payment:redirecting` (`{ intent, url, persisted }`, plus the `StorageError` as `error` when
+   * the state could not be saved) and navigates, resolving with the still pending intent;
+   * `onRedirect(url, { persisted })` returning `false` suppresses the navigation and polls
+   * instead — the host opened the page itself, or will not leave without a way back. `iframe` /
+   * `native_sdk` go to the gateway adapter's `handleAction(action, container|null)`, with the
+   * intent's client secret in `action.params.clientSecret` — its proof is handed to the backend,
+   * its failure rejects with the gateway's own `PaymentError`, and a customer who backed out
+   * cancels the intent (`payment:cancelled`) — or, for an iframe without such an adapter, are
+   * rendered into `container`: `action.url` (http(s)) as an ordinary frame, `action.html` isolated
+   * from the page as `actionHtmlMode` says (a `data:` frame by default). `upi_collect` /
+   * `upi_intent` / `otp` / `poll` are watched by the SDK with a countdown from `action.expiresAt`
+   * (`payment.action.remainingMs`; a UPI intent is rendered into `container`, or its deep link
+   * opened). A step still open when the action expires rejects with
+   * `PaymentError{reason:'expired'}`. Effects: dom (iframe / QR) · nav · storage
    * `payment.returnState` · state `payment.action` · timer · emit `payment:actionRequired`,
    * `payment:redirecting` and the outcome's event.
    * @param {PaymentIntent} [intent]  default: the current intent
@@ -2736,7 +2745,8 @@ export function createPayments(options = {}) {
    * instrument at all is given but `ui.container` is, the gateway's own checkout is mounted there
    * to collect one (and unmounted afterwards). Resolves
    * `{ intent, booking }`; after a full‑page redirect it resolves with the pending intent and
-   * `booking: null` (the page is leaving — continue with `resumeAfterRedirect`). Without an
+   * `booking: null` (the page is leaving — continue with `resumeAfterRedirect`; `ui.onRedirect`
+   * hears first whether the state for the way back was saved). Without an
    * `onPaid` callback `booking` is the store's current booking, or `null`. A pipeline that is
    * still running when `clear()` / `destroy()` is called stops at its next step with `AbortError`
    * (a proof the gateway already produced is still handed to the backend). Effects: union of the
@@ -2805,7 +2815,7 @@ export function createPayments(options = {}) {
         intent = await handleActionImpl(intent, u);
         // A full-page redirect is under way: the page is leaving, nothing more to wait for here.
         if (intent.status === 'requires_action') {
-          return { intent, booking: /** @type {any} */ (null) };
+          return { intent, booking: null };
         }
       }
       if (!TERMINAL.has(intent.status)) intent = await waitOn(at, intent.id, {}, undefined);
@@ -2816,7 +2826,7 @@ export function createPayments(options = {}) {
       throw e;
     }
     const booking = await bookingAfter(at, intent, u.onPaid);
-    return { intent, booking: /** @type {Booking} */ (booking) };
+    return { intent, booking };
   }
 
   /**
@@ -3032,7 +3042,7 @@ export function createPayments(options = {}) {
       // Never confirmed (the page was reloaded before the customer paid): no result is coming.
       // The checkout is handed back as it is; the intent id stays persisted for a later return.
       /** @type {PaymentResult & { state?: object }} */
-      const pending = { intent: final, booking: /** @type {any} */ (null) };
+      const pending = { intent: final, booking: null };
       if (restored) pending.state = restored;
       return pending;
     }
@@ -3045,7 +3055,7 @@ export function createPayments(options = {}) {
     ensureLive(at);
     const booking = await bookingAfter(at, final, resumeOptions.onPaid);
     /** @type {PaymentResult & { state?: object }} */
-    const out = { intent: final, booking: /** @type {Booking} */ (booking) };
+    const out = { intent: final, booking };
     if (restored) out.state = restored;
     return out;
   }
@@ -3493,13 +3503,18 @@ export function createPayments(options = {}) {
 
   /**
    * Call on page load: detects the persisted intent id (or one named by the return URL), restores
-   * the store snapshot saved before the redirect, fetches the intent, lets the gateway adapter
-   * read the return parameters and continues `waitForResult`. Resolves `null` — without any
-   * network call or guest session — when there is nothing to resume, and `{ intent, booking: null,
-   * state? }` at once for an intent that was never confirmed (the page was reloaded mid‑checkout:
-   * there is no result to wait for; its id stays persisted). Calls made while one is running
-   * share it, so the saved state is consumed exactly once. Effects: net `GET /payments/{id}` ×n ·
-   * state restore + `payment` · storage consume `payment.returnState` · timer · emit per outcome.
+   * what was saved of the store before the redirect (`payment`, the picked `offers`, the chosen
+   * `ancillaries`; the booking is fetched again by `onPaid`), fetches the intent, lets the gateway
+   * adapter read the return parameters and continues `waitForResult`. The adapter is asked for an
+   * intent that awaits an action and for one the backend never saw confirmed (a gateway that took
+   * the customer away itself): its proof is posted as `gatewayPayload`; a gateway that reports the
+   * awaited step as not completed rejects, while an unconfirmed intent it has no proof for stays
+   * open. Resolves `null` — without any network call or guest session — when there is nothing to
+   * resume, and `{ intent, booking: null, state? }` at once for an intent that is still
+   * unconfirmed (the page was reloaded mid‑checkout: there is no result to wait for; its id stays
+   * persisted). Calls made while one is running share it, so the saved state is consumed exactly
+   * once. Effects: net `GET /payments/{id}` ×n, possibly `POST /payments/{id}/confirm` · state
+   * restore + `payment` · storage consume `payment.returnState` · timer · emit per outcome.
    * @param {{ url?: string, timeoutMs?: number, onPaid?: OnPaid }} [resumeOptions]  `url`: the
    *   return URL (default: the current page)
    * @param {RequestOpts} [opts]
