@@ -1124,6 +1124,10 @@ export function toTravelers(travelers, contact, slots, options = {}) {
  * outside a partial list). Amadeus keeps this link on `travelerPricings[].associatedAdultId` of the
  * priced offer — never on `travelers[]`, which is why `toTravelers` does not send it — so this is what a
  * caller compares against the priced offer before booking. Infants that name no adult are left out.
+ * The ids are the ones `toTravelers` hands out for the same `slots`: `orders.js#toFlightOrderRequest`
+ * first re‑keys an itinerary's slots onto the traveler pricing ids, so for an order either pass slots
+ * that carry those wire ids or translate through the body it returns (`data.travelers[i].id` is the
+ * wire id of the i‑th traveler given).
  * @param {Traveler[]|null|undefined} travelers
  * @param {PassengerSlot[]} [slots]  The slots `toTravelers` is given, so both agree on the wire ids
  * @returns {Record<string, string>}
@@ -2105,7 +2109,8 @@ function catalogueService(selection, services) {
  * pricing / order carries exactly the selection — `baggage` → `chargeableCheckedBags { id, quantity }`,
  * `cabin_baggage` → `chargeableCabinBags { id, quantity }`, `seat` → `chargeableSeat { id, number }`
  * (`number` read from `detail` in the schema's spelling; a detail that holds no seat number is not
- * sent, and neither is an empty `serviceId`: a seat selection with neither emits nothing at all),
+ * sent, and neither is an empty `serviceId` or one that is no string or finite number: a seat
+ * selection with neither emits nothing at all),
  * `priority_boarding` / `airport_checkin` / `fast_track` (or any `SERVICE_NAME`) →
  * `otherServices[]`; kinds without an Amadeus field (meals, insurance, protections) are ignored. A
  * selection applies to the traveler named by `passengerId` (slot / traveler id, SDK‑scoped or not) or
@@ -2192,8 +2197,9 @@ export function toAdditionalServices(selectedAncillaries, rawOffer, options = {}
     if (soldOn.length) segmentIds = segmentIds.filter((id) => soldOn.includes(id));
 
     const units = Math.max(1, Math.trunc(num(selection.quantity) ?? 1));
-    // An empty id is no id: it is never sent as `id: ''`.
-    const serviceId = str(tail(selection.serviceId));
+    // An empty id is no id, and neither is a value that is not an id at all (an object, a boolean,
+    // `NaN`): it is never sent as `id: ''` or `id: '[object Object]'`.
+    const serviceId = str(tail(str(selection.serviceId)));
     for (const tp of targets) {
       for (const detail of fareDetails(tp)) {
         if (!segmentIds.includes(String(detail.segmentId))) continue;

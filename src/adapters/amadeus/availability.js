@@ -377,8 +377,9 @@ function travelersFromPassengers(passengers) {
 /**
  * `travelers[]` out of `PaxCounts` (adults first, lap infants last, ids `'1'..'N'`). A lap infant is
  * held by an `ADULT` traveler only — the rule of `search.js#toSearchRequest` (C‑6: one per adult), so a
- * party the search refuses is never accepted here: more infants than `adults` is an issue, however
- * many youth or seniors travel along.
+ * party the search refuses for its lap infants is never accepted here: more infants than `adults` is
+ * an issue, however many youth or seniors travel along. (The search's cap of nine seated travelers is
+ * not this API's: its only bound is eighteen travelers.)
  */
 function travelersFromCounts(passengers, issues) {
   const p = isObject(passengers) ? passengers : {};

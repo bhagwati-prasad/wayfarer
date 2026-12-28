@@ -1724,7 +1724,10 @@ function wireSlots(itinerarySlots, flightOffers) {
  *   lead traveler carries the booking contact and the emergency contact. Amadeus‑shaped travelers are
  *   sent as given. SDK travelers never carry `associatedAdultId` on the wire (the `Traveler` definition
  *   has none): a lap infant's adult is the one `travelerPricings[].associatedAdultId` of the priced
- *   offer names.
+ *   offer names. `Traveler.associatedAdultId` moves nobody here — travelers take the priced ids by
+ *   slot, type and order — so a caller that lets the customer choose the adult places that adult in
+ *   the slot the priced offer pairs with the infant (`pricing.js#toAssociatedAdultIds` gives the SDK
+ *   pairing to compare).
  * - `contacts` ← `toContact(contact, 'standard')` addressed to the lead traveler, plus
  *   `toContact(contact, 'invoice')` when `contact.gst` is set (C‑26).
  * - `remarks.general` ← `options.metadata` as `META <KEY> <value>` lines and the GST number as an

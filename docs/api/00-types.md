@@ -83,7 +83,8 @@ interface Offer {
 interface HoldPolicy { allowed: boolean; freeUntil?: DateTime; options: HoldOption[]; note?: string }
 interface SliceOffer extends Offer { sliceIndex: number; combinableWith?: string[] }
 interface Slice { id: string; origin: Place; destination: Place; departureAt: DateTime; arrivalAt: DateTime;
-  durationMinutes: number; stops: number; segments: Segment[]; layovers: Layover[]; fareBrand?: string; dayChange: number }
+  durationMinutes: number;         // 0 = unknown: never a wall-clock guess across time zones (same on Segment)
+  stops: number; segments: Segment[]; layovers: Layover[]; fareBrand?: string; dayChange: number }
 interface Segment { id: string; marketingCarrier: Airline; operatingCarrier: Airline; flightNumber: string;
   aircraft?: Aircraft; origin: Place; destination: Place; departureAt: DateTime; arrivalAt: DateTime;
   durationMinutes: number; cabin: CabinClass; bookingClass?: string; fareBasis?: string;
@@ -198,8 +199,9 @@ interface Booking { id: string; reference: string; type: 'flight'|'price_lock'; 
   localTimeOnly?: boolean }        // office-level timestamps (createdAt, holdExpiresAt, payment.dueBy) carry no UTC offset (office time zone unknown)
 interface BookingFailure { code: string; message: string; recoverable: boolean; suggestedAction: 'retry_payment'|'search_again'|'contact_support'|'wait' }
 interface PaymentSummary { total: Money; paid: Money; due: Money; dueBy?: DateTime;
-  methods: { type: string; last4?: string; amount?: Money }[] }   // amount absent when the provider records no amount per method
-interface Document { type: 'eticket'|'invoice'|'gst_invoice'|'receipt'|'insurance_policy'|'visa_letter'|string; label: string; url?: string; available: boolean }
+  methods: { type: string; last4?: string; brand?: string; amount?: Money }[] }   // brand = card scheme (lower-cased); amount absent when the provider records no amount per method
+interface Document { type: 'eticket'|'invoice'|'gst_invoice'|'receipt'|'insurance_policy'|'visa_letter'|string; label: string; url?: string; available: boolean;
+  passengerId?: string; number?: string }   // ticket documents: the traveler and the document number
 interface HoldOption { id: string; label: string; fee: Money; holdUntil: DateTime; refundableFee: boolean; onExpiry: 'drop'|'charge'|'convert_to_paid'|'queue';
   ticketingAgreement?: { option: 'confirm'|'delay_to_queue'|'delay_to_cancel'; delayDays?: number } }   // provider-side agreement behind the option
 interface PriceLockOption { id: string; durationHours: number; fee: Money; capAmount?: Money; terms: string }

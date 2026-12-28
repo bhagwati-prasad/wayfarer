@@ -1,3 +1,9 @@
+// Tests for src/adapters/amadeus/availability.js (docs/BACKEND-MAPPING.md §2.3 `offers.availability`,
+// §3.15): the availability request built from an offer or from search params (validated against the
+// GetFlightAvailabilitiesQuery definition of the Amadeus spec), the tolerant readers, flight matching,
+// the verdict for one offer, the static fallback and the unpriced slice offers. Pure functions over
+// the JSON fixtures: no network, no DOM, no clock, no timers; inputs are frozen or compared with a
+// snapshot, so a test never depends on an adapter mutating what it is given.
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';

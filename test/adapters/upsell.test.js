@@ -1,3 +1,9 @@
+// Tests for src/adapters/amadeus/upsell.js (docs/BACKEND-MAPPING.md §2.3 `offers.brandedFares`, §3.9,
+// C-3, C-5, C-20): the upsell request (validated against FlightOfferUpsellIn of the Amadeus spec),
+// fare families with their tier, price delta, features and base offer, the id scoping of upsold
+// offers, the agreement between `offers[i].fareFamily` and `families[i]`, and the 39397 "no upsell"
+// answer. Pure functions over the JSON fixtures: no network, no DOM, no clock, no timers; inputs are
+// deep-frozen or copied, so a test never relies on the adapter changing what it is given.
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1327,6 +1333,10 @@ describe('fromUpsell id scoping across fan-out slices and odd answers', SLOW, ()
   it('makes every upsold offer say about its own fare family what its family says', () => {
     /** What an offer and its family must never disagree on. */
     const verdict = (f) => ({
+      code: f.code,
+      name: f.name,
+      offerId: f.offerId,
+      brandedFareBySegment: f.brandedFareBySegment,
       tier: f.tier,
       priceDelta: f.priceDelta,
       isCurrent: f.isCurrent,
@@ -1389,6 +1399,34 @@ describe('fromUpsell id scoping across fan-out slices and odd answers', SLOW, ()
       '7182.00',
       '16758.00',
     ]);
+
+    // A fare mixing two brands is one family under one code and one name on both sides: the offer
+    // does not go by the label of its first segment while the family names both brands.
+    const mixed = copy(upsellFx);
+    for (const tp of mixed.data[1].travelerPricings) {
+      tp.fareDetailsBySegment[1].brandedFare = 'ECOFLEX';
+      tp.fareDetailsBySegment[1].brandedFareLabel = 'ECO FLEX';
+    }
+    // … and two brand codes sold under one label are named once.
+    for (const tp of mixed.data[2].travelerPricings) {
+      tp.fareDetailsBySegment[1].brandedFare = 'ECOFLEX2';
+    }
+    const blended = fromUpsell(mixed, { baseOffers: [BASE], ctx: CTX });
+    agree(blended);
+    expect(blended.offers.map((o) => [o.fareFamily.code, o.fareFamily.name])).toEqual([
+      ['ECOVALUE', 'ECO VALUE'],
+      ['ECOCLASSIC+ECOFLEX', 'ECO CLASSIC + ECO FLEX'],
+      ['ECOFLEX+ECOFLEX2', 'ECO FLEX'],
+    ]);
+    expect(blended.families.map((f) => f.name)).toEqual([
+      'ECO VALUE',
+      'ECO CLASSIC + ECO FLEX',
+      'ECO FLEX',
+    ]);
+    // The same wire offer converted on its own carries that very name.
+    expect(
+      fromFlightOffer(mixed.data[1], { ...CTX, dictionaries: upsellFx.dictionaries }).fareFamily
+    ).toMatchObject({ code: 'ECOCLASSIC+ECOFLEX', name: 'ECO CLASSIC + ECO FLEX' });
 
     // Unbranded content: the offer has no fare family of its own to contradict the family's.
     const unbranded = copy(upsellFx);

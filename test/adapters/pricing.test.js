@@ -1,3 +1,10 @@
+// Tests for src/adapters/amadeus/pricing.js (docs/BACKEND-MAPPING.md §2.3 `offers.reprice` /
+// `offers.combine`, §2.4, §3.5 – 3.7, §3.10, §3.11, C-3, C-21 … C-26): the pricing request and its
+// renumbering map, travelers / contacts / documents on the wire (validated against the Amadeus
+// Traveler and pricing definitions), the priced response with its change diff, booking requirements,
+// the ancillary catalogue, `toAdditionalServices` and `combineOffers`. Pure functions over the JSON
+// fixtures: no network, no DOM, no clock, no timers; money is compared as decimal strings, never as
+// floats, and inputs are snapshotted so a mutation shows.
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2266,6 +2273,8 @@ describe('toAdditionalServices — what the wire can carry', () => {
     // An empty id is no id for a bag either: it is not sent as `id: ''`.
     const blank = toAdditionalServices([bag({ serviceId: '' }), bag({ serviceId: ' ' })], PRICED);
     expect(firstOf(blank, '1')).toEqual({ chargeableCheckedBags: { quantity: 2 } });
+    const noId = toAdditionalServices([bag({ serviceId: {} }), bag({ serviceId: NaN })], PRICED);
+    expect(firstOf(noId, '1')).toEqual({ chargeableCheckedBags: { quantity: 2 } });
     // Checked and cabin bags live side by side.
     const both = toAdditionalServices(
       [bag({ serviceId: '1' }), bag({ serviceId: '4', type: 'cabin_baggage' })],
@@ -2313,6 +2322,11 @@ describe('toAdditionalServices — what the wire can carry', () => {
       }
       // A numeric id is an id.
       expect(seatOf('window', { serviceId: 0 })).toEqual({ chargeableSeat: { id: '0' } });
+      // What is no id at all is not turned into one (`'[object Object]'`, `'true'`, `'NaN'`).
+      for (const serviceId of [{}, [], ['st_1'], true, false, NaN, Infinity, () => 'st_1']) {
+        expect(seatOf('window', { serviceId })).toBeUndefined();
+        expect(seatOf('12a', { serviceId })).toEqual({ chargeableSeat: { number: '12A' } });
+      }
       const out = toAdditionalServices(
         [seat({ passengerId: '2', detail: 'Seat 33d', serviceId: 'st_9' })],
         PRICED

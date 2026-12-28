@@ -1,3 +1,10 @@
+// Tests for src/adapters/amadeus/search.js (docs/BACKEND-MAPPING.md §2.2, §3.1 – 3.8, C-1, C-6,
+// C-8 … C-19): the search request builders (POST body validated against GetFlightOffersQuery, the GET
+// fast path, flexible dates, nearby alternatives, `searchRequestIssues`) and the converters from
+// `FlightOffer`s to sessions, offers, slices, segments, prices, baggage, fare rules and the date grid,
+// plus the fan-out merge and the signature matcher. Pure functions over the JSON fixtures: no
+// network, no DOM, no clock, no timers; the travel year is read from the fixtures, never pinned, and
+// durations are never expected from the wall clocks of two airports.
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2210,6 +2217,7 @@ describe('fromFlightOffer', () => {
     ];
     const { fareFamily } = fromFlightOffer(raw, { sessionId: 's1' });
     expect(fareFamily.code).toBe('ECOVALUE+ECOFLEX');
+    // Both brands still carry the label 'ECO VALUE' here: one label is one name.
     expect(fareFamily.name).toBe('ECO VALUE');
     expect(fareFamily.brandedFareBySegment).toEqual({ 's1:2:2': 'ECOVALUE', 's1:2:11': 'ECOFLEX' });
     expect(fareFamily.features.map((f) => [f.code, f.included])).toEqual([
@@ -2221,6 +2229,48 @@ describe('fromFlightOffer', () => {
       ['LOUNGE:LOUNGE ACCESS', true],
     ]);
     expect(first.amenities).toHaveLength(5);
+  });
+
+  it('names a mixed fare after every brand it is made of, as its upsell family is named', () => {
+    const mixedOf = (edit) => {
+      const raw = JSON.parse(snapshot(rawById(roundtripFx, '2')));
+      for (const tp of raw.travelerPricings) edit(tp.fareDetailsBySegment);
+      return fromFlightOffer(raw, { sessionId: 's1' }).fareFamily;
+    };
+    // The fixture as it is: one brand, its label.
+    expect(mixedOf(() => {})).toMatchObject({ code: 'ECOVALUE', name: 'ECO VALUE' });
+    // Two brands, two labels: the name says both, in segment order (never just the first one).
+    expect(
+      mixedOf(([, second]) => {
+        second.brandedFare = 'ECOFLEX';
+        second.brandedFareLabel = 'ECO FLEX';
+      })
+    ).toMatchObject({ code: 'ECOVALUE+ECOFLEX', name: 'ECO VALUE + ECO FLEX' });
+    // A brand without a label is named by its code, next to the labelled one.
+    expect(
+      mixedOf(([, second]) => {
+        second.brandedFare = 'ECOFLEX';
+        delete second.brandedFareLabel;
+      })
+    ).toMatchObject({ code: 'ECOVALUE+ECOFLEX', name: 'ECO VALUE + ECOFLEX' });
+    expect(
+      mixedOf(([first, second]) => {
+        delete first.brandedFareLabel;
+        second.brandedFare = 'ECOFLEX';
+        second.brandedFareLabel = 'ECO FLEX';
+      })
+    ).toMatchObject({ code: 'ECOVALUE+ECOFLEX', name: 'ECOVALUE + ECO FLEX' });
+    // No label at all: the codes, and a single brand keeps the label of whichever segment has one.
+    expect(
+      mixedOf((details) => {
+        for (const d of details) delete d.brandedFareLabel;
+      })
+    ).toMatchObject({ code: 'ECOVALUE', name: 'ECOVALUE' });
+    expect(
+      mixedOf(([first]) => {
+        delete first.brandedFareLabel;
+      })
+    ).toMatchObject({ code: 'ECOVALUE', name: 'ECO VALUE' });
   });
 
   it('degrades gracefully on malformed offers', () => {

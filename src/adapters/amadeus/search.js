@@ -1976,8 +1976,10 @@ function seatedPax(params) {
 
 /**
  * `FareFamily` of the offer itself from the branded‑fare fields of the first ADULT (§3.2, §3.9):
- * `code` = the distinct `brandedFare` codes joined by `'+'`, `name` ← `brandedFareLabel` (else the
- * code), `features` = the union over segments of `amenities[]` (`{ code, label: description, included:
+ * `code` = the distinct `brandedFare` codes joined by `'+'`, `name` ← the `brandedFareLabel` of each
+ * of those brands (else its code), distinct ones joined by `' + '` — one label for one brand, and a
+ * mixed fare names every brand it is made of, exactly as `upsell.js` names the family of the same
+ * offer —, `features` = the union over segments of `amenities[]` (`{ code, label: description, included:
  * isChargeable ? 'fee' : true, detail: amenityType, type }`, keyed by the amenity code, else
  * `amenityType:description`; chargeable on any segment ⇒ `'fee'`), `brandedFareBySegment` keyed by
  * SDK segment id, `isCurrent: true`, a zero `priceDelta` and `tier: 0` (the rank among its siblings
@@ -1988,13 +1990,16 @@ function offerFareFamily(tp0, offerId, currency) {
   const details = objects(readEither(tp0, 'fareDetailsBySegment', 'fareDetailBySegment'));
   const codes = uniq(details.map((d) => str(d.brandedFare)).filter((b) => b !== undefined));
   if (!codes.length) return undefined;
-  const label = details.map((d) => str(d.brandedFareLabel)).find((l) => l !== undefined);
+  /** Label of each brand: the first one a segment of that brand carries. @type {Map<string, string>} */
+  const labels = new Map();
   /** @type {Map<string, import('../../types.js').FareFamily['features'][number]>} */
   const features = new Map();
   /** @type {Record<string, string>} */
   const bySegment = {};
   for (const d of details) {
     const brand = str(d.brandedFare);
+    const label = str(d.brandedFareLabel);
+    if (brand && label && !labels.has(brand)) labels.set(brand, label);
     if (brand && d.segmentId !== undefined && d.segmentId !== null) {
       bySegment[scopeId(offerId, d.segmentId)] = brand;
     }
@@ -2021,7 +2026,7 @@ function offerFareFamily(tp0, offerId, currency) {
   }
   return {
     code: codes.join('+'),
-    name: label ?? codes.join('+'),
+    name: uniq(codes.map((brand) => labels.get(brand) ?? brand)).join(' + '),
     tier: 0,
     offerId,
     priceDelta: zero(currency),

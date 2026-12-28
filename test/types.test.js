@@ -318,14 +318,33 @@ describe('src/types.js', () => {
     expect(typedefs.get('Trip').type).toMatch(/^Booking&\{/);
     expect(typedefs.get('Trip').type).not.toContain('localTimeOnly');
 
-    // Amadeus records no amount per form of payment: the amount of a method is optional.
-    const methods = '{type:string,last4?:string,amount?:Money}[]';
+    // Amadeus records no amount per form of payment: the amount of a method is optional. A card
+    // method also says its scheme (BACKEND-MAPPING §3.12 / §3.17).
+    const methods = '{type:string,last4?:string,brand?:string,amount?:Money}[]';
     expect(typedefs.get('PaymentSummary').members.find((m) => m.name === 'methods')).toEqual({
       name: 'methods',
       optional: false,
       type: methods,
     });
     expect(doc.get('PaymentSummary').members.find((m) => m.name === 'methods').type).toBe(methods);
+
+    // A ticket document of a booking names its traveler and its number (BACKEND-MAPPING §3.12).
+    for (const members of [typedefs.get('Document').members, doc.get('Document').members]) {
+      expect(members.map((m) => [m.name, m.optional, m.type])).toEqual([
+        ['type', false, expect.stringContaining("'eticket'|")],
+        ['label', false, 'string'],
+        ['url', true, 'string'],
+        ['available', false, 'boolean'],
+        ['passengerId', true, 'string'],
+        ['number', true, 'string'],
+      ]);
+    }
+
+    // A duration of 0 means "unknown" (C-1): both sources say so where the field is declared.
+    expect(typesSource.match(/durationMinutes .*`0` = unknown/g)).toHaveLength(2);
+    expect(docSource).toMatch(
+      /durationMinutes: number;\s*\/\/ 0 = unknown[^\n]*\(same on Segment\)/
+    );
 
     // FareFamily.features[].type is the SDK amenity kind; the provider amenity type is `detail`.
     const features = typedefs.get('FareFamily').members.find((m) => m.name === 'features');
@@ -411,8 +430,12 @@ describe('npm run types (tsc -p tsconfig.types.json)', () => {
       expect(body[0], name).toMatch(/^\s*localTimeOnly\?: boolean;/m);
     }
     expect(dts).toMatch(
-      /methods: \{\s*type: string;\s*last4\?: string;\s*amount\?: Money;\s*\}\[\];/
+      /methods: \{\s*type: string;\s*last4\?: string;\s*brand\?: string;\s*amount\?: Money;\s*\}\[\];/
     );
+    const ticketDocument = /^export type Document = \{[\s\S]*?^\};/m.exec(dts);
+    expect(ticketDocument).not.toBeNull();
+    expect(ticketDocument[0]).toMatch(/^\s*passengerId\?: string;/m);
+    expect(ticketDocument[0]).toMatch(/^\s*number\?: string;/m);
     // The two aliases into sibling scripts point at members those scripts export.
     expect(dts).toMatch(
       /^export type SdkError = import\(['"]\.\/errors\/index\.js['"]\)\.SdkError;/m

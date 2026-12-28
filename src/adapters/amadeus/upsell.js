@@ -513,9 +513,10 @@ function unwrapEnvelope(envelope) {
 
 /**
  * Brand identity of a raw offer from the first ADULT's fare details (§3.9): the distinct `brandedFare`
- * codes joined by `'+'` and their `brandedFareLabel`s (else the code) joined by `' + '`. Content
- * without brands (NDC / LTC / EAC / PYTON) falls back to the distinct fare basis codes so the fares
- * stay distinguishable.
+ * codes joined by `'+'` and their `brandedFareLabel`s (else the code), distinct ones joined by
+ * `' + '` — the rule of `search.js#fromFlightOffer`, so an offer and its family carry one name.
+ * Content without brands (NDC / LTC / EAC / PYTON) falls back to the distinct fare basis codes so the
+ * fares stay distinguishable.
  * @returns {{ code: string, name: string }}
  */
 function brandOf(raw) {
@@ -529,7 +530,10 @@ function brandOf(raw) {
       const label = str(d.brandedFareLabel);
       if (code && label && !labels.has(code)) labels.set(code, label);
     }
-    return { code: codes.join('+'), name: codes.map((c) => labels.get(c) ?? c).join(' + ') };
+    return {
+      code: codes.join('+'),
+      name: uniq(codes.map((c) => labels.get(c) ?? c)).join(' + '),
+    };
   }
   const fallback = uniq(details.map((d) => str(d.fareBasis)).filter((c) => c !== undefined)).join(
     '+'
@@ -735,9 +739,10 @@ function conversionIds(data) {
  *
  * - a full `Offer` through `search.js#fromFlightOffer(fo, { ...ctx, dictionaries, sessionId: scope })`
  *   (untouched `FlightOffer` on `raw`, `isUpsell` ← `isUpsellOffer`, `sliceIndex` copied from a
- *   per‑slice base; its own `fareFamily`, when the content is branded, takes `tier`, `priceDelta`,
- *   `isCurrent` and `sliceIndex` from the family below, so `offers[i].fareFamily` never contradicts
- *   `families[i]`). Upsell ids restart at `'1'` and would collide
+ *   per‑slice base; its own `fareFamily`, when the content is branded, takes `code`, `name`, `tier`,
+ *   `priceDelta`, `isCurrent` and `sliceIndex` from the family below, so `offers[i].fareFamily` never
+ *   contradicts `families[i]` — only its `features` stay the offer's own, read from the amenities
+ *   without the synthetic `CHECKED_BAGS` entry). Upsell ids restart at `'1'` and would collide
  *   with the search offers of the same session, so they are scoped one level deeper: `scope` =
  *   `options.scope`, else `scopeId(ctx.sessionId, 'u' + <base offer ids joined by '+'>)` with every
  *   base id taken relative to the session (base `s1:2` ⇒ `s1:u2:1`, `s1:u2:2`…; a base of another
@@ -863,10 +868,13 @@ export function fromUpsell(envelope, options = {}) {
       };
       if (base?.sliceIndex !== undefined) family.sliceIndex = base.sliceIndex;
       // `fromFlightOffer` describes an offer on its own (tier 0, zero delta, `isCurrent: true`); as
-      // an upsell it has a rank, a delta and a base: its own view must say what its family says.
+      // an upsell it has a rank, a delta and a base: its own view must say what its family says —
+      // under the family's code and name, so the two are one brand to whoever reads either.
       if (isObject(offer.fareFamily)) {
         offer.fareFamily = {
           ...offer.fareFamily,
+          code: family.code,
+          name: family.name,
           tier,
           priceDelta: { ...family.priceDelta },
           isCurrent: family.isCurrent,

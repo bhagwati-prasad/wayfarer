@@ -1,3 +1,9 @@
+// Tests for src/adapters/amadeus/orders.js (docs/BACKEND-MAPPING.md §2.7, §2.9, §3.10, §3.12, §3.13,
+// C-26 … C-33): the Create Orders, PATCH and issuance bodies (validated against the FlightOrder
+// definitions of the Amadeus specs), and the way a `FlightOrder` reads back as `Booking`, status,
+// tickets, records, payment summary, contacts, remarks, change / refund rules and `Trip`. Pure
+// functions over the JSON fixtures: no network, no DOM, no timers, and no clock but the `now` a test
+// passes in; card data must never show up in what the adapter returns.
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -436,6 +442,25 @@ describe('toFlightOrderRequest', () => {
     // the pairing the SDK travelers state stays off the wire travelers, in whatever spelling
     expect('associatedAdultId' in data.travelers[0]).toBe(false);
     expect(toAssociatedAdultIds(travelers, slots)).toEqual({ slot_d: 'slot_b' });
+    // … which is given in the ids of the slots handed over; the body translates them into wire ids
+    // (data.travelers[i] is the i-th traveler), to hold against the pairing Amadeus priced. That one
+    // stays as priced: the adapter moves no adult to honour the SDK's choice, the caller does.
+    const wireOf = Object.fromEntries(travelers.map((t, i) => [t.slotId, data.travelers[i].id]));
+    expect(
+      Object.entries(toAssociatedAdultIds(travelers, slots)).map(([infant, adult]) => [
+        wireOf[infant],
+        wireOf[adult],
+      ])
+    ).toEqual([['4', '2']]);
+    expect(
+      data.flightOffers[0].travelerPricings
+        .filter((tp) => tp.associatedAdultId !== undefined)
+        .map((tp) => [tp.travelerId, tp.associatedAdultId])
+    ).toEqual([['4', '1']]);
+    // With slots that already carry the wire ids the helper answers in wire ids itself.
+    const wired = travelers.map((t) => ({ ...t, slotId: wireOf[t.slotId] }));
+    wired[0].associatedAdultId = wireOf.slot_b;
+    expect(toAssociatedAdultIds(wired)).toEqual({ 4: '2' });
     // the lead (the first adult in the list) carries the booking contact next to her own email
     expect(data.travelers[1].contact).toMatchObject({
       emailAddress: 'priya@example.com',
@@ -921,7 +946,7 @@ describe('toFlightOrderRequest', () => {
     delete vague.serviceId;
     expect(refused(vague).code).toBe('not_found');
     // an empty or blank service id is no seat product either: `chargeableSeat { id: '' }` books nothing
-    for (const serviceId of ['', '   ', 's1:']) {
+    for (const serviceId of ['', '   ', 's1:', {}, true, NaN]) {
       expect(refused({ ...vague, serviceId })).toMatchObject({
         path: 'ancillaries[2]',
         code: 'not_found',

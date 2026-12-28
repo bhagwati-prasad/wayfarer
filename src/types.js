@@ -284,7 +284,7 @@
  * @property {Place} destination arrival place
  * @property {DateTime} departureAt first departure
  * @property {DateTime} arrivalAt last arrival
- * @property {number} durationMinutes total duration
+ * @property {number} durationMinutes total duration (`0` = unknown: never a wall-clock guess across time zones)
  * @property {number} stops number of stops
  * @property {Segment[]} segments flights
  * @property {Layover[]} layovers connections between segments
@@ -304,7 +304,7 @@
  * @property {Place} destination arrival place
  * @property {DateTime} departureAt departure
  * @property {DateTime} arrivalAt arrival
- * @property {number} durationMinutes duration
+ * @property {number} durationMinutes duration (`0` = unknown: never a wall-clock guess across time zones)
  * @property {CabinClass} cabin cabin flown
  * @property {string} [bookingClass] RBD
  * @property {string} [fareBasis] fare basis code
@@ -863,7 +863,7 @@
  * @property {Money} paid paid so far
  * @property {Money} due outstanding
  * @property {DateTime} [dueBy] payment deadline
- * @property {{ type: string, last4?: string, amount?: Money }[]} methods methods used (`amount` absent when the provider records no amount per method)
+ * @property {{ type: string, last4?: string, brand?: string, amount?: Money }[]} methods methods used (`brand` = card scheme, lower-cased; `amount` absent when the provider records no amount per method)
  */
 
 /**
@@ -873,6 +873,8 @@
  * @property {string} label display label
  * @property {string} [url] download URL
  * @property {boolean} available ready to download
+ * @property {string} [passengerId] traveler a ticket document belongs to
+ * @property {string} [number] document number (e-ticket number)
  */
 
 /**

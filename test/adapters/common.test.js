@@ -1,3 +1,9 @@
+// Tests for src/adapters/amadeus/common.js (docs/BACKEND-MAPPING.md §6 `common.js`, §3.16, C-1 … C-5,
+// C-35): exact money normalisation, airport-local times with their UTC offset, ISO durations and
+// dates, the enum maps (checked against the enums of amadeus/*.json), dictionary lookups, id scoping
+// and renumbering, JSON-pointer re-basing and the Issue → SdkError mapping. Pure functions only: no
+// network and no DOM; the few tests that hide `Intl` restore it afterwards, and nothing here may
+// depend on the zone or the clock of the machine running it.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   toMoney,
