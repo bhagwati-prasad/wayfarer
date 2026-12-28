@@ -865,7 +865,8 @@ export function createHandlers(options = {}) {
   route('wallet.giftCards.redeemToWallet', async ({ request }) => {
     const key = request.headers.get('idempotency-key');
     const replay = key ? bag('idempotency').get(`redeem|${key}`) : undefined;
-    if (replay) return ok(copy(replay));
+    // the same request again: what it did, with the balance as it is now
+    if (replay) return ok({ ...copy(replay), balance: copy(wallet()) });
     const card = giftCardOf(await objectBody(request));
     const value = toMoney(card.balance);
     const cash = wallet().cash;
@@ -888,9 +889,9 @@ export function createHandlers(options = {}) {
     });
     card.balance = money('0', value.currency);
     card.mine = true;
-    const data = { balance: copy(wallet()), credited: value, transaction: copy(transaction) };
-    if (key) bag('idempotency').set(`redeem|${key}`, copy(data));
-    return ok(data);
+    const done = { credited: value, transaction: copy(transaction) };
+    if (key) bag('idempotency').set(`redeem|${key}`, copy(done));
+    return ok({ balance: copy(wallet()), ...done });
   });
 
   // ── vouchers ──
