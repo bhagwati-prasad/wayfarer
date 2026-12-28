@@ -70,15 +70,31 @@ Effects: state `booking`, `payment` reset · storage remove · timer clear.
 
 ## 2. `payments/index.js` (isolated package `@wayfarer/sdk/payments`)
 
-Payments are **not** part of the domain SDK. `createPayments({ gateways, returnUrl, http?, store?, events? })` returns a `PaymentsPort`; the host passes it to `createClient({ payments })`, which wires http/store/events into it. Domain modules (`booking`, `trips`, `itinerary.lock`) only call the port; with no port installed, those flows stop at `pending_payment` and `booking.failureInfo` reports `suggestedAction:'retry_payment'`. Gateway adapters ship as separate scripts so a bundle only carries the ones imported:
+Payments are **not** part of the domain SDK. `createPayments(options)` returns a `PaymentsPort`; the host passes it to `createClient({ payments })`, which attaches it to its http / store / events (`payments.attach`). Domain modules (`booking`, `trips`, `itinerary.lock`) only call the port; with no port installed, those flows stop at `pending_payment` and `booking.failureInfo` reports `suggestedAction:'retry_payment'`. Gateway adapters ship as separate scripts so a bundle only carries the ones imported:
 
 | adapter | script | how it works |
 |---|---|---|
-| `stripeAdapter({ publishableKey, appearance?, locale? })` | `payments/adapters/stripe.js` | loads Stripe.js, mounts Payment Element / Express Checkout (Apple/Google Pay) against `intent.clientSecret`, `confirm` = `stripe.confirmPayment` with `redirect:'if_required'`, 3‑DS handled by Stripe; `handleAction` for redirect returns |
-| `paypalAdapter({ clientId, currency?, intent? })` | `payments/adapters/paypal.js` | loads PayPal JS SDK, mounts Smart Buttons; `createOrder` → backend intent, `onApprove` → `payments.confirm({ gatewayPayload: { orderID } })`; Pay Later / Venmo buttons when eligible |
-| `razorpayAdapter({ keyId, theme?, prefill? })` | `payments/adapters/razorpay.js` | loads Checkout.js, opens Razorpay Checkout for cards / UPI (collect + intent) / net‑banking / wallets / EMI with `order_id` from the intent; `handler` → `payments.confirm({ gatewayPayload: { razorpay_payment_id, razorpay_signature } })`; dismiss → `payments.cancel` |
+| `stripeAdapter({ publishableKey, appearance?, locale? })` | `payments/adapters/stripe.js` | loads Stripe.js, mounts Payment Element / Express Checkout (Apple/Google Pay) against `intent.clientSecret`, `confirm` = `stripe.confirmPayment` with `redirect:'if_required'`, 3‑DS handled by Stripe (`handleAction` = `stripe.handleNextAction`); after a redirect return `handleAction` = `stripe.retrievePaymentIntent` |
+| `paypalAdapter({ clientId, currency?, intent?, autoConfirm? })` | `payments/adapters/paypal.js` | loads PayPal JS SDK (once per currency; a second currency gets an SDK under its own namespace), mounts Smart Buttons, with Pay Later / Venmo when eligible (`enable-funding=paylater,venmo`); `createOrder` → `intent.gatewayOrderId`; `onApprove` → `{ orderID, payerID }`, handed over as below |
+| `razorpayAdapter({ keyId, theme?, prefill? })` | `payments/adapters/razorpay.js` | loads Checkout.js; `confirm` opens Razorpay Checkout for cards / UPI (collect + intent) / net‑banking / wallets / EMI with `order_id` = `intent.gatewayOrderId`; `handler` → `{ razorpay_payment_id, razorpay_order_id, razorpay_signature }`; dismiss → `cancelled` |
 
 All adapters implement `GatewayAdapter` (00‑types). Adding Adyen / Braintree / PayU later means one more script, no domain change.
+
+**Adapter results.** `confirm` / `handleAction` resolve a `GatewayResult` `{ status, payload? }` and the port acts on it; an adapter never calls the backend. `succeeded | processing | requires_action`: the port posts `payload` as `gatewayPayload` to `POST /payments/{id}/confirm` (`{ status }` when a `confirm` has no payload; a `handleAction` without one is followed by polling). `failed`: the port rejects with `payload.error` — the gateway's own `PaymentError`, never posted — or with one built from `payload.code` / `payload.message` (`payment:failed`). `cancelled` (also an error whose reason is `cancelled`): the customer backed out, the port cancels the intent (`POST /payments/{id}/cancel`, `payment:cancelled`). An adapter rejects only when it could not do its work (script load, vendor exception → `PaymentError{reason:'gateway'}`; bad input → `ValidationError`). `mount(container, opts)` receives the intent as `opts.intent`; `handleAction(action, host)` the intent's client secret as `action.params.clientSecret` and, on a redirect return, the query of the return URL as `action.params.returnParams`.
+
+**PayPal / Razorpay hand‑over.** The Razorpay `handler` and a PayPal approval resolve the adapter's `confirm`, which is waiting inside `payments.confirm(id, { element })` or `payments.pay`; the port posts the proof and turns a dismissed checkout into a cancelled intent as above. A PayPal button the host only mounted has no `confirm` waiting: the adapter then calls `payments.confirm(intent.id, { gatewayPayload: { orderID, payerID } })` itself, once (`autoConfirm: false` leaves the approval to a later `payments.confirm(id, { element })`).
+
+#### `createPayments({ gateways?: GatewayAdapter[], returnUrl?, navigate?: (url) => void, storageKey? = 'payment', onPaid?, pollIntervalMs? = 2000, actionHtmlMode?: 'data'|'sandbox'|'srcdoc' = 'data', http?, store?, events? } = {}) → PaymentsPort`
+`returnUrl`: where gateways send the customer back (default: the page that creates the intent). `navigate`: performs the full‑page redirect (default `location.assign`; required outside a browser). `storageKey`: prefix of the two storage keys. `onPaid`: the booking step (below). `pollIntervalMs`: delay between two status polls. `actionHtmlMode`: how challenge markup is framed (`handleAction`). With `http`, `store` and `events` the port attaches itself (stand‑alone use: default paths, in‑memory storage).
+Effects: none (adapter registry).
+Throws: `ConfigError` (invalid option or adapter).
+
+#### `payments.attach({ http, store, events, endpoints?, storage?, access?, logger?, timers?, now?, onPaid? }) → PaymentsPort` · `payments.isAttached() → boolean` · `payments.destroy() → void`
+`createClient` calls `attach` with its own parts and `onPaid: (intent) => booking.waitForTicketing(intent.bookingId)`. Until then every network function rejects with `ConfigError` and the reads report an empty state (the gateway registry, `mount`, `tokenize`, `validateCard` and `cardBrand` work detached). Attaching the same parts again only takes over a given `onPaid`; other parts re‑bind the port. `destroy` — the port calls it on `client:destroyed` — stops pollers and countdowns (pending waits and pipelines reject with `AbortError{reason:'destroyed'}`), removes rendered actions, unmounts gateway elements and aborts the port's requests; the slice and the persisted redirect state stay, and the port can be attached again.
+Effects: state (registers `payment`) · listeners `client:destroyed`, `auth:login|logout` (saved instruments leave the slice with their identity) · timer clear · dom.
+Throws: `ConfigError` (`http`, `store` or `events` missing).
+
+**The booking step (`onPaid`).** The package knows nothing of bookings: once a payment has succeeded, `pay` / `retry` / `resumeAfterRedirect` call `onPaid(intent) → Booking|Promise<Booking>` — the one of the call (`ui.onPaid`, `{ onPaid }`), else of `createPayments`, else of `attach` — and resolve `booking` with what it resolves (or reject with what it rejects). Without one, `booking` is the store's `booking.current` when that is the booking paid, else `null`.
 
 #### `payments.methods(bookingId?, { fresh? } = {}, opts?) → Promise<PaymentMethod[]>`
 Methods available for this booking's amount/currency/market: cards, UPI, net‑banking, wallets, Apple/Google Pay, PayPal, BNPL/EMI, bank transfer, pay‑later, OTA wallet, loyalty points, gift cards, vouchers; each with fees and saved instruments.
@@ -97,8 +113,8 @@ Throws: `ApiError{code:'GIFT_CARD_INVALID'|'INSUFFICIENT_BALANCE'|'VOUCHER_NOT_A
 Effects: net `GET /bookings/{id}/emi-plans`.
 
 #### `payments.createIntent(bookingId?, { method: PaymentMethodType, gateway?, savedMethodId?, saveMethod?, emiPlanId?, billingAddress?, returnUrl?, currency?, metadata? }, opts?) → Promise<PaymentIntent>`
-Create the server‑side intent for the quoted amount (after credits). Persists the intent id so a redirect round‑trip can be resumed.
-Effects: net `POST /bookings/{id}/payments` (idempotent per booking+method) · state `payment.intent`, `payment.status` · storage `payment.intent.id`, `payment.returnState` · emit `payment:intentCreated`.
+Create the server‑side intent for the quoted amount (after credits). Idempotent per booking + method + the amount last quoted: the same call replays the same intent — rejecting with its `PaymentError` once the backend holds it as failed or cancelled (see `retry`) — and a changed amount (credits applied since) creates a new one; `opts.idempotencyKey` overrides the key. Persists the intent id and the round‑trip state (see `handleAction`) so a redirect can be resumed; the event says whether that worked.
+Effects: net `POST /bookings/{id}/payments` (with `Idempotency-Key`) · state `payment.intent`, `payment.status` · storage `payment.intent.id`, `payment.returnState` · emit `payment:intentCreated` (`{ intent, persisted, error? }`).
 Throws: `PaymentError{reason:'method_unavailable'}`, `BookingError` (booking no longer payable).
 
 #### `payments.gateways.register(adapter: GatewayAdapter) → void` · `payments.gateways.get(name) → GatewayAdapter` · `payments.gateways.list() → string[]`
@@ -106,37 +122,44 @@ Adapters wrap Stripe / Adyen / Razorpay / Braintree / Checkout.com / Juspay etc.
 Effects: none (registration); `adapter.load()` may inject a script tag.
 
 #### `payments.mount(intent, container: HTMLElement, { style?, fields? } = {}) → Promise<GatewayElement>`
-Mount the gateway's hosted payment element for `intent.method.gateway`. Effects: dom · gateway script load.
+Mount the gateway's hosted payment element for `intent.method.gateway`: `adapter.mount(container, { intent, clientSecret, amount, currency, returnUrl, locale, payments, ...options })`. Effects: dom · gateway script load.
 
 #### `payments.tokenize(element: GatewayElement, billing?: Address) → Promise<{ token, brand?, last4? }>`
 For gateways that tokenize before confirm. Effects: gateway network call (not through `http`).
 
 #### `payments.confirm(intentId?, { token?, element?, vpa?, bankCode?, walletProvider?, upiFlow?: 'collect'|'intent', deviceData?, consent?, gatewayPayload? } = {}, opts?) → Promise<PaymentIntent>`
-Submit the instrument. Resolves with status `processing | requires_action | succeeded`.
-Effects: net `POST /payments/{id}/confirm` (and/or gateway `confirm`) · state `payment.intent` · emit `payment:processing | payment:actionRequired | payment:succeeded`.
+Submit the instrument. Resolves with status `processing | requires_action | succeeded`. With an `element`, its adapter confirms (or tokenizes) first and the port acts on the result (see *Adapter results*). A confirm moves money, so it is sent once: no `Idempotency-Key` of the SDK's making and no automatic retry (only the caller's own `opts.idempotencyKey` / `opts.retries` allow one; a lost answer is settled by `waitForResult`), a second call for the same intent while one is in flight shares it, and an intent that already succeeded resolves as it is.
+Effects: net `POST /payments/{id}/confirm` (and/or gateway `confirm`; `POST /payments/{id}/cancel` when the customer backed out at the gateway) · state `payment.intent` · emit `payment:processing | payment:actionRequired | payment:succeeded` (`payment:failed | payment:cancelled` on rejection).
 Throws: `PaymentError`.
 
-#### `payments.handleAction(intent?, { container?: HTMLElement, onRedirect?: (url) => boolean } = {}) → Promise<PaymentIntent>`
-Drive `intent.action`: 3‑DS iframe challenge, full‑page redirect (persists state first), UPI collect polling with countdown, UPI intent deep link / QR, OTP, native wallet SDK. Then continues to `waitForResult`.
-Effects: dom (iframe / QR) · nav (redirect; `onRedirect` returning `false` suppresses) · storage `payment.returnState` · state `payment.action` · timer · emit `payment:actionRequired`, `payment:redirecting`.
+#### `payments.handleAction(intent?, { container?: HTMLElement, onRedirect?: (url, { persisted }) => boolean } = {}) → Promise<PaymentIntent>`
+Drive `intent.action`: 3‑DS iframe challenge, full‑page redirect (persists state first), UPI collect polling with countdown (`payment.action.remainingMs`), UPI intent deep link / QR, OTP, native wallet SDK. Then continues to `waitForResult`; after a real navigation it resolves with the still pending intent.
+`iframe` / `native_sdk` go to the gateway adapter's `handleAction` when it has one. Otherwise a challenge is framed into `container`: `action.url` (http(s), never a script or `data:` URL) as it is; `action.html` as `actionHtmlMode` says — `'data'`: a `data:` document, whose opaque origin cannot reach the page (its form post carries `Origin: null`) while the issuer page it posts to loads as an ordinary third‑party frame with its own cookies; `'sandbox'`: `srcdoc` sandboxed (`allow-forms allow-scripts allow-popups`, no `allow-same-origin`: the issuer page then has no cookies or storage), for a CSP that cannot allow `data:` frames; `'srcdoc'`: plain `srcdoc`, a frame of the page's own origin that can script the page — only for a host that trusts the backend's markup as its own code. Every frame has a title, `referrerpolicy="no-referrer"` and `allow="payment *; publickey-credentials-get *"`.
+CSP: `frame-src` must allow `data:` (mode `'data'` only) and the origins a challenge navigates to (issuer, gateway) — in practice `frame-src data: https:`. A `data:` / `srcdoc` document has no policy of its own and inherits the page's: its inline script and form post need `script-src` / `form-action` to allow them, so a page with a strict policy should have the backend send `action.url`.
+The persisted state (`payment.returnState`, 24 h) is the minimum to resume: the intent and booking ids, `payment` (intent without its client secret, status, action), `offers.selection` with the offers of the pick and of the current itinerary, and the chosen `ancillaries` — never the booking or the cart themselves (traveler data), what can be fetched again (search results, methods, saved instruments, quote and credits), secrets or travel documents. `payment:redirecting` carries `persisted` (and the `StorageError` as `error` when the state could not be saved: storage full, private mode) and `onRedirect` gets the same flag, so the host can warn the customer or return `false` to stay; left alone the port navigates anyway (the intent id alone, or the return URL, may still resume it).
+Effects: dom (iframe / QR) · nav (redirect; `onRedirect` returning `false` suppresses and keeps polling) · storage `payment.returnState` · state `payment.action` · timer · emit `payment:actionRequired`, `payment:redirecting` (`{ intent, url, persisted, error? }`).
+Throws: `PaymentError{reason:'requires_action'}` (step cannot be shown), `PaymentError{reason:'expired'}` (action expired), `TimeoutError`.
 
-#### `payments.waitForResult(intentId?, { timeoutMs? = 180000 } = {}, opts?) → Promise<PaymentIntent>`
-Poll / stream until terminal. Effects: net `GET /payments/{id}` ×n · state · timer · emit `payment:succeeded | payment:failed | payment:cancelled`.
-Throws: `PaymentError`, `TimeoutError`.
+#### `payments.waitForResult(intentId?, { timeoutMs? = 180000, intervalMs? } = {}, opts?) → Promise<PaymentIntent>`
+Poll until terminal, every `intervalMs` (default: `pollIntervalMs`): resolves on `succeeded`, rejects with `PaymentError` on `failed` / `cancelled`. Concurrent waits for one intent share one poller (the interval of the first), each with its own `timeoutMs` and `opts.signal`; a retryable poll error does not end the wait. Effects: net `GET /payments/{id}` ×n · state · timer · emit `payment:succeeded | payment:failed | payment:cancelled`.
+Throws: `PaymentError`, `TimeoutError` (after `timeoutMs`; the status stays as it was).
 
-#### `payments.pay(bookingId?, params: Parameters<createIntent>[1] & Parameters<confirm>[1], ui?: { container, onRedirect }) → Promise<{ intent, booking }>`
-Convenience pipeline: `quote → createIntent → (mount/tokenize) → confirm → handleAction → waitForResult → booking.waitForTicketing`.
+#### `payments.pay(bookingId?, params: Parameters<createIntent>[1] & Parameters<confirm>[1], ui?: { container?, onRedirect?, onPaid? }) → Promise<{ intent, booking: Booking|null }>`
+Convenience pipeline: `quote → createIntent → (mount/tokenize) → confirm → handleAction → waitForResult → onPaid`. With no instrument at all and a `ui.container`, the gateway's own checkout is mounted there to collect one. After a full‑page redirect it resolves `{ intent: requires_action, booking: null }` (continue with `resumeAfterRedirect`). Called again after a failure or a cancellation it replays the same intent (creation is idempotent) and rejects the same way once the backend has closed it: a new attempt is `retry`.
 Effects: union of the steps.
 
-#### `payments.resumeAfterRedirect({ url? } = {}, opts?) → Promise<{ intent: PaymentIntent, booking: Booking, state?: object }|null>`
-Call on page load: detects gateway return params / persisted intent id, restores the store snapshot saved before redirect, fetches the intent and continues `waitForResult`. `null` when nothing to resume.
-Effects: net `GET /payments/{id}`, `GET /bookings/{id}` · state restore + `payment`, `booking` · storage consume `payment.returnState` · emit per outcome.
+#### `payments.resumeAfterRedirect({ url?, timeoutMs?, onPaid? } = {}, opts?) → Promise<{ intent: PaymentIntent, booking: Booking|null, state?: object }|null>`
+Call on page load: detects gateway return params (`url`, default: the page URL) / persisted intent id, restores the state saved before the redirect (`state`: the restored slices), fetches the intent, lets the gateway adapter read the return params and continues `waitForResult` (`timeoutMs`), then `onPaid`. The adapter is asked when the intent awaits an action and when the backend never saw it confirmed (the gateway's script left the page first): its proof is posted as `gatewayPayload`; an awaited step it reports as not completed rejects, an unconfirmed intent it holds no payment for stays open. `null` when nothing to resume (no network call) or the backend no longer knows the intent; `{ intent, booking: null, state? }` at once for an intent that is still unconfirmed (a reload mid‑checkout). Concurrent calls share one run.
+Effects: net `GET /payments/{id}` ×n, `POST /payments/{id}/confirm` (gateway proof) · state restore + `payment` · storage consume `payment.returnState` · emit per outcome.
+Throws: `PaymentError`, `TimeoutError`.
 
 #### `payments.cancel(intentId?, opts?) → Promise<PaymentIntent>`
-Abort an unconfirmed / awaiting‑action intent (e.g. user closes UPI prompt). Effects: net `POST /payments/{id}/cancel` · state · emit `payment:cancelled`.
+Abort an unconfirmed / awaiting‑action intent (e.g. user closes UPI prompt); a pending `waitForResult` of it rejects with `PaymentError{reason:'cancelled'}`. Effects: net `POST /payments/{id}/cancel` · state · storage remove · emit `payment:cancelled`.
 
-#### `payments.retry(bookingId?, params, ui?) → Promise<{ intent, booking }>`
-New intent after a failure (same as `pay`, but checks booking still payable and reuses credits). Effects: as `pay`.
+#### `payments.retry(bookingId?, params, ui?) → Promise<{ intent, booking: Booking|null }>`
+New intent after a failure or a cancellation (same as `pay`, but checks booking still payable, cancels a previous intent that is still open and reuses credits).
+Effects: as `pay`, plus net `GET /bookings/{id}/payment-methods`, `POST /payments/{id}/cancel`.
+Throws: as `pay`, `BookingError` (no longer payable), `ConflictError{code:'PAYMENT_IN_PROGRESS'}` (a payment is still processing).
 
 #### `payments.intent() → PaymentIntent|null` · `payments.status() → PaymentIntent['status']|null` · `payments.quoteState() → PaymentQuote|null`
 Effects: none.
@@ -151,4 +174,5 @@ Effects: net `GET /bookings/{id}/receipt`, `GET /bookings/{id}/refunds` · state
 Only for non‑hosted entry (merchant is PCI‑SAQ‑D). Effects: none.
 
 #### `payments.clear() → void`
-Effects: state `payment` reset · storage remove intent/return state · timer clear.
+Reset the payment state; pending waits and pipelines reject with `AbortError{reason:'cleared'}`.
+Effects: state `payment` reset · storage remove intent/return state · timer clear · dom (rendered actions removed).

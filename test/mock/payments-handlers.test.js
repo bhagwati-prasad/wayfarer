@@ -1272,7 +1272,7 @@ describe('shared mock db (options.db)', () => {
     expect(mine.credits).toEqual([{ type: 'ota_wallet', amount: INR('15.00') }]);
   });
 
-  it('keeps the stored value of a backend without a db to itself, as before', async () => {
+  it('keeps the stored value of a backend without a db to itself', async () => {
     server.use(...createHandlers({ now: () => NOW }));
     const quote = await data('POST', `/v1/bookings/${BOOKING}/credits`, { wallet: 'max' });
     expect(quote.credits).toEqual([{ type: 'ota_wallet', amount: INR('1500.00') }]);
@@ -1313,7 +1313,7 @@ describe('shared mock db (options.db)', () => {
     expect(await payable('ord_1')).toEqual(EUR('400.50'));
     expect(await payable('bkg_due')).toEqual(EUR('500.00'));
     expect(await payable('bkg_cart')).toEqual(EUR('75.25'));
-    // Not in the collection: the default amount, as without a db.
+    // Not in the collection: the default amount.
     expect(await payable('bkg_unknown')).toEqual(EUR('42.00'));
     // The intent is for what the booking owes; the card surcharge is 2 %.
     const intent = await data(

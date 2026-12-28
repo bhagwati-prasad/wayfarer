@@ -174,7 +174,8 @@ const FRAME_TITLE = 'Payment authentication';
 const FRAME_REFERRER_POLICY = 'no-referrer';
 /**
  * Permissions delegated to a challenge frame: what an issuer may use to authenticate the customer
- * (Secure Payment Confirmation, WebAuthn); every other powerful feature stays with the page.
+ * (Secure Payment Confirmation, WebAuthn). A frame of another origin gets no other powerful
+ * feature of the page.
  */
 const FRAME_ALLOW = 'payment *; publickey-credentials-get *';
 /**
@@ -296,12 +297,13 @@ const INTENT_PARAMS = Object.freeze([
 /**
  * What the redirect round trip saves of the store, slice by slice: the minimum a returning page
  * needs to go on. Never a record that carries traveler data (the booking and the cart: their ids
- * travel, the records are fetched again) and never a catalogue that can be fetched again (search
- * results, payment methods, saved instruments, seat maps, cached details and fare families). Of
- * `offers.byId` only the offers of the pick and of the current cart are kept (`offersToKeep`).
+ * travel, the records are fetched again) and never what can be fetched again (search results,
+ * payment methods, saved instruments, the quote and the credits with their gift card / voucher
+ * references, seat maps, cached details and fare families). Of `offers.byId` only the offers of
+ * the pick and of the current cart are kept (`offersToKeep`).
  */
 const SNAPSHOT_KEYS = Object.freeze({
-  payment: Object.freeze(['intent', 'status', 'action', 'quote', 'credits']),
+  payment: Object.freeze(['intent', 'status', 'action']),
   ancillaries: Object.freeze(['context', 'selected', 'insurance', 'protections', 'total']),
   offers: Object.freeze(['selection', 'byId']),
 });
@@ -703,9 +705,9 @@ function safeWebUrl(url) {
  * @returns {string}
  */
 function htmlDataUrl(html) {
-  const text = html.replace(
-    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
-    '\uFFFD'
+  // A surrogate pair matches as a whole and stays; what is left over is a lone surrogate.
+  const text = html.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (match) =>
+    match.length === 2 ? match : '\uFFFD'
   );
   return `data:text/html;charset=utf-8,${encodeURIComponent(text)}`;
 }

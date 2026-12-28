@@ -1502,8 +1502,10 @@ describe('redirect round trip', () => {
     });
     t.store.registerSlice('search', { initial: { offers: { byId: {}, allIds: [] } } });
     t.store.set('search', { offers: { byId: many, allIds: Object.keys(many) } });
+    // As the itinerary and booking modules register theirs: never part of a store snapshot.
     t.store.registerSlice('itinerary', {
       initial: { current: null, travelers: [], contact: null },
+      secret: true,
     });
     t.store.set('itinerary', {
       // The cart was priced into an offer of its own.
@@ -1511,7 +1513,7 @@ describe('redirect round trip', () => {
       travelers: [{ firstName: 'Asha', lastName: 'Rao', dateOfBirth: '1990-04-12' }],
       contact: { email: 'asha.rao@example.com' },
     });
-    t.store.registerSlice('booking', { initial: { current: null } });
+    t.store.registerSlice('booking', { initial: { current: null }, secret: true });
     t.store.set('booking', { current: { id: BOOKING, reference: 'WF7Q2K' } });
     t.store.registerSlice('ancillaries', {
       initial: { context: null, catalog: null, seatMapsBySegment: {}, selected: [], total: null },
@@ -1526,19 +1528,18 @@ describe('redirect round trip', () => {
     await port.methods(BOOKING);
     await port.savedMethods.list();
     expect(t.store.get('payment.savedMethods').length).toBeGreaterThan(0);
+    await port.credits.apply(BOOKING, { giftCardCode: 'GIFT500' });
 
     await port.pay(BOOKING, { method: 'netbanking', bankCode: 'HDFC' });
 
     const saved = t.storage.get('payment.returnState');
     expect(saved).toMatchObject({ intentId: 'pi_0001', bookingId: BOOKING });
     expect(Object.keys(saved.slices).sort()).toEqual(['ancillaries', 'offers', 'payment']);
-    // payment: the intent and what was quoted; methods and saved instruments are fetched again.
-    expect(Object.keys(saved.slices.payment).sort()).toEqual([
-      'action',
-      'credits',
-      'intent',
-      'quote',
-      'status',
+    // payment: the intent; the quote, the credits (they name the gift card), the methods and the
+    // saved instruments are fetched again.
+    expect(Object.keys(saved.slices.payment).sort()).toEqual(['action', 'intent', 'status']);
+    expect(t.store.get('payment.credits')).toEqual([
+      { type: 'gift_card', amount: { amount: '500.00', currency: 'INR' }, ref: 'GIFT500' },
     ]);
     // offers: the pick, and the offers of the pick and of the cart — not the other 196.
     expect(saved.slices.offers).toEqual({
@@ -1555,7 +1556,7 @@ describe('redirect round trip', () => {
     // Four offers of ~4 kB each, where the whole slice is past 1.5 MB.
     expect(text.length).toBeLessThan(25000);
     expect(JSON.stringify(t.store.get('offers')).length).toBeGreaterThan(1500000);
-    for (const absent of ['Asha', 'asha.rao@example.com', 'WF7Q2K', 'svc_1', 'sm_']) {
+    for (const absent of ['Asha', 'asha.rao@example.com', 'WF7Q2K', 'svc_1', 'sm_', 'GIFT500']) {
       expect(text).not.toContain(absent);
     }
   });
@@ -2818,11 +2819,14 @@ describe('handleAction — other actions', () => {
     const broken = await port.confirm(again.id, { token: 'tok_ok' });
     seen.length = 0;
     await port.handleAction(
-      { ...broken, action: { type: 'iframe', html: '<p>a\uD83Db\uDE00c</p>' } },
+      { ...broken, action: { type: 'iframe', html: '<p>a\uD83Db\uDE00c \uD83D\uDE00</p>' } },
       { container: host }
     );
     const odd = new JSDOM(seen[0]).window.document.querySelector('iframe').getAttribute('src');
-    expect(decodeURIComponent(odd.slice(odd.indexOf(',') + 1))).toBe('<p>a\uFFFDb\uFFFDc</p>');
+    // A whole pair (an emoji) is kept.
+    expect(decodeURIComponent(odd.slice(odd.indexOf(',') + 1))).toBe(
+      '<p>a\uFFFDb\uFFFDc \uD83D\uDE00</p>'
+    );
   });
 
   it('actionHtmlMode: sandbox keeps srcdoc without allow-same-origin, srcdoc is the explicit opt-in', async () => {
