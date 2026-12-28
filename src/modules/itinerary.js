@@ -615,24 +615,21 @@ function mergeFieldRules(a, b) {
   return [...out.values()];
 }
 
-/** @param {unknown} a @param {unknown} b @returns {DocumentRule[]} rules merged by document types */
+/**
+ * Document rules of the backend (`a`) and of the pricing answer (`b`): the backend decides which
+ * documents are accepted, so its rules stand and a document the provider asks for makes the first
+ * of them mandatory; without backend rules those of the pricing apply.
+ * @param {unknown} a @param {unknown} b
+ * @returns {DocumentRule[]}
+ */
 function mergeDocumentRules(a, b) {
-  /** @type {Map<string, DocumentRule>} */
-  const out = new Map();
-  for (const rule of [...list(a), ...list(b)]) {
-    if (!isObject(rule) || !Array.isArray(rule.types)) continue;
-    const key = [...rule.types].sort().join('|');
-    const known = out.get(key);
-    if (!known) {
-      out.set(key, { ...rule, required: rule.required === true });
-      continue;
-    }
-    const next = { ...known, required: known.required || rule.required === true };
-    const months = Math.max(num(known.minValidityMonths) ?? 0, num(rule.minValidityMonths) ?? 0);
-    if (months > 0) next.minValidityMonths = months;
-    out.set(key, next);
-  }
-  return [...out.values()];
+  const usable = (v) => list(v).filter((rule) => isObject(rule) && Array.isArray(rule.types));
+  const mine = usable(a).map((rule) => ({ ...rule, required: rule.required === true }));
+  const theirs = usable(b).map((rule) => ({ ...rule, required: rule.required === true }));
+  if (mine.length === 0) return theirs;
+  const asked = theirs.some((rule) => rule.required);
+  if (!asked || mine.some((rule) => rule.required)) return mine;
+  return mine.map((rule, i) => (i === 0 ? { ...rule, required: true } : rule));
 }
 
 /** Rule sets (`perType` / `perTraveler`) merged key by key. */
@@ -1175,7 +1172,8 @@ export function createItineraryModule(ctx) {
 
   /**
    * The cart after a change: the backend's answer when it is a whole cart, else the cart as it
-   * stands with `patch(data)` on top.
+   * stands with `patch(data)` on top (a member patched to `undefined` is left alone, `null`
+   * removes it).
    * @param {Itinerary} cart  the cart the request was made for
    * @param {{ data?: unknown, meta?: unknown }} res
    * @param {(data: Record<string, any>, base: Itinerary) => Record<string, any>} [patch]
@@ -1196,8 +1194,11 @@ export function createItineraryModule(ctx) {
     }
     const changes = patch ? patch(isObject(data) ? data : {}, base) : {};
     /** @type {Record<string, any>} */
-    const next = { ...base, ...changes };
-    for (const key of Object.keys(next)) if (next[key] === undefined) delete next[key];
+    const next = { ...base };
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === null) delete next[key];
+      else if (value !== undefined) next[key] = value;
+    }
     return /** @type {Itinerary} */ (/** @type {unknown} */ (next));
   }
 
@@ -1724,6 +1725,7 @@ export function createItineraryModule(ctx) {
     const mine = ++generation;
     const chosen = await resolveOffers(p.offerIds, 'offerIds', opts);
     assertSameParty(p.passengers, chosen);
+    assertCurrent(mine, undefined, opts);
     const hadCart = cartNow() !== null;
     if (!hadCart)
       ctx.store.set(SLICE, { status: 'loading', error: null }, { action: 'itinerary/creating' });
@@ -1731,6 +1733,7 @@ export function createItineraryModule(ctx) {
       const { result, offers } = await price('itinerary.price', chosen, opts, {
         include: CART_INCLUDE,
       });
+      assertCurrent(mine, undefined, opts);
       announcePricing(result, offers, opts);
       const body = defined({
         offerIds: offers.map((offer) => offer.id),
@@ -2241,6 +2244,23 @@ export function createItineraryModule(ctx) {
   // ── promo ──
 
   /**
+   * The price of a cart once its promo is replaced by `promo` (none: removed), for a backend that
+   * answers a promo change without the new price: the previous discount goes back on the total,
+   * the new one comes off.
+   * @param {Itinerary} base
+   * @param {Promo} [promo]
+   * @returns {PriceBreakdown}
+   */
+  function discounted(base, promo) {
+    const { discounts: _previous, ...price } = base.price;
+    const before = isObject(base.promo) ? base.promo.discount : undefined;
+    const gross = plus(price.total, before) ?? price.total;
+    const net = promo ? minus(gross, promo.discount) : gross;
+    if (!net) return base.price;
+    return promo ? { ...price, total: net, discounts: promo.discount } : { ...price, total: net };
+  }
+
+  /**
    * Apply a promo code to the cart.
    * Effects: net `POST /v1/itineraries/{id}/promo` · state `itinerary.promo`,
    * `itinerary.current.price` · emit `itinerary:promoApplied`.
@@ -2261,14 +2281,11 @@ export function createItineraryModule(ctx) {
     );
     const stored = apply(
       cart,
-      answerOf(cart, res, (data) => ({
-        promo: isObject(data.promo)
-          ? data.promo
-          : isObject(data) && str(data.code)
-            ? data
-            : undefined,
-        price: isObject(data.price) && isMoney(data.price.total) ? data.price : undefined,
-      })),
+      answerOf(cart, res, (data, base) => {
+        const promo = isObject(data.promo) ? data.promo : str(data.code) ? data : undefined;
+        const stated = isObject(data.price) && isMoney(data.price.total) ? data.price : undefined;
+        return { promo, price: stated ?? (promo ? discounted(base, promo) : undefined) };
+      }),
       'applyPromo'
     );
     emit('itinerary:promoApplied', { itinerary: stored, promo: stored.promo ?? null });
@@ -2290,14 +2307,9 @@ export function createItineraryModule(ctx) {
     const res = await forCart(cart, () =>
       ctx.http.delete(pathOf('itinerary.removePromo', cart.id), req(opts))
     );
-    const without = (base) => {
-      const discount = previous.discount;
-      const restored = plus(base.price.total, discount);
-      return restored ? { ...base.price, total: restored } : base.price;
-    };
     const next = answerOf(cart, res, (data, base) => ({
-      promo: undefined,
-      price: isObject(data.price) && isMoney(data.price.total) ? data.price : without(base),
+      promo: null,
+      price: isObject(data.price) && isMoney(data.price.total) ? data.price : discounted(base),
     }));
     const stored = apply(cart, next, 'removePromo');
     emit('itinerary:promoRemoved', { itinerary: stored, promo: previous });
@@ -2420,12 +2432,10 @@ export function createItineraryModule(ctx) {
           )
         );
       }
+      // the rules of the passenger type already hold what any traveler of that type is asked for
       const type = slot?.type ?? (isObject(t) ? t.type : undefined);
-      const mine = slot && rules ? own(rules.perTraveler, slot.id) : undefined;
-      const scoped =
-        mine && rules ? { ...rules, perType: { ...rules.perType, [type]: mine } } : rules;
       const found = runSchema(
-        schemas.traveler(scoped ?? undefined, type),
+        schemas.traveler(rules ?? undefined, type),
         t,
         defined({ path: `travelers[${i}]`, travelDate: refDate, now: ctx.now() })
       );
