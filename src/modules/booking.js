@@ -199,11 +199,17 @@ const SUGGESTED_ACTIONS = Object.freeze([
 ]);
 
 /**
+ * A failure that may pass on its own (locked PNR, provider hiccup, time‑out): the customer waits
+ * when the money was taken, and simply tries again when it was not.
+ */
+const TRANSIENT = 'transient';
+
+/**
  * What to offer after a failure, by code (docs/BACKEND-MAPPING.md §4 C‑5): the Amadeus codes found
  * on `error.issues[]` and the canonical SDK codes they are mapped to. `retry_payment` = no money was
  * taken, `search_again` = the inventory is gone, `wait` = queued or locked, `contact_support` = paid
- * but failed.
- * @type {Readonly<Record<string, BookingFailure['suggestedAction']>>}
+ * but failed; `TRANSIENT` codes resolve to `wait` or `retry_payment` by whether the customer paid.
+ * @type {Readonly<Record<string, BookingFailure['suggestedAction']|'transient'>>}
  */
 const CODE_ACTIONS = Object.freeze({
   37200: 'retry_payment',
@@ -213,9 +219,9 @@ const CODE_ACTIONS = Object.freeze({
   34733: 'retry_payment',
   9112: 'contact_support',
   36870: 'retry_payment',
-  2552: 'wait',
-  141: 'wait',
-  38034: 'wait',
+  2552: TRANSIENT,
+  141: TRANSIENT,
+  38034: TRANSIENT,
   PRICE_CHANGED: 'retry_payment',
   SOLD_OUT: 'search_again',
   OFFER_WITHDRAWN: 'search_again',
@@ -225,10 +231,23 @@ const CODE_ACTIONS = Object.freeze({
   ITINERARY_EXPIRED: 'search_again',
   SEARCH_EXPIRED: 'search_again',
   HOLD_NOT_ALLOWED: 'retry_payment',
-  CONFLICT: 'wait',
-  SERVICE_UNAVAILABLE: 'wait',
-  TIMEOUT: 'wait',
+  CONFLICT: TRANSIENT,
+  SERVICE_UNAVAILABLE: TRANSIENT,
+  TIMEOUT: TRANSIENT,
 });
+
+/**
+ * The action the code table gives for a code.
+ * @param {unknown} code @param {boolean} paid whether the customer's money was taken
+ * @returns {BookingFailure['suggestedAction']|undefined}
+ */
+function actionFor(code, paid) {
+  const key = String(code);
+  if (!Object.prototype.hasOwnProperty.call(CODE_ACTIONS, key)) return undefined;
+  const action = CODE_ACTIONS[key];
+  if (action === TRANSIENT) return paid ? 'wait' : 'retry_payment';
+  return /** @type {BookingFailure['suggestedAction']} */ (action);
+}
 
 /** English copy of `BookingFailure.message` per action (hosts translate `errors.booking.<action>.message`). */
 const FAILURE_MESSAGES = Object.freeze({
@@ -1074,7 +1093,7 @@ export function createBookingModule(ctx) {
     const officeTz = str(meta.officeTz) ?? officeTzHint();
     if (officeTz) context.officeTz = officeTz;
     const booking = fromFlightOrder(/** @type {any} */ (hints.envelope ?? res), context);
-    return booking ? refine(booking, meta) : undefined;
+    return booking && str(booking.id) ? refine(booking, meta) : undefined;
   }
 
   /**
@@ -1128,12 +1147,14 @@ export function createBookingModule(ctx) {
    * @returns {BookingFailure|null} `null` for errors that are not booking failures
    */
   function failureFromError(error, booking) {
-    if (error instanceof TimeoutError) return failure(error.code, 'wait');
+    const paid = moneyTaken(booking);
+    if (error instanceof TimeoutError) {
+      return failure(error.code, paid ? 'wait' : 'retry_payment');
+    }
     const isApi = error instanceof ApiError;
     if (!isApi && !(error instanceof NetworkError)) return null;
     if (error instanceof AuthError) return null;
     const e = /** @type {Record<string, any>} */ (error);
-    const paid = moneyTaken(booking);
     const explicit = isObject(e.problem) ? e.problem.suggestedAction : undefined;
     if (SUGGESTED_ACTIONS.includes(explicit)) {
       return failure(
@@ -1142,15 +1163,11 @@ export function createBookingModule(ctx) {
         typeof e.recoverable === 'boolean' ? e.recoverable : undefined
       );
     }
-    const wireCode = objects(e.issues)
-      .map((entry) => String(entry.code))
-      .find((code) => Object.prototype.hasOwnProperty.call(CODE_ACTIONS, code));
     /** @type {BookingFailure['suggestedAction']|undefined} */
     let action =
-      (wireCode !== undefined ? CODE_ACTIONS[wireCode] : undefined) ??
-      (Object.prototype.hasOwnProperty.call(CODE_ACTIONS, e.code)
-        ? CODE_ACTIONS[e.code]
-        : undefined);
+      objects(e.issues)
+        .map((entry) => actionFor(entry.code, paid))
+        .find((found) => found !== undefined) ?? actionFor(e.code, paid);
     if (!action) {
       if (
         error instanceof OfferUnavailableError ||
@@ -1162,7 +1179,7 @@ export function createBookingModule(ctx) {
       } else if (error instanceof PaymentError || error instanceof PriceChangedError) {
         action = 'retry_payment';
       } else if (error instanceof ConflictError) {
-        action = 'wait';
+        action = paid ? 'wait' : 'retry_payment';
       } else if (error instanceof BookingError) {
         action = e.stage === 'ticketing' || paid ? 'contact_support' : 'retry_payment';
       } else if (e.retryable === true) {
@@ -1191,9 +1208,10 @@ export function createBookingModule(ctx) {
     const said = isObject(target) && isObject(target.failure) ? target.failure : undefined;
     if (said) {
       const code = str(said.code) ?? 'BOOKING_FAILED';
+      const paid = moneyTaken(target);
       const action = SUGGESTED_ACTIONS.includes(said.suggestedAction)
         ? said.suggestedAction
-        : (CODE_ACTIONS[code] ?? (moneyTaken(target) ? 'contact_support' : 'retry_payment'));
+        : (actionFor(code, paid) ?? (paid ? 'contact_support' : 'retry_payment'));
       const base = failure(
         code,
         action,
