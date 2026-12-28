@@ -568,7 +568,10 @@ function toWalletTxn(row) {
   const out = clone(row);
   out.id = id;
   out.amount = amount;
-  out.type = str(row.type) || 'credit';
+  // the direction of a movement is never guessed: a row without a type keeps none
+  const type = str(row.type);
+  if (type) out.type = type;
+  else delete out.type;
   const after = toMoney(row.balanceAfter);
   if (after) out.balanceAfter = after;
   else delete out.balanceAfter;
@@ -583,7 +586,9 @@ function toLoyaltyTxn(row) {
   /** @type {Record<string, any>} */
   const out = clone(row);
   out.id = id;
-  out.type = str(row.type) || 'earn';
+  const type = str(row.type);
+  if (type) out.type = type;
+  else delete out.type;
   return /** @type {LoyaltyTxn} */ (out);
 }
 
@@ -1184,6 +1189,8 @@ export function createWalletModule(ctx) {
       { code: value },
       mutationOpts(opts)
     );
+    // whatever comes next, the balance the store holds is out of date now
+    if (isCurrent(gen)) loadedAt.balance = null;
     const data = isPlainObject(res.data) ? res.data : {};
     // `{ balance: WalletBalance, credited }`, or the balance itself
     let next = toBalance(isPlainObject(data.balance) ? data.balance : data);

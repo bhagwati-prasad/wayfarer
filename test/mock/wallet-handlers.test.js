@@ -477,6 +477,49 @@ describe('loyalty routes', () => {
     expectProblem(await call('GET', '/v1/bookings/bkg_1/loyalty-redeem-options'), 404, 'NOT_FOUND');
   });
 
+  it('reads the total of a booking the booking routes created: its order, else its cart', async () => {
+    // the booking handlers keep the Amadeus order: 2 x 180.25 absorb 1442 points
+    db.collection('bookings').set('ord_1', {
+      id: 'ord_1',
+      status: 'created',
+      order: {
+        type: 'flight-order',
+        flightOffers: [
+          { price: { currency: 'INR', total: '180.25', grandTotal: '180.25' } },
+          { price: { currency: 'INR', total: '180.25' } },
+        ],
+      },
+    });
+    expect((await call('GET', '/v1/bookings/ord_1/loyalty-redeem-options')).json.data).toEqual({
+      maxPoints: 1400,
+      value: INR('350.00'),
+      step: 100,
+    });
+    // an order priced in several currencies has no total: the cart it was made from has one
+    db.collection('itineraries').set('itn_made', {
+      id: 'itn_made',
+      price: { total: INR('200.00') },
+    });
+    db.collection('bookings').set('ord_2', {
+      id: 'ord_2',
+      itineraryId: 'itn_made',
+      order: {
+        flightOffers: [
+          { price: { currency: 'INR', grandTotal: '100.00' } },
+          { price: { currency: 'EUR', grandTotal: '100.00' } },
+        ],
+      },
+    });
+    expect(
+      (await call('GET', '/v1/bookings/ord_2/loyalty-redeem-options')).json.data
+    ).toMatchObject({ maxPoints: 800, value: INR('200.00') });
+    // nothing to go by: the default amount
+    db.collection('bookings').set('ord_3', { id: 'ord_3', order: {} });
+    expect(
+      (await call('GET', '/v1/bookings/ord_3/loyalty-redeem-options')).json.data.maxPoints
+    ).toBe(4000);
+  });
+
   it('takes the point value, earn rate and step from the options', async () => {
     server.use(
       ...createHandlers({
@@ -755,6 +798,14 @@ describe('gift card routes', () => {
     expect(second.json).toEqual(first.json);
     expect((await call('GET', '/v1/me/wallet')).json.data.cash).toEqual(INR('2000.00'));
     expect(db.collection('wallet.transactions').size).toBe(9);
+
+    // a later replay tells what the request did, with the balance as it is by then
+    await call('POST', '/v1/me/gift-cards/redeem', { body: { code: 'GC-100' } });
+    const third = await redeem();
+    expect(third.json.data.credited).toEqual(INR('500.00'));
+    expect(third.json.data.transaction).toEqual(first.json.data.transaction);
+    expect(third.json.data.balance.cash).toEqual(INR('2100.00'));
+    expect(db.collection('wallet.transactions').size).toBe(10);
   });
 
   it('refuses to redeem a card in another currency, with a wrong PIN, expired or unknown', async () => {

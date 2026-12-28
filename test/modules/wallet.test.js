@@ -466,7 +466,8 @@ describe('wallet.transactions', () => {
     expect(await t.wallet.transactions()).toEqual({
       items: [
         { id: 't1', amount: INR('5.00'), type: 'credit' },
-        { id: '7', amount: INR('8.00'), type: 'credit' },
+        // the direction of a movement is never guessed
+        { id: '7', amount: INR('8.00') },
       ],
       hasMore: true,
       cursor: 'c2',

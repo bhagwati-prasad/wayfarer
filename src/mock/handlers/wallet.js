@@ -14,7 +14,9 @@
  * `wallet.giftCards`, `wallet.vouchers`, `wallet.referrals`, `wallet.idempotency`, `wallet.meta`),
  * seeded once per db from `fixtures/wallet/*.json` unless records are there already. The total of a
  * cart or booking is read from the `itineraries` / `bookings` collections the itinerary and booking
- * files own (never written here); while those hold nothing, every id is worth `options.amount`.
+ * files own (never written here: the `price.total` of a cart, the payment summary of a booking or
+ * the grand total of the Amadeus order kept for it); while those hold nothing, every id is worth
+ * `options.amount`.
  * URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer `{ data, meta? }`
  * envelopes (or `204`), failures RFC 9457 `application/problem+json` documents
  * `{ type, title, status, detail, code, requestId }`.
@@ -590,16 +592,44 @@ export function createHandlers(options = {}) {
     return toMoney(isObject(cart.price) ? cart.price.total : undefined) || defaultAmount;
   }
 
-  /** @param {string} id @returns {Money} what is still to pay on a booking, else its total */
+  /**
+   * The grand total of an Amadeus order, as the booking handlers store it (`record.order`): the
+   * sum over its flight offers, when they are all priced in one currency.
+   * @param {unknown} order
+   * @returns {Money|undefined}
+   */
+  function orderTotal(order) {
+    const offers = isObject(order) && Array.isArray(order.flightOffers) ? order.flightOffers : [];
+    /** @type {Money|undefined} */
+    let total;
+    for (const offer of offers) {
+      const price = isObject(offer) && isObject(offer.price) ? offer.price : {};
+      const one = toMoney({ amount: price.grandTotal ?? price.total, currency: price.currency });
+      if (!one || (total && total.currency !== one.currency)) return undefined;
+      total = total ? add(total, one) : one;
+    }
+    return total;
+  }
+
+  /**
+   * What is still to pay on a booking, else its total: the payment summary or cart of a `Booking`
+   * record, the order the booking handlers keep, or the cart the booking was made from.
+   * @param {string} id
+   * @returns {Money}
+   */
   function bookingDue(id) {
     const record = foreign('bookings', id, 'Booking');
     if (!record) return defaultAmount;
     const payment = isObject(record.payment) ? record.payment : {};
     const cart = isObject(record.itinerary) ? record.itinerary : {};
+    const made = str(record.itineraryId) && db.has('itineraries') ? record.itineraryId : undefined;
+    const source = made ? db.collection('itineraries').get(made) : undefined;
     return (
       toMoney(payment.due) ||
       toMoney(payment.total) ||
       toMoney(isObject(cart.price) ? cart.price.total : undefined) ||
+      orderTotal(record.order) ||
+      toMoney(isObject(source) && isObject(source.price) ? source.price.total : undefined) ||
       defaultAmount
     );
   }
