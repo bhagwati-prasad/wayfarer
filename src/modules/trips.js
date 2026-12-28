@@ -290,7 +290,13 @@ const DISRUPTION_OPTION_TYPES = Object.freeze(['accept', 'alternative', 'refund'
 const REQUEST_STATUSES = Object.freeze(['submitted', 'in_progress', 'done', 'rejected']);
 const ALERT_CHANNELS = Object.freeze(['push', 'sms', 'email', 'whatsapp']);
 const CABINS = Object.freeze(['economy', 'premium_economy', 'business', 'first']);
-const DOCUMENT_TYPES = Object.freeze(['passport', 'national_id', 'visa', 'driving_licence', 'other']);
+const DOCUMENT_TYPES = Object.freeze([
+  'passport',
+  'national_id',
+  'visa',
+  'driving_licence',
+  'other',
+]);
 /** Traveler fields a name correction may carry. */
 const NAME_FIELDS = Object.freeze(['firstName', 'middleName', 'lastName', 'secondLastName']);
 const CORRECTION_FIELDS = Object.freeze([...NAME_FIELDS, 'title', 'gender', 'dob']);
@@ -470,9 +476,7 @@ function requireId(value, path) {
 function objectArg(value, path) {
   if (value === undefined || value === null) return {};
   if (!isPlainObject(value)) {
-    throw invalid(`${path} must be an object`, [
-      issue(path, 'type', `${path} must be an object`),
-    ]);
+    throw invalid(`${path} must be an object`, [issue(path, 'type', `${path} must be an object`)]);
   }
   return value;
 }
@@ -493,8 +497,10 @@ function idList(value, path, issues) {
   const out = [];
   value.forEach((entry, i) => {
     const id = str(entry);
-    if (!id) issues.push(issue(`${path}[${i}]`, 'type', `${path}[${i}] must be a non-empty string`));
-    else if (out.includes(id)) issues.push(issue(`${path}[${i}]`, 'duplicate', `${id} is repeated`));
+    if (!id)
+      issues.push(issue(`${path}[${i}]`, 'type', `${path}[${i}] must be a non-empty string`));
+    else if (out.includes(id))
+      issues.push(issue(`${path}[${i}]`, 'duplicate', `${id} is repeated`));
     else out.push(id);
   });
   return out;
@@ -1230,10 +1236,7 @@ export function createTripsModule(ctx) {
       ? refunds
       : [...before.filter((r) => !refunds.some((n) => n.id === r.id)), ...refunds];
     if (changed.length || merged.length !== before.length) {
-      commit(
-        (s) => ({ ...s, refunds: { ...s.refunds, [bookingId]: merged } }),
-        'trips/refunds'
-      );
+      commit((s) => ({ ...s, refunds: { ...s.refunds, [bookingId]: merged } }), 'trips/refunds');
     }
     return changed;
   }
@@ -1331,7 +1334,8 @@ export function createTripsModule(ctx) {
       } else if (isDomainBooking(row)) {
         trip = toTripRecord(row, now);
       }
-      if (trip && !trips.some((t) => t.id === /** @type {TripRecord} */ (trip).id)) trips.push(trip);
+      if (trip && !trips.some((t) => t.id === /** @type {TripRecord} */ (trip).id))
+        trips.push(trip);
     }
     const next = str(body.cursor) || str(meta.cursor) || str(meta.nextCursor);
     const totalValue = [body.total, meta.total].find((v) => Number.isInteger(v) && v >= 0);
@@ -1897,7 +1901,11 @@ export function createTripsModule(ctx) {
         .filter((slice) => str(slice.sliceId))
         .map((slice) => {
           /** @type {Record<string, any>} */
-          const entry = { ...slice, sliceId: str(slice.sliceId), changeable: slice.changeable === true };
+          const entry = {
+            ...slice,
+            sliceId: str(slice.sliceId),
+            changeable: slice.changeable === true,
+          };
           const penalty = asMoney(slice.penalty);
           if (penalty) entry.penalty = penalty;
           else delete entry.penalty;
@@ -1912,14 +1920,20 @@ export function createTripsModule(ctx) {
         slices,
         passengers: objects(data.passengers)
           .filter((pax) => str(pax.passengerId))
-          .map((pax) => ({ passengerId: str(pax.passengerId), changeable: pax.changeable === true })),
+          .map((pax) => ({
+            passengerId: str(pax.passengerId),
+            changeable: pax.changeable === true,
+          })),
         notes: strings(data.notes),
       };
     } else {
       throw malformed('change options document');
     }
     if (isCurrent(gen)) {
-      commit((s) => ({ ...s, changeOptions: { ...options, bookingId: id } }), 'trips/changeOptions');
+      commit(
+        (s) => ({ ...s, changeOptions: { ...options, bookingId: id } }),
+        'trips/changeOptions'
+      );
     }
     return options;
   }
@@ -1969,7 +1983,9 @@ export function createTripsModule(ctx) {
     const wanted = /** @type {string[]} */ (sliceIds);
     wanted.forEach((sliceId, i) => {
       if (!slices.some((slice) => slice.id === sliceId)) {
-        issues.push(issue(`sliceIds[${i}]`, 'unknown', `${sliceId} is not a slice of this booking`));
+        issues.push(
+          issue(`sliceIds[${i}]`, 'unknown', `${sliceId} is not a slice of this booking`)
+        );
         return;
       }
       const date = own(p.dates, sliceId);
@@ -2014,7 +2030,8 @@ export function createTripsModule(ctx) {
         : countPax(travelers);
     const firstSegment = objects(chosen[0] && chosen[0].segments)[0];
     const cabin =
-      p.cabin || (firstSegment && CABINS.includes(firstSegment.cabin) ? firstSegment.cabin : 'economy');
+      p.cabin ||
+      (firstSegment && CABINS.includes(firstSegment.cabin) ? firstSegment.cabin : 'economy');
     /** @type {SearchParams} */
     const searchParams = /** @type {any} */ ({
       tripType: tripTypeOf(legs),
@@ -2166,7 +2183,11 @@ export function createTripsModule(ctx) {
     let paid;
     if (isPositive(quote.total)) {
       const port = paymentsPort();
-      paid = await port.pay(bookingId, /** @type {any} */ (payParams(o.payment, 'change', quote)), ui);
+      paid = await port.pay(
+        bookingId,
+        /** @type {any} */ (payParams(o.payment, 'change', quote)),
+        ui
+      );
       alive();
     }
     const gen = generation;
@@ -2253,14 +2274,20 @@ export function createTripsModule(ctx) {
       (passengerIds || []).forEach((passengerId, i) => {
         if (travelers.length && !travelers.some((traveler) => traveler.id === passengerId)) {
           issues.push(
-            issue(`passengerIds[${i}]`, 'unknown', `${passengerId} is not a traveler of this booking`)
+            issue(
+              `passengerIds[${i}]`,
+              'unknown',
+              `${passengerId} is not a traveler of this booking`
+            )
           );
         }
       });
       const slices = slicesOf(known);
       (sliceIds || []).forEach((sliceId, i) => {
         if (slices.length && !slices.some((slice) => slice.id === sliceId)) {
-          issues.push(issue(`sliceIds[${i}]`, 'unknown', `${sliceId} is not a slice of this booking`));
+          issues.push(
+            issue(`sliceIds[${i}]`, 'unknown', `${sliceId} is not a slice of this booking`)
+          );
         }
       });
     }
@@ -2487,7 +2514,10 @@ export function createTripsModule(ctx) {
     alive();
     const id = requireId(refundId, 'refundId');
     const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('trips.refundStatus', { id }), requestOpts(opts));
+    const res = await ctx.http.get(
+      ctx.endpoints.get('trips.refundStatus', { id }),
+      requestOpts(opts)
+    );
     const state = read();
     const knownBooking = Object.keys(state.refunds).find((bookingId) =>
       /** @type {Refund[]} */ (state.refunds[bookingId]).some((r) => r.id === id)
@@ -2526,7 +2556,8 @@ export function createTripsModule(ctx) {
       (row) => row.status === 'open' && !before.some((known) => known.id === row.id)
     );
     commit((s) => ({ ...s, disruptions: { ...s.disruptions, [id]: rows } }), 'trips/disruptions');
-    for (const disruption of fresh) ctx.events.emit('trip:disruption', { bookingId: id, disruption });
+    for (const disruption of fresh)
+      ctx.events.emit('trip:disruption', { bookingId: id, disruption });
     return rows;
   }
 
@@ -2860,7 +2891,9 @@ export function createTripsModule(ctx) {
           else fields[key] = String(value).trim();
         } else if (key === 'gender') {
           if (!['M', 'F', 'X'].includes(/** @type {string} */ (value))) {
-            issues.push(issue(path, 'enum', 'gender must be M, F or X', { allowed: ['M', 'F', 'X'] }));
+            issues.push(
+              issue(path, 'enum', 'gender must be M, F or X', { allowed: ['M', 'F', 'X'] })
+            );
           } else fields.gender = value;
         } else if (key === 'dob') {
           if (!isDateStr(value) || /** @type {string} */ (value) > todayIn(undefined, ctx.now())) {
@@ -2998,7 +3031,9 @@ export function createTripsModule(ctx) {
     const trip = await loadTrip(id, opts, { raw: true });
     alive();
     // the whole contact travels (a PATCH replaces it); the GST details only when they are changed
-    const before = /** @type {Record<string, any>} */ (isPlainObject(trip.contact) ? trip.contact : {});
+    const before = /** @type {Record<string, any>} */ (
+      isPlainObject(trip.contact) ? trip.contact : {}
+    );
     /** @type {Record<string, any>} */
     const merged = { ...before, ...contact };
     if (contact.gst === undefined) delete merged.gst;
@@ -3095,7 +3130,9 @@ export function createTripsModule(ctx) {
     const issues = [];
     const passengerIds = idList(p.passengerIds, 'passengerIds', issues);
     if (p.passengerIds === undefined || p.passengerIds === null || passengerIds?.length === 0) {
-      issues.push(issue('passengerIds', 'required', 'passengerIds must name at least one traveler'));
+      issues.push(
+        issue('passengerIds', 'required', 'passengerIds must name at least one traveler')
+      );
     }
     (passengerIds || []).forEach((passengerId, i) =>
       checkPassenger(id, passengerId, `passengerIds[${i}]`, issues)
@@ -3151,7 +3188,11 @@ export function createTripsModule(ctx) {
         attachments.forEach((entry, i) => {
           if (!isBlob(entry) && !str(entry) && !isPlainObject(entry)) {
             issues.push(
-              issue(`attachments[${i}]`, 'type', 'an attachment is a file, a reference or an object')
+              issue(
+                `attachments[${i}]`,
+                'type',
+                'an attachment is a file, a reference or an object'
+              )
             );
           }
         });
@@ -3354,7 +3395,9 @@ export function createTripsModule(ctx) {
         details: { bookingId: id, status: trip.status },
       });
     }
-    const ticketed = objects(trip.tickets).some((ticket) => (ticket.status || 'issued') === 'issued');
+    const ticketed = objects(trip.tickets).some(
+      (ticket) => (ticket.status || 'issued') === 'issued'
+    );
     if (!ticketed && DELETABLE_STATUSES.includes(trip.status)) {
       const gen = generation;
       await ctx.http.delete(ctx.endpoints.get('trips.void', { id }), requestOpts(opts));
@@ -3415,7 +3458,9 @@ export function createTripsModule(ctx) {
     /** @type {ValidationIssue[]} */
     const issues = [];
     if (!Number.isInteger(p.score) || p.score < 1 || p.score > 5) {
-      issues.push(issue('score', 'range', 'score must be an integer from 1 to 5', { min: 1, max: 5 }));
+      issues.push(
+        issue('score', 'range', 'score must be an integer from 1 to 5', { min: 1, max: 5 })
+      );
     }
     const comment = optionalNote(p.comment, 'comment', issues);
     assertValid(issues, 'rating');
