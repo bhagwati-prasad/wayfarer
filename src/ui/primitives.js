@@ -925,38 +925,43 @@ function toaster(ui) {
           settle();
         }
       },
-      view: (state, act, { h: el, t, cls, icon }) => {
+      view: (state, act, { h: el, t, cls, icon, template }) => {
         const list = toList(state.toasts).filter(isObject);
         /** @param {any} item */
         const row = (item) => {
           const type = TOAST_TYPES.includes(item.type) ? item.type : 'info';
+          const dismiss = () => act.dismiss(item.id, 'user');
+          const activate = () => act.activate(item.id);
+          // hosts replace what a toast looks like with the `toast` partial
           return el(
             'div',
             { key: item.id, class: cls('item', [type]), dataset: { toast: item.id } },
-            icon(type, { class: cls('icon') }),
-            el(
-              'span',
-              { class: ui.cls('visually-hidden') },
-              `${t(/** @type {Record<string, string>} */ (TOAST_LABEL)[type])}: `
-            ),
-            el('span', { class: cls('message') }, String(item.message)),
-            isObject(item.action)
-              ? el(
-                  'button',
-                  { type: 'button', class: cls('action'), onClick: () => act.activate(item.id) },
-                  String(item.action.label)
-                )
-              : null,
-            el(
-              'button',
-              {
-                type: 'button',
-                class: cls('dismiss'),
-                'aria-label': t('ui.dismiss'),
-                onClick: () => act.dismiss(item.id, 'user'),
-              },
-              icon('close')
-            )
+            template('toast', { ...item, type, dismiss, activate }, () => [
+              icon(type, { class: cls('icon') }),
+              el(
+                'span',
+                { class: ui.cls('visually-hidden') },
+                `${t(/** @type {Record<string, string>} */ (TOAST_LABEL)[type])}: `
+              ),
+              el('span', { class: cls('message') }, String(item.message)),
+              isObject(item.action)
+                ? el(
+                    'button',
+                    { type: 'button', class: cls('action'), onClick: activate },
+                    String(item.action.label)
+                  )
+                : null,
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: cls('dismiss'),
+                  'aria-label': t('ui.dismiss'),
+                  onClick: dismiss,
+                },
+                icon('close')
+              ),
+            ])
           );
         };
         return el(
@@ -1003,13 +1008,17 @@ function toaster(ui) {
  * for the other types. A toast leaves by itself after `durationMs` (default 5 s; 8 s for a
  * warning, 10 s for an error; `0` keeps it until dismissed); the timers pause while the pointer or
  * the keyboard focus is on the stack. `action` adds a button that runs `onClick` and dismisses the
- * toast (unless it returns `false`). Without a document the stack is headless: state and timers
- * work, nothing is rendered. Effects: dom (portal) · state `ui.toasts` · timer (cleared on
+ * toast (unless it returns `false`). Hosts restyle a toast with the `toast` partial (`{ id,
+ * message, type, action, dismiss(), activate() }`). Without a document the stack is headless:
+ * state and timers work, nothing is rendered. The returned function carries the toast's `id` and
+ * the `stack`: the handle of the builder behind all toasts of the ui (state `{ toasts, paused }`,
+ * actions `dismiss(id)`, `activate(id)`, `clear()`, `pause()`, `resume()`), which is what a host
+ * drawing the toasts itself drives. Effects: dom (portal) · state `ui.toasts` · timer (cleared on
  * dismissal and with the ui).
  * @param {UI} ui
  * @param {string} message
  * @param {{ type?: 'info'|'success'|'warning'|'error', durationMs?: number, action?: { label: string, onClick?: () => unknown } }} [options]
- * @returns {(() => void) & { id: string }} dismiss (idempotent); `id` is the toast's id in state
+ * @returns {(() => void) & { id: string, stack: Handle }} dismiss (idempotent)
  * @throws {ConfigError} on a bad or destroyed ui
  */
 export function toast(ui, message, options = {}) {
@@ -1019,7 +1028,7 @@ export function toast(ui, message, options = {}) {
   const dismiss = () => {
     if (!stack.destroyed && typeof id === 'string') stack.actions.dismiss(id, 'api');
   };
-  return Object.assign(dismiss, { id: typeof id === 'string' ? id : '' });
+  return Object.assign(dismiss, { id: typeof id === 'string' ? id : '', stack });
 }
 
 // ── countdown ───────────────────────────────────────────────────────────────────────────────────
@@ -2503,10 +2512,11 @@ export function badge(ui, text, variant = 'neutral') {
 }
 
 /**
- * The URL of an airline logo: `options.src`, else the ui's logo URL template
- * (`ui.options.airlineLogoUrl`: a string with `{code}` and `{size}`, or a function), else the
- * `airlineLogoUrl` partial, else the client's `places.airlines.logoUrl`. Checked against the URL
- * allow-list for images.
+ * The URL of an airline logo: `options.src`, else the ui's logo URL template, else the client's
+ * `places.airlines.logoUrl`. The template is a ui option: the `airlineLogoUrl` partial
+ * (`createUI(client, { templates: { airlineLogoUrl: ({ code, size }) => url } })`, or
+ * `ui.registerTemplate`), and `ui.options.airlineLogoUrl` (a string with `{code}` and `{size}`,
+ * or a function) where the ui carries one. Checked against the URL allow-list for images.
  * @param {UI} ui @param {string} code @param {number} size @param {Record<string, any>} o
  * @returns {string|null}
  */
@@ -2532,9 +2542,11 @@ function logoUrl(ui, code, size, o) {
 }
 
 /**
- * Airline logo with a text fallback: an image when a logo URL is known (see `options.src`; else
- * the ui's logo URL template, the `airlineLogoUrl` partial or `client.places.airlines.logoUrl`),
- * and the airline code in its place when there is none or the image fails to load. The image's
+ * Airline logo with a text fallback: an image when a logo URL is known, and the airline code in
+ * its place when there is none or the image fails to load. The URL comes from the ui's logo URL
+ * template, a ui option: `createUI(client, { templates: { airlineLogoUrl: ({ code, size }) =>
+ * url } })` (or `ui.registerTemplate('airlineLogoUrl', fn)`); without one, from the client's
+ * `places.airlines.logoUrl(code, { size })`; `options.src` overrides both for one logo. The image's
  * text alternative is "<name> logo" (the name defaults to the code); `decorative: true` hides
  * the logo from assistive technology when the name is printed next to it. A pure atom.
  * Effects: none (the browser loads the image).
@@ -2862,6 +2874,7 @@ function buildFloating(ui, kind, anchor, options) {
       release();
       ctx.set({ open: false });
       if (target && !hover) target.setAttribute('aria-expanded', 'false');
+      ctx.flush();
       ctx.emit('close', { reason });
       invoke(ctx.options.onClose, reason);
     };
@@ -2891,10 +2904,9 @@ function buildFloating(ui, kind, anchor, options) {
         if (hover) cancel();
       },
       leave() {
-        if (hover && !manual)
-          actions.hide(
-            Number(ctx.options.hideDelayMs) >= 0 ? Number(ctx.options.hideDelayMs) : 100
-          );
+        if (!hover || manual) return;
+        const wait = Number(ctx.options.hideDelayMs);
+        actions.hide(wait >= 0 ? wait : 100);
       },
     };
 
@@ -3007,7 +3019,9 @@ function buildFloating(ui, kind, anchor, options) {
  * @param {UI} ui
  * @param {Element|string|null} el  The element described (`null`: headless).
  * @param {string} text
- * @param {{ placement?: 'top'|'bottom'|'start'|'end', align?: 'start'|'center'|'end', delayMs?: number, hideDelayMs?: number, gap?: number, disabled?: boolean, trigger?: 'hover'|'manual' }} [options]
+ * @param {{ placement?: 'top'|'bottom'|'start'|'end', align?: 'start'|'center'|'end', delayMs?: number, hideDelayMs?: number, gap?: number, disabled?: boolean, trigger?: 'hover'|'manual', container?: Element|string }} [options]
+ *   `trigger: 'manual'` leaves showing and hiding to `show()` / `hide()`; `container` is where
+ *   the bubble is rendered (default: the ui's portal).
  * @returns {Handle & { show: (delayMs?: number) => void, hide: () => void }}
  * @throws {ConfigError} on a bad ui or an anchor that is not an element · {ValidationError} when
  *   the selector matches nothing
@@ -3031,7 +3045,9 @@ export function tooltip(ui, el, text, options = {}) {
  * @param {UI} ui
  * @param {Element|string|null} el  The element the popover belongs to (`null`: headless).
  * @param {VChild|((api: { close: () => void }) => VChild)} content
- * @param {{ trigger?: 'click'|'hover'|'manual', placement?: 'top'|'bottom'|'start'|'end', align?: 'start'|'center'|'end', label?: string, showClose?: boolean, trapFocus?: boolean, delayMs?: number, hideDelayMs?: number, gap?: number, disabled?: boolean, onOpen?: () => void, onClose?: (reason: string) => void }} [options]
+ * @param {{ trigger?: 'click'|'hover'|'manual', placement?: 'top'|'bottom'|'start'|'end', align?: 'start'|'center'|'end', label?: string, showClose?: boolean, trapFocus?: boolean, delayMs?: number, hideDelayMs?: number, gap?: number, disabled?: boolean, onOpen?: () => void, onClose?: (reason: string) => void, container?: Element|string }} [options]
+ *   `label` names the dialog (default "More information"); `trapFocus: false` leaves the focus
+ *   where it is; `container` is where the bubble is rendered (default: the ui's portal).
  * @returns {Handle & { show: () => void, hide: () => void, toggle: () => void }}
  * @throws {ConfigError|ValidationError} as `tooltip`
  */

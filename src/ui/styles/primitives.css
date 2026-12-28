@@ -803,9 +803,15 @@
   font-size: var(--wf-font-size-lg);
 }
 
-.wf-empty-state__text,
+.wf-empty-state__text {
+  --wf-empty-state-width: 36rem;
+  max-inline-size: var(--wf-empty-state-width);
+  color: var(--wf-color-muted);
+}
+
 .wf-error-state__text {
-  max-inline-size: 36rem;
+  --wf-error-state-width: 36rem;
+  max-inline-size: var(--wf-error-state-width);
   color: var(--wf-color-muted);
 }
 

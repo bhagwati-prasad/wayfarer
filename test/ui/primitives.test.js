@@ -1045,6 +1045,55 @@ describe('toast', () => {
     expect(left()).toEqual([]);
   });
 
+  it('hands out the stack for hosts that draw or steer the toasts themselves', async () => {
+    vi.useFakeTimers();
+    const { ui, client } = setup();
+    const left = () => client.store.getState().ui.toasts.map((t) => t.message);
+    const undo = vi.fn();
+    const first = ui.toast('One', { durationMs: 1000, action: { label: 'Undo', onClick: undo } });
+    const second = ui.toast('Two', { durationMs: 1000 });
+    const { stack } = first;
+    expect(second.stack).toBe(stack);
+    expect(stack.name).toBe('toast');
+    expect(stack.getState().toasts).toBe(client.store.getState().ui.toasts);
+    // paused by the host: nothing times out until it resumes
+    stack.actions.pause();
+    expect(stack.getState().paused).toBe(true);
+    vi.advanceTimersByTime(60000);
+    expect(left()).toEqual(['One', 'Two']);
+    stack.actions.resume();
+    vi.advanceTimersByTime(999);
+    expect(left()).toEqual(['One', 'Two']);
+    stack.actions.activate(first.id);
+    expect(undo).toHaveBeenCalledTimes(1);
+    expect(left()).toEqual(['Two']);
+    const seen = vi.fn();
+    stack.on('dismiss', seen);
+    stack.actions.dismiss(second.id, 'host');
+    expect(seen).toHaveBeenCalledWith({ id: second.id, reason: 'host' });
+    ui.toast('Three');
+    ui.toast('Four');
+    stack.actions.clear();
+    expect(left()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // the look of a toast is a partial
+    ui.registerTemplate('toast', (data, el) =>
+      el(
+        'button',
+        { type: 'button', class: 'host-toast', onClick: data.dismiss },
+        `${data.type}: ${data.message}`
+      )
+    );
+    ui.toast('Custom', { type: 'warning' });
+    await settle();
+    const custom = /** @type {HTMLElement} */ (portalOf().querySelector('.host-toast'));
+    expect(custom.textContent).toBe('warning: Custom');
+    expect(custom.parentElement?.className).toBe('wf-toast__item wf-toast__item--warning');
+    click(custom);
+    expect(left()).toEqual([]);
+  });
+
   it('keeps at most five and follows what the store holds', async () => {
     vi.useFakeTimers();
     const { ui, client } = setup();
@@ -2631,6 +2680,22 @@ describe('airlineLogo', () => {
       throw new ValidationError('bad code', { issues: [] });
     });
     expect(mountAtom(ui, ui.airlineLogo('??')).textContent).toBe('??');
+  });
+
+  it('takes its logo URL template from the options of the ui', () => {
+    const { ui } = setup(
+      {},
+      {
+        templates: {
+          airlineLogoUrl: ({ code, size }) => `https://logos.example/${size}/${code}.png`,
+        },
+      }
+    );
+    const box = mountAtom(ui, [ui.airlineLogo('ai'), ui.airlineLogo('BA', { size: 40 })]);
+    expect(Array.from(box.querySelectorAll('img'), (img) => img.getAttribute('src'))).toEqual([
+      'https://logos.example/24/AI.png',
+      'https://logos.example/40/BA.png',
+    ]);
   });
 
   it('shows the code when there is no logo at all, and can be decoration', () => {
@@ -4401,7 +4466,7 @@ describe('styles/primitives.css', () => {
     for (const name of own) {
       expect(defined.has(name), name).toBe(false);
       expect(name).toMatch(
-        /^--wf-(modal|sheet|toast|range-slider|tooltip|popover|phone-input)-[a-z-]+$/
+        /^--wf-(modal|sheet|toast|range-slider|empty-state|error-state|tooltip|popover|phone-input)-[a-z-]+$/
       );
     }
     for (const [, name] of code.matchAll(/var\((--wf-[\w-]+)/g)) {
