@@ -10,17 +10,17 @@
  * storage: ids, the intent, the picked offers and ancillaries — never a booking or traveler record,
  * never a catalogue), saved instruments, receipt and refunds, and it emits the `payment:*` events.
  * Challenge markup the backend sends (`action.html`) is never given the page's origin unless the
- * host opts in (`actionHtmlMode`). It must
- * stay isolated: nothing under `src/modules` may import it and it imports nothing from there (the
- * booking step after a successful payment is the optional `onPaid` callback); it only uses
- * `src/errors`, `src/utils` and type references. Card numbers, CVCs and gateway tokens never enter
- * the store, storage or a log line; the gateway client secret stays in memory (on the current
- * intent) and is never persisted or logged. Money is never moved twice by the SDK: intent creation
- * carries a deterministic `Idempotency-Key`, a confirm is never retried automatically (and a double
- * submit shares the confirm in flight), and what a gateway adapter reports is mapped to the SDK's
- * statuses and `PaymentError` reasons before anything is recorded. The port never calls `fetch`
- * itself (the injected `http` does), touches `window` / `document` at call time only (SSR‑safe),
- * keeps no module‑level mutable state and raises only the error classes of `src/errors/index.js`.
+ * host opts in (`actionHtmlMode`). It must stay isolated: nothing under `src/modules` may import
+ * it and it imports nothing from there (the booking step after a successful payment is the
+ * optional `onPaid` callback); it only uses `src/errors`, `src/utils` and type references. Card
+ * numbers, CVCs and gateway tokens never enter the store, storage or a log line; the gateway
+ * client secret stays in memory (on the current intent) and is never persisted or logged. Money
+ * is never moved twice by the SDK: intent creation carries a deterministic `Idempotency-Key`, a
+ * confirm is never retried automatically (and a double submit shares the confirm in flight), and
+ * what a gateway adapter reports is mapped to the SDK's statuses and `PaymentError` reasons before
+ * anything is recorded. The port never calls `fetch` itself (the injected `http` does), touches
+ * `window` / `document` at call time only (SSR‑safe), keeps no module‑level mutable state and
+ * raises only the error classes of `src/errors/index.js`.
  */
 
 import {
@@ -97,8 +97,10 @@ import { cardBrand as detectCardBrand, schemas, validate } from '../utils/valida
  *   for symmetry with `createClient`; the port reads nothing from it).
  * @property {import('../core/endpoints.js').Endpoints} [endpoints]  Endpoint table (the documented
  *   default paths when absent; a missing `payments.*` key is registered with its default).
- * @property {{ get: (key: string) => unknown, set: (key: string, value: unknown, options?: { ttlMs?: number }) => void, remove: (key: string) => void }} [storage]
+ * @property {{ get: (key: string) => unknown, set: (key: string, value: unknown, options?: { ttlMs?: number }) => void, remove: (key: string) => void, isAvailable?: () => boolean }} [storage]
  *   Storage facade for the redirect round trip (in memory when absent: nothing survives a reload).
+ *   `isAvailable() === false` says its writes do not outlive the page (the SDK facade after a
+ *   fallback to memory): the round‑trip state is then reported as not saved (`persisted: false`).
  * @property {{ guard: (key: string, fn: Function) => Function }} [access]  Access guard; network
  *   functions are gated under `payments.<fn>` (docs/README.md §1).
  * @property {{ debug?: Function, info?: Function, warn?: Function, error?: Function }} [logger]
@@ -125,7 +127,8 @@ import { cardBrand as detectCardBrand, schemas, validate } from '../utils/valida
  * @property {'data'|'sandbox'|'srcdoc'} [actionHtmlMode]  How the markup of a challenge
  *   (`action.html`) is framed when no gateway adapter drives it. `'data'` (default): a `data:` URL
  *   document — an opaque origin that cannot reach the page, while the issuer page it posts to loads
- *   as an ordinary third‑party frame with its own cookies (the page's CSP needs `frame-src data:`).
+ *   as an ordinary third‑party frame with its own cookies (the page's CSP needs `frame-src data:`;
+ *   when the browser reports that it blocked the frame, the markup is shown as `'sandbox'` does).
  *   `'sandbox'`: `srcdoc` in a sandbox without `allow-same-origin`, for a CSP that cannot allow
  *   `data:` frames (the issuer page then runs without cookies or storage, which some issuers need).
  *   `'srcdoc'`: plain `srcdoc`, a frame of the page's own origin — the markup can script the page,
@@ -825,7 +828,11 @@ function fallbackEndpoints() {
   };
 }
 
-/** Storage used when `attach()` receives none (nothing survives a reload). */
+/**
+ * Storage used when `attach()` receives none. Nothing in it survives a reload, and it says so
+ * (`isAvailable()` is `false`, as for the SDK facade after its fallback to memory): `persist`
+ * then reports that the checkout will not be there after a navigation.
+ */
 function memoryStorage() {
   /** @type {Map<string, unknown>} */
   const data = new Map();
@@ -838,6 +845,7 @@ function memoryStorage() {
     remove: (/** @type {string} */ key) => {
       data.delete(key);
     },
+    isAvailable: () => false,
   };
 }
 
@@ -2403,7 +2411,11 @@ export function createPayments(options = {}) {
    * Render a 3‑DS challenge as an iframe into the host: `action.url` (http(s) only) as an ordinary
    * frame, else `action.html` framed as `actionHtmlMode` says — by default a `data:` document,
    * whose opaque origin keeps the markup away from the page that embeds it. Every frame gets a
-   * title, sends no referrer and is delegated only what an issuer needs (`FRAME_ALLOW`).
+   * title, sends no referrer and is delegated only what an issuer needs (`FRAME_ALLOW`). A page
+   * whose Content‑Security‑Policy blocks `data:` frames would leave the customer in front of an
+   * empty frame until the challenge expires: the violation the browser reports is taken as the
+   * cue to show the markup in a sandboxed `srcdoc` frame instead (as `actionHtmlMode: 'sandbox'`
+   * — still an opaque origin, never the page's own).
    * @param {NonNullable<typeof a>} at
    * @param {any} host
    * @param {PaymentAction} action
@@ -2419,22 +2431,59 @@ export function createPayments(options = {}) {
         details: { actionType: action.type },
       });
     }
-    const frame = doc.createElement('iframe');
-    frame.className = 'wf-payment-action__frame';
-    frame.setAttribute('title', FRAME_TITLE);
-    frame.setAttribute('referrerpolicy', FRAME_REFERRER_POLICY);
-    frame.setAttribute('allow', FRAME_ALLOW);
-    frame.setAttribute('data-wf-payment-action', String(action.type));
-    if (url) {
-      frame.setAttribute('src', url);
-    } else if (actionHtmlMode === 'data') {
-      frame.setAttribute('src', htmlDataUrl(/** @type {string} */ (html)));
-    } else {
-      if (actionHtmlMode === 'sandbox') frame.setAttribute('sandbox', FRAME_SANDBOX);
-      frame.setAttribute('srcdoc', /** @type {string} */ (html));
+    /** @param {'data'|'sandbox'|'srcdoc'} mode how the markup is framed (unused for a URL) */
+    const build = (mode) => {
+      const el = doc.createElement('iframe');
+      el.className = 'wf-payment-action__frame';
+      el.setAttribute('title', FRAME_TITLE);
+      el.setAttribute('referrerpolicy', FRAME_REFERRER_POLICY);
+      el.setAttribute('allow', FRAME_ALLOW);
+      el.setAttribute('data-wf-payment-action', String(action.type));
+      if (url) {
+        el.setAttribute('src', url);
+      } else if (mode === 'data') {
+        el.setAttribute('src', htmlDataUrl(/** @type {string} */ (html)));
+      } else {
+        if (mode === 'sandbox') el.setAttribute('sandbox', FRAME_SANDBOX);
+        el.setAttribute('srcdoc', /** @type {string} */ (html));
+      }
+      return el;
+    };
+    let frame = build(actionHtmlMode);
+    /** @type {(() => void)|null} */
+    let unlisten = null;
+    if (!url && actionHtmlMode === 'data' && isFn(doc.addEventListener)) {
+      const onViolation = (/** @type {any} */ event) => {
+        const e = isObjectLike(event) ? event : {};
+        const directive = String(e.effectiveDirective || e.violatedDirective || '');
+        if (
+          e.disposition === 'report' ||
+          !/^data(:|$)/i.test(String(e.blockedURI ?? '')) ||
+          !/^(frame-src|child-src|default-src)\b/.test(directive)
+        ) {
+          return;
+        }
+        if (unlisten) unlisten();
+        log(at, 'warn', 'payments: the Content-Security-Policy of the page blocks data: frames', {
+          directive,
+          hint: "allow `frame-src data:` or set createPayments({ actionHtmlMode: 'sandbox' })",
+        });
+        const sandboxed = build('sandbox');
+        const parent = frame.parentNode;
+        if (parent && isFn(parent.replaceChild)) {
+          safe(() => parent.replaceChild(sandboxed, frame));
+          frame = sandboxed;
+        }
+      };
+      doc.addEventListener('securitypolicyviolation', onViolation);
+      unlisten = () => {
+        unlisten = null;
+        safe(() => doc.removeEventListener('securitypolicyviolation', onViolation));
+      };
     }
     host.appendChild(frame);
     const remove = () => {
+      if (unlisten) unlisten();
       detachNode(frame);
       at.cleanups.delete(remove);
     };
@@ -2572,9 +2621,11 @@ export function createPayments(options = {}) {
    * its failure rejects with the gateway's own `PaymentError`, and a customer who backed out
    * cancels the intent (`payment:cancelled`) — or, for an iframe without such an adapter, are
    * rendered into `container`: `action.url` (http(s)) as an ordinary frame, `action.html` isolated
-   * from the page as `actionHtmlMode` says (a `data:` frame by default). `upi_collect` /
+   * from the page as `actionHtmlMode` says (a `data:` frame by default; a sandboxed one when the
+   * page's Content‑Security‑Policy turns out to block `data:` frames). `upi_collect` /
    * `upi_intent` / `otp` / `poll` are watched by the SDK with a countdown from `action.expiresAt`
-   * (`payment.action.remainingMs`; a UPI intent is rendered into `container`, or its deep link
+   * (`payment.action.remainingMs`; a UPI intent is rendered into `container`, or — the state
+   * saved first, `onRedirect(link, { persisted })` not returning `false` — its deep link
    * opened). A step still open when the action expires rejects with
    * `PaymentError{reason:'expired'}`. Effects: dom (iframe / QR) · nav · storage
    * `payment.returnState` · state `payment.action` · timer · emit `payment:actionRequired`,
@@ -2706,7 +2757,10 @@ export function createPayments(options = {}) {
         view = renderUpi(at, host, action);
       } else {
         const link = safeDeepLink(action.deepLink);
-        if (link && !(isFn(u.onRedirect) && u.onRedirect(link) === false)) {
+        // The app switch may cost the page (a mobile browser discards it): the state is saved as
+        // for a redirect, and `onRedirect` hears the same `{ persisted }`.
+        const info = link ? { persisted: persist(at, current) === null } : null;
+        if (info && !(isFn(u.onRedirect) && u.onRedirect(link, info) === false)) {
           // Hand over to the UPI app; outside a browser there is nothing to open.
           safe(() => navigateTo(link));
         }
@@ -2969,6 +3023,8 @@ export function createPayments(options = {}) {
     // customer away before the port could post the confirmation (a redirect‑only method).
     const unconfirmed =
       intent.status === 'requires_confirmation' || intent.status === 'requires_method';
+    /** The gateway holds a payment for the unconfirmed intent (its proof, if any, was posted). */
+    let proven = false;
     if (
       (awaited || unconfirmed) &&
       adapter &&
@@ -3007,19 +3063,25 @@ export function createPayments(options = {}) {
           error: e,
         });
       }
-      if (
-        unconfirmed &&
-        outcome &&
-        (outcome.status === 'failed' || outcome.status === 'cancelled')
-      ) {
-        // Only a proof moves an intent nobody confirmed: an unpaid gateway session is also what a
-        // page that was merely reloaded finds, so the intent stays open and is handed back.
+      // A payment the gateway holds: it says so, or it is processing one it can name (a bare
+      // `processing` is also how an answer without a status reads).
+      const paid =
+        outcome !== null &&
+        (outcome.status === 'succeeded' ||
+          (outcome.status === 'processing' && outcome.payload !== null));
+      if (unconfirmed && outcome && !paid) {
+        // Only a payment moves an intent nobody confirmed: a gateway session that is unpaid, or
+        // still waits for the customer (who came back without completing the step), is also what
+        // a page that was merely reloaded finds, so the intent stays open and is handed back.
         log(at, 'debug', 'payments: the gateway holds no payment for the unconfirmed intent', {
           gateway: adapter.name,
           intentId: id,
         });
         outcome = null;
       }
+      // The gateway holds a payment for an intent the backend never saw confirmed: from here on
+      // the checkout must not be handed back as unpaid, whatever becomes of the request below.
+      if (unconfirmed && outcome) proven = true;
       if (outcome && outcome.payload) {
         try {
           intent = await confirmServer(at, id, { gatewayPayload: outcome.payload }, opts);
@@ -3040,9 +3102,15 @@ export function createPayments(options = {}) {
     }
 
     let final = settle(at, intent, 'intent/resumed');
-    if (final.status === 'requires_method' || final.status === 'requires_confirmation') {
+    if (
+      !proven &&
+      (final.status === 'requires_method' || final.status === 'requires_confirmation')
+    ) {
       // Never confirmed (the page was reloaded before the customer paid): no result is coming.
       // The checkout is handed back as it is; the intent id stays persisted for a later return.
+      // An intent the gateway holds a payment for is never handed back like this, even when the
+      // backend could not be told just now: it is watched until the backend has settled it, so
+      // the customer is not asked to pay a second time.
       /** @type {PaymentResult & { state?: object }} */
       const pending = { intent: final, booking: null };
       if (restored) pending.state = restored;
@@ -3510,13 +3578,17 @@ export function createPayments(options = {}) {
    * adapter read the return parameters and continues `waitForResult`. The adapter is asked for an
    * intent that awaits an action and for one the backend never saw confirmed (a gateway that took
    * the customer away itself): its proof is posted as `gatewayPayload`; a gateway that reports the
-   * awaited step as not completed rejects, while an unconfirmed intent it has no proof for stays
-   * open. Resolves `null` — without any network call or guest session — when there is nothing to
-   * resume, and `{ intent, booking: null, state? }` at once for an intent that is still
-   * unconfirmed (the page was reloaded mid‑checkout: there is no result to wait for; its id stays
-   * persisted). Calls made while one is running share it, so the saved state is consumed exactly
-   * once. Effects: net `GET /payments/{id}` ×n, possibly `POST /payments/{id}/confirm` · state
-   * restore + `payment` · storage consume `payment.returnState` · timer · emit per outcome.
+   * awaited step as not completed rejects. For an unconfirmed intent only a payment counts
+   * (`succeeded`, or `processing` with a payload): one the gateway holds no payment for — failed,
+   * cancelled, or a step the customer left open — stays open, and nothing is posted. Resolves
+   * `null` — without any network call or guest session — when there is nothing to resume, and
+   * `{ intent, booking: null, state? }` at once for an intent that is still unconfirmed (the page
+   * was reloaded mid‑checkout: there is no result to wait for; its id stays persisted) — never
+   * for one the gateway proved paid: that one is watched until the backend has settled it, also
+   * when the backend could not be told (`TimeoutError` when it never does). Calls made while one
+   * is running share it, so the saved state is consumed exactly once. Effects: net
+   * `GET /payments/{id}` ×n, possibly `POST /payments/{id}/confirm` · state restore + `payment` ·
+   * storage consume `payment.returnState` · timer · emit per outcome.
    * @param {{ url?: string, timeoutMs?: number, onPaid?: OnPaid }} [resumeOptions]  `url`: the
    *   return URL (default: the current page)
    * @param {RequestOpts} [opts]

@@ -12,16 +12,20 @@
  * PayPal method is available for a booking charged in a currency PayPal takes (not in INR, the
  * default). Amounts are computed exactly, in minor units (percentage surcharges and EMI instalments
  * rounded half up). What a booking owes is read from `db.collection('bookings')` when the booking
- * handlers keep the booking there (read only), else it is `options.amount`.
+ * handlers keep the booking there (read only; one that owes nothing there is paid: `409`), else it
+ * is `options.amount`.
  * Stored value — the wallet balance, loyalty points, gift cards and vouchers — lives in the
  * `wallet.balance`, `wallet.loyalty`, `wallet.giftCards` and `wallet.vouchers` collections of the
  * mock db (`options.db`, else a private one), in the shapes of the wallet handlers that own them:
  * a credit applied to a booking reserves nothing, and a payment that succeeds spends it there
  * (promotional credit before cash; a movement is added to `wallet.transactions` /
- * `wallet.loyaltyHistory`), so `GET /v1/me/wallet` shows it. A record that is missing is seeded
- * from this file's options, else — with a shared db — from the wallet fixtures the wallet handlers
- * seed, so both files find one state whichever is asked first; records already in the db are never
- * replaced. URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer
+ * `wallet.loyaltyHistory`), so `GET /v1/me/wallet` shows it. Records already in the db are never
+ * replaced. A record that is missing is seeded from this file's options when they name it. Without
+ * such an option a private db gets this file's defaults, while a shared db is left to the wallet
+ * handlers: they seed it — from their own options — when they are first asked, and until then
+ * this file reads the fixtures they seed by default without writing them (only a payment that has
+ * to spend stored value nobody seeded yet writes those fixtures), so both files find one state
+ * whichever is asked first. URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer
  * `{ data }` envelopes, failures RFC 9457 `application/problem+json` documents `{ type, title,
  * status, detail, code, requestId }`. Dev / test only: it never talks to a real gateway, keeps no
  * module‑level mutable state (bookings, intents and saved instruments live in the closure of one
@@ -85,12 +89,13 @@ import walletVouchersFixture from '../fixtures/wallet/vouchers.json';
  *   already paid (`409` on payment routes).
  * @property {{ balance?: Money, points?: number, pointValue?: string }} [wallet]  Stored value
  *   seeded while the db holds none: the cash balance and the points (default without a shared db:
- *   `1500.00 INR` and `4000` points; with one: the wallet fixtures). `pointValue` is what one point
- *   pays (default `0.25`; keep it in step with the wallet handlers' `pointValue`).
+ *   `1500.00 INR` and `4000` points; with one: whatever the wallet handlers seed — their fixtures
+ *   until they were asked). `pointValue` is what one point pays (default `0.25`; keep it in step
+ *   with the wallet handlers' `pointValue`).
  * @property {Record<string, Money>} [giftCards]  Gift card code → value, seeded while the db holds
- *   no gift card (default without a shared db: `GIFT500`; with one: the wallet fixture).
+ *   no gift card (default without a shared db: `GIFT500`; with one: the wallet handlers' cards).
  * @property {Record<string, Money>} [vouchers]  Voucher id → value, seeded while the db holds no
- *   voucher (default without a shared db: `vch_100`; with one: the wallet fixture).
+ *   voucher (default without a shared db: `vch_100`; with one: the wallet handlers' vouchers).
  * @property {PaymentMethod[]} [methods]  Payment methods of the market (default: the fixture), so
  *   another catalogue (gateways, surcharges, availability) can be mocked; it is served as given
  *   (the currency rule of the built‑in PayPal method does not apply to it).
@@ -330,56 +335,121 @@ export function createHandlers(options = {}) {
   }
 
   /**
-   * Make sure the stored value is there: each record / collection is seeded only while the db
-   * holds none (so what the wallet handlers or a test put there is never replaced), from this
-   * file's options, else — with a shared db — from the fixtures the wallet handlers seed.
+   * Whether the options of this file name the seed of a kind of stored value. Such a seed is
+   * written into a shared db too; without one, the records of a shared db are the wallet
+   * handlers' to seed.
    */
-  function seedStoredValue() {
-    if (!bag('balance').has(ME)) {
-      const own = toMoney(walletSeed.balance);
-      const cash = own || money(DEFAULT_WALLET.balance.amount, DEFAULT_WALLET.balance.currency);
-      bag('balance').set(
-        ME,
-        own || !shared ? { cash, promo: zero(cash), expiring: [] } : copy(walletBalanceFixture)
-      );
+  const ownSeed = Object.freeze({
+    balance: Boolean(toMoney(walletSeed.balance)),
+    loyalty: typeof walletSeed.points === 'number',
+    giftCards: isObject(o.giftCards),
+    vouchers: isObject(o.vouchers),
+  });
+
+  /**
+   * Whether the wallet handlers have seeded the shared db (the flag they keep in `wallet.meta`):
+   * a collection that is empty after that is empty on purpose, and stays so.
+   * @returns {boolean}
+   */
+  function walletSeeded() {
+    return shared && db.has('wallet.meta') && bag('meta').get('seeded') === true;
+  }
+
+  /** @returns {Record<string, any>} the wallet a db without one starts with (`WalletBalance`) */
+  function balanceSeed() {
+    if (shared && !ownSeed.balance) return copy(walletBalanceFixture);
+    const cash =
+      toMoney(walletSeed.balance) ||
+      money(DEFAULT_WALLET.balance.amount, DEFAULT_WALLET.balance.currency);
+    return { cash, promo: zero(cash), expiring: [] };
+  }
+
+  /** @returns {Record<string, any>} the loyalty status a db without one starts with (`LoyaltyStatus`) */
+  function loyaltySeed() {
+    if (shared && !ownSeed.loyalty) return copy(walletLoyaltyFixture);
+    const points = ownSeed.loyalty ? walletSeed.points : DEFAULT_WALLET.points;
+    const wallet = bag('balance').get(ME) || balanceSeed();
+    const { currency } = toMoney(wallet.cash) || DEFAULT_WALLET.balance;
+    return {
+      tier: 'Member',
+      points,
+      pointsValue: multiply(money(pointValue, currency), points),
+      benefits: [],
+    };
+  }
+
+  /** @returns {Record<string, any>[]} the gift cards a db without any starts with */
+  function giftCardSeed() {
+    if (shared && !ownSeed.giftCards) return walletSeeded() ? [] : copy(walletGiftCardsFixture);
+    return Object.entries(ownSeed.giftCards ? o.giftCards : DEFAULT_GIFT_CARDS)
+      .map(([code, balance]) => ({ code, balance: toMoney(balance) }))
+      .filter((row) => row.balance);
+  }
+
+  /** @returns {Record<string, any>[]} the vouchers a db without any starts with */
+  function voucherSeed() {
+    if (shared && !ownSeed.vouchers) return walletSeeded() ? [] : copy(walletVouchersFixture);
+    return Object.entries(ownSeed.vouchers ? o.vouchers : DEFAULT_VOUCHERS)
+      .map(([id, value]) => ({
+        id,
+        code: id.toUpperCase(),
+        amount: toMoney(value),
+        remaining: toMoney(value),
+        expiresAt: iso(now() + VOUCHER_TTL_MS),
+        source: 'goodwill',
+      }))
+      .filter((row) => row.remaining);
+  }
+
+  /**
+   * Write the stored value the db does not hold yet (records already there are never replaced).
+   * A db of this backend's own is filled at once, and so is a shared one for the kinds this
+   * file's options seed. The other records of a shared db are left for the wallet handlers, which
+   * seed them — from their own options — when they are first asked: until then they are read from
+   * the fixtures those handlers seed by default (`balanceOf`, …), and written only when a payment
+   * has to spend them (`all`).
+   * @param {boolean} [all]  write every missing kind, whoever would seed it
+   */
+  function seedStoredValue(all = false) {
+    const mine = (/** @type {keyof typeof ownSeed} */ kind) => all || !shared || ownSeed[kind];
+    if (!bag('balance').has(ME) && mine('balance')) bag('balance').set(ME, balanceSeed());
+    if (!bag('loyalty').has(ME) && mine('loyalty')) bag('loyalty').set(ME, loyaltySeed());
+    if (bag('giftCards').size === 0 && mine('giftCards')) {
+      for (const row of giftCardSeed()) bag('giftCards').set(codeKey(row.code), row);
     }
-    if (!bag('loyalty').has(ME)) {
-      const own = typeof walletSeed.points === 'number';
-      const points = own ? walletSeed.points : DEFAULT_WALLET.points;
-      const { currency } = toMoney(bag('balance').get(ME).cash) || DEFAULT_WALLET.balance;
-      bag('loyalty').set(
-        ME,
-        own || !shared
-          ? {
-              tier: 'Member',
-              points,
-              pointsValue: multiply(money(pointValue, currency), points),
-              benefits: [],
-            }
-          : copy(walletLoyaltyFixture)
-      );
+    if (bag('vouchers').size === 0 && mine('vouchers')) {
+      for (const row of voucherSeed()) bag('vouchers').set(String(row.id), row);
     }
-    if (bag('giftCards').size === 0) {
-      const own = isObject(o.giftCards) ? o.giftCards : shared ? null : DEFAULT_GIFT_CARDS;
-      const rows = own
-        ? Object.entries(own).map(([code, balance]) => ({ code, balance: toMoney(balance) }))
-        : copy(walletGiftCardsFixture);
-      for (const row of rows) if (row.balance) bag('giftCards').set(codeKey(row.code), row);
-    }
-    if (bag('vouchers').size === 0) {
-      const own = isObject(o.vouchers) ? o.vouchers : shared ? null : DEFAULT_VOUCHERS;
-      const rows = own
-        ? Object.entries(own).map(([id, value]) => ({
-            id,
-            code: id.toUpperCase(),
-            amount: toMoney(value),
-            remaining: toMoney(value),
-            expiresAt: iso(now() + VOUCHER_TTL_MS),
-            source: 'goodwill',
-          }))
-        : copy(walletVouchersFixture);
-      for (const row of rows) if (row.remaining) bag('vouchers').set(String(row.id), row);
-    }
+  }
+
+  /** @returns {Record<string, any>} the wallet of the customer, as it is now (read only) */
+  function balanceOf() {
+    seedStoredValue();
+    return bag('balance').get(ME) || balanceSeed();
+  }
+
+  /** @returns {Record<string, any>} the loyalty status of the customer, as it is now (read only) */
+  function loyaltyOf() {
+    seedStoredValue();
+    return bag('loyalty').get(ME) || loyaltySeed();
+  }
+
+  /** @param {unknown} code @returns {Record<string, any>|undefined} a gift card (read only) */
+  function giftCardOf(code) {
+    seedStoredValue();
+    const cards = bag('giftCards');
+    return cards.size > 0
+      ? cards.get(codeKey(code))
+      : giftCardSeed().find((row) => codeKey(row.code) === codeKey(code));
+  }
+
+  /** @param {unknown} id @returns {Record<string, any>|undefined} a voucher (read only) */
+  function voucherOf(id) {
+    seedStoredValue();
+    const vouchers = bag('vouchers');
+    return vouchers.size > 0
+      ? vouchers.get(String(id))
+      : voucherSeed().find((row) => String(row.id) === String(id));
   }
 
   /**
@@ -389,8 +459,7 @@ export function createHandlers(options = {}) {
    * @returns {{ promo: Money, cash: Money, total: Money }}
    */
   function walletFunds(currency) {
-    seedStoredValue();
-    const record = bag('balance').get(ME);
+    const record = balanceOf();
     const part = (/** @type {string} */ bucket) => {
       const held = toMoney(record[bucket]);
       return held && held.currency === currency ? held : money('0', currency);
@@ -402,14 +471,13 @@ export function createHandlers(options = {}) {
 
   /** @returns {number} the loyalty points of the customer */
   function pointsHeld() {
-    seedStoredValue();
-    const points = Number(bag('loyalty').get(ME).points);
+    const points = Number(loyaltyOf().points);
     return Number.isFinite(points) && points > 0 ? Math.floor(points) : 0;
   }
 
   /**
    * Add a movement to a history of the wallet handlers (newest last, as they store it). A shared
-   * history that is still empty is seeded from their fixture first, as they would have.
+   * history they have not seeded yet is seeded from their fixture first, as they would have.
    * @param {'transactions'|'loyaltyHistory'} name
    * @param {string} prefix  id prefix (`wtx`, `lty`)
    * @param {Record<string, any>[]} seedRows  the fixture, newest first
@@ -417,7 +485,7 @@ export function createHandlers(options = {}) {
    */
   function addMovement(name, prefix, seedRows, movement) {
     const history = bag(name);
-    if (shared && history.size === 0) {
+    if (shared && history.size === 0 && !walletSeeded()) {
       for (const row of copy(seedRows).reverse()) {
         row.id = str(row.id) || db.nextId(prefix);
         history.set(row.id, row);
@@ -462,7 +530,8 @@ export function createHandlers(options = {}) {
    */
   function spend(credits, bookingId) {
     if (credits.length === 0) return;
-    seedStoredValue();
+    // What is spent must be in the db: the records become real now, whoever would seed them.
+    seedStoredValue(true);
     for (const credit of credits) {
       const amount = money(credit.amount.amount, credit.amount.currency);
       if (credit.type === 'ota_wallet') {
@@ -645,9 +714,16 @@ export function createHandlers(options = {}) {
       };
       bookings.set(id, booking);
     }
-    const open = booking.status === 'pending_payment' || booking.status === 'on_hold';
+    let open = booking.status === 'pending_payment' || booking.status === 'on_hold';
     // What the booking handlers know of it comes first (a booking that is still to pay may change).
-    if (open && !booking.fixed) booking.amount = dueOf(id) || booking.amount;
+    if (open && !booking.fixed) {
+      const due = dueOf(id);
+      // A booking the db holds as fully paid owes nothing: it is not payable (no free intent).
+      if (due && isZero(due)) {
+        booking.status = 'paid';
+        open = false;
+      } else if (due) booking.amount = due;
+    }
     if (rule.payable && !open) {
       throw new Reply(409, 'BOOKING_FAILED', `Booking ${id} is no longer payable`, {
         stage: 'confirm',
@@ -777,7 +853,7 @@ export function createHandlers(options = {}) {
     const makers = {};
     if (input.voucherId !== undefined && input.voucherId !== null) {
       makers.voucher = () => {
-        const voucher = bag('vouchers').get(String(input.voucherId));
+        const voucher = voucherOf(input.voucherId);
         const value = voucher ? toMoney(voucher.remaining) : undefined;
         if (!value || value.currency !== currency || isZero(value) || isPast(voucher.expiresAt)) {
           throw new Reply(
@@ -791,7 +867,7 @@ export function createHandlers(options = {}) {
     }
     if (input.giftCardCode !== undefined && input.giftCardCode !== null) {
       makers.gift_card = () => {
-        const card = bag('giftCards').get(codeKey(input.giftCardCode));
+        const card = giftCardOf(input.giftCardCode);
         const value = card ? toMoney(card.balance) : undefined;
         // A card protected by a PIN is redeemed into the wallet first (this route takes no PIN).
         if (
@@ -853,7 +929,6 @@ export function createHandlers(options = {}) {
         return { amount: wanted };
       };
     }
-    seedStoredValue();
     const types = CREDIT_ORDER.filter((type) => makers[type]);
     if (types.length === 0) {
       throw new Reply(422, 'VALIDATION_FAILED', 'No credit to apply', {

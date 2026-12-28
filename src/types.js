@@ -1067,7 +1067,7 @@
  * UI hooks of `payments.pay` / `payments.retry` / `payments.handleAction` (docs/api/07-booking.md §2).
  * @typedef {Object} PaymentUiOptions
  * @property {HTMLElement} [container] host for iframe / QR
- * @property {(url: string, info?: { persisted: boolean }) => boolean|void} [onRedirect] return `false` to suppress the navigation (`info.persisted`: whether the checkout state was saved for the way back)
+ * @property {(url: string, info?: { persisted: boolean }) => boolean|void} [onRedirect] return `false` to suppress the navigation — a full-page redirect, or the hand-over to a UPI app (`info.persisted`: whether the checkout state was saved for the way back)
  * @property {(intent: PaymentIntent) => Booking|null|undefined|Promise<Booking|null|undefined>} [onPaid] booking step after a successful payment; what it resolves with is `booking` in the result
  */
 

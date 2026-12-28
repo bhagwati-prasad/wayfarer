@@ -1330,13 +1330,25 @@ describe('pay — UPI with polling (fake timers)', () => {
   it('UPI intent: onRedirect returning false keeps the SDK from opening the app', async () => {
     fakeClock();
     const { t, port, navigate } = setup({ gateway: null });
-    const onRedirect = vi.fn(() => false);
+    const saved = [];
+    const onRedirect = vi.fn(() => {
+      saved.push(t.storage.get('payment.returnState'));
+      return false;
+    });
     const { value } = await drive(
       t,
       port.pay(BOOKING, { method: 'upi', upiFlow: 'intent' }, { onRedirect })
     );
     expect(value.intent.status).toBe('succeeded');
-    expect(onRedirect).toHaveBeenCalledWith(expect.stringMatching(/^upi:\/\/pay\?/));
+    // The same callback as for a redirect: the URL, and whether the checkout was saved first (the
+    // app switch may cost a mobile browser the page).
+    expect(onRedirect).toHaveBeenCalledWith(expect.stringMatching(/^upi:\/\/pay\?/), {
+      persisted: true,
+    });
+    expect(saved[0]).toMatchObject({
+      intentId: 'pi_0001',
+      slices: { payment: { status: 'requires_action', action: { type: 'upi_intent' } } },
+    });
     expect(navigate).not.toHaveBeenCalled();
     expect(types(t)).toEqual([
       'payment:intentCreated',
@@ -2877,6 +2889,87 @@ describe('handleAction — other actions', () => {
     }
   });
 
+  it('falls back to a sandboxed frame when the CSP of the page blocks data: frames', async () => {
+    const html = '<form id="acs" method="post" action="https://acs.example/creq"></form>';
+    /** What a browser reports when a policy stops a frame (or anything else) from loading. */
+    const violation = (doc, detail) => {
+      const event = new doc.defaultView.Event('securitypolicyviolation', { bubbles: true });
+      doc.dispatchEvent(Object.assign(event, { disposition: 'enforce', ...detail }));
+    };
+    const render = async (portOptions, detail, extra = {}) => {
+      const log = capture();
+      const { port } = setup({
+        port: { pollIntervalMs: 5, ...portOptions },
+        gateway: null,
+        deps: { logger: log.logger },
+      });
+      const host = domHost();
+      const doc = host.ownerDocument;
+      const seen = [];
+      server.use(
+        msw.get(`${BASE}/v1/payments/:id`, () => {
+          // The frame is on the page: the browser reports what its policy made of it.
+          if (seen.length === 0) violation(doc, detail);
+          seen.push(host.innerHTML);
+        })
+      );
+      const card = await port.createIntent(BOOKING, { method: 'card' });
+      const challenged = await port.confirm(card.id, { token: 'tok_ok' });
+      const paid = await port.handleAction(
+        { ...challenged, action: { type: 'iframe', html, ...extra } },
+        { container: host }
+      );
+      expect(paid.status).toBe('succeeded');
+      expect(host.innerHTML).toBe('');
+      // Nothing listens once the challenge is over: a later violation of the page changes nothing.
+      violation(doc, detail);
+      expect(host.innerHTML).toBe('');
+      const frames = new JSDOM(seen[0]).window.document.querySelectorAll('iframe');
+      expect(frames).toHaveLength(1);
+      return { frame: frames[0], warnings: log.entries.filter((e) => e.level === 'warn') };
+    };
+    const blocked = { blockedURI: 'data', effectiveDirective: 'frame-src' };
+
+    // `frame-src https:` (or a `default-src` without `data:`): the customer would face an empty
+    // frame until the challenge expires. The markup is shown sandboxed instead, never same-origin.
+    for (const detail of [
+      blocked,
+      { blockedURI: 'data', violatedDirective: 'default-src' },
+      { blockedURI: 'data:text/html', effectiveDirective: 'child-src' },
+    ]) {
+      const { frame, warnings } = await render({}, detail);
+      expect(frame.hasAttribute('src')).toBe(false);
+      expect(frame.getAttribute('srcdoc')).toBe(html);
+      expect(frame.getAttribute('sandbox')).toBe('allow-forms allow-scripts allow-popups');
+      expect(frame.getAttribute('title')).toBe('Payment authentication');
+      expect(frame.getAttribute('referrerpolicy')).toBe('no-referrer');
+      expect(frame.getAttribute('allow')).toBe('payment *; publickey-credentials-get *');
+      expect(warnings.map((e) => e.message)).toEqual([
+        'payments: the Content-Security-Policy of the page blocks data: frames',
+      ]);
+    }
+
+    // Not this frame's business: a report-only policy, another directive, another resource.
+    for (const detail of [
+      { ...blocked, disposition: 'report' },
+      { blockedURI: 'data', effectiveDirective: 'img-src' },
+      { blockedURI: 'https://ads.example', effectiveDirective: 'frame-src' },
+      {},
+    ]) {
+      const { frame, warnings } = await render({}, detail);
+      expect(frame.getAttribute('src')).toMatch(/^data:text\/html;charset=utf-8,/);
+      expect(frame.hasAttribute('srcdoc')).toBe(false);
+      expect(warnings).toEqual([]);
+    }
+
+    // A frame that is not a data: frame is never swapped: the issuer's URL, the explicit modes.
+    const url = 'https://acs.example/challenge?id=1';
+    expect((await render({}, blocked, { url })).frame.getAttribute('src')).toBe(url);
+    const trusted = (await render({ actionHtmlMode: 'srcdoc' }, blocked)).frame;
+    expect(trusted.getAttribute('srcdoc')).toBe(html);
+    expect(trusted.hasAttribute('sandbox')).toBe(false);
+  });
+
   it('prefers the URL of a challenge over its markup and never sandboxes the issuer page', async () => {
     const { port } = setup({ port: { pollIntervalMs: 5 }, gateway: null });
     const host = domHost();
@@ -3190,6 +3283,16 @@ describe('stand-alone and bare attachments', () => {
     expect(resumed.intent).toMatchObject({ id: intent.id, status: 'succeeded' });
     expect(resumed.state.payment.intent.id).toBe(intent.id);
     expect(await p.resumeAfterRedirect({ url: '' })).toBeNull();
+    // Its own storage is memory, which no navigation survives: the port says so before it leaves.
+    const created = t.emitted('payment:intentCreated').map((e) => e.payload);
+    expect(created.map((c) => c.persisted)).toEqual([false, false]);
+    expect(created[1].error).toBeInstanceOf(StorageError);
+    const leaving = [];
+    const away = await p.createIntent('bkg_3003', { method: 'netbanking' });
+    const redirect = await p.confirm(away.id, { bankCode: 'HDFC' });
+    await p.handleAction(redirect, { onRedirect: (_url, info) => leaving.push(info) && true });
+    expect(leaving).toEqual([{ persisted: false }]);
+    expect(t.emitted('payment:redirecting')[0].payload.persisted).toBe(false);
   });
 
   it('accepts a bare http client (envelopes intact) and ignores answers that arrive after destroy', async () => {
@@ -4274,6 +4377,95 @@ describe('resumeAfterRedirect — reloads and returns', () => {
     expect(polls).toHaveLength(1);
     expect(types(t2)).toEqual(['payment:succeeded']);
     expect(t.storage.get('payment.intent.id')).toBeUndefined();
+  });
+
+  it('takes only a payment for a proof of an unconfirmed intent: a step the customer left open is none', async () => {
+    // The customer came back from the bank page without completing it: the gateway still waits.
+    const adapter = fakeGateway({
+      handleAction: vi
+        .fn()
+        .mockResolvedValueOnce({ status: 'requires_action', payload: { paymentIntentId: 'gw_3' } })
+        .mockResolvedValueOnce({ status: 'processing' })
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ status: 'processing', payload: { paymentIntentId: 'gw_3' } }),
+    });
+    const { t, port } = setup({ gateway: adapter, port: { pollIntervalMs: 5 } });
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    const confirms = spy('post', '/v1/payments/:id/confirm');
+    const back = `${RETURN_URL}?payment_intent=gw_3&redirect_status=pending`;
+    // Neither an open step nor an answer that names no payment is posted (the mock backend, as
+    // any backend that trusts a `gatewayPayload`, would take it for one) or waited for.
+    for (let i = 0; i < 3; i += 1) {
+      const open = await port.resumeAfterRedirect({ url: back });
+      expect(open.intent).toMatchObject({ id: intent.id, status: 'requires_confirmation' });
+      expect(open.booking).toBeNull();
+    }
+    expect(confirms).toEqual([]);
+    expect(types(t)).toEqual(['payment:intentCreated']);
+    // A payment the gateway is processing is one.
+    const paid = await port.resumeAfterRedirect({ url: back });
+    expect(paid.intent.status).toBe('succeeded');
+    expect(confirms.map((c) => c.body)).toEqual([{ gatewayPayload: { paymentIntentId: 'gw_3' } }]);
+  });
+
+  it('never hands the checkout back as unpaid once the gateway proved the payment', async () => {
+    const adapter = fakeGateway({
+      handleAction: vi.fn(async () => ({
+        status: 'succeeded',
+        payload: { paymentIntentId: 'gw_7' },
+      })),
+    });
+    const { t, port } = setup({ gateway: adapter, port: { pollIntervalMs: 5 } });
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    const back = `${RETURN_URL}?payment_intent=gw_7&redirect_status=succeeded`;
+
+    // The backend cannot be told (its confirm route is down); the gateway's webhook reaches it.
+    let polls = 0;
+    server.use(
+      msw.post(`${BASE}/v1/payments/:id/confirm`, () => problem(503, 'SERVICE_UNAVAILABLE')),
+      msw.get(`${BASE}/v1/payments/:id`, () => {
+        polls += 1;
+        return HttpResponse.json({
+          data: { ...intent, status: polls < 3 ? 'requires_confirmation' : 'succeeded' },
+        });
+      })
+    );
+    const resumed = await port.resumeAfterRedirect({ url: back });
+    // Not `{ intent: requires_confirmation, booking: null }`, which would show the pay button again.
+    expect(resumed.intent).toMatchObject({ id: intent.id, status: 'succeeded' });
+    expect(polls).toBe(3);
+    expect(types(t)).toEqual(['payment:intentCreated', 'payment:succeeded']);
+
+    // The backend never hears of it: the wait ends in a TimeoutError, not in an open checkout.
+    const again = await port.createIntent('bkg_2002', { method: 'card' });
+    server.use(
+      msw.get(`${BASE}/v1/payments/:id`, () => HttpResponse.json({ data: again })),
+      msw.post(`${BASE}/v1/payments/:id/confirm`, () => HttpResponse.json({ data: again }))
+    );
+    const err = await rejection(port.resumeAfterRedirect({ url: back, timeoutMs: 30 }));
+    expect(err).toBeInstanceOf(TimeoutError);
+    expect(port.status()).toBe('requires_confirmation');
+    // Still resumable: the next page load asks the gateway and the backend again.
+    expect(t.storage.get('payment.intent.id')).toBe(again.id);
+
+    // A gateway that says paid without a proof to post: nothing is posted, the backend is watched.
+    adapter.handleAction.mockResolvedValueOnce({ status: 'succeeded' });
+    const posted = [];
+    polls = 0;
+    server.use(
+      msw.post(`${BASE}/v1/payments/:id/confirm`, async ({ request }) => {
+        posted.push(await request.json());
+        return HttpResponse.json({ data: again });
+      }),
+      msw.get(`${BASE}/v1/payments/:id`, () => {
+        polls += 1;
+        return HttpResponse.json({
+          data: { ...again, status: polls < 2 ? 'requires_confirmation' : 'succeeded' },
+        });
+      })
+    );
+    expect((await port.resumeAfterRedirect({ url: back })).intent.status).toBe('succeeded');
+    expect(posted).toEqual([]);
   });
 
   it('keeps an unconfirmed intent open when the gateway has no proof: a reload is not a failure', async () => {

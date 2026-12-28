@@ -1197,6 +1197,102 @@ describe('shared mock db (options.db)', () => {
     expect((await me('/v1/me/gift-cards')).map((c) => c.code)).toContain('GC-MINE-500');
   });
 
+  it("leaves the wallet handlers' own seed to them: reading stored value writes nothing they would seed", async () => {
+    const db = createMockDb({ now: () => NOW });
+    server.use(
+      ...createWalletHandlers({
+        db,
+        balance: { cash: INR('40.00'), promo: INR('0.00'), expiring: [] },
+        loyalty: { tier: 'Gold', points: 80, pointsValue: INR('20.00'), benefits: [] },
+        giftCards: [{ id: 'gc_own', code: 'OWN-25', balance: INR('25.00') }],
+        vouchers: [
+          { id: 'vch_own', code: 'VCH-OWN', amount: INR('15.00'), remaining: INR('15.00') },
+        ],
+      }),
+      ...createHandlers({ db })
+    );
+    // The payment routes are asked first. Until the wallet handlers were asked they answer from
+    // the fixtures those handlers seed by default …
+    const methods = await data('GET', `/v1/bookings/${BOOKING}/payment-methods`);
+    expect(methods.find((m) => m.type === 'ota_wallet').options).toEqual({
+      maxAmount: INR('1750.00'),
+    });
+    const early = await data('POST', `/v1/bookings/${BOOKING}/credits`, {
+      points: 'max',
+      giftCardCode: 'GC-100',
+      voucherId: 'vch_100',
+    });
+    expect(early.credits.map((c) => c.type)).toEqual(['voucher', 'gift_card', 'loyalty_points']);
+    await data('DELETE', `/v1/bookings/${BOOKING}/credits`);
+    // … and wrote none of it: the db holds no record the wallet handlers would then skip.
+    for (const name of ['balance', 'loyalty', 'giftCards', 'vouchers', 'transactions']) {
+      expect(db.collection(`wallet.${name}`).size, name).toBe(0);
+    }
+    // The wallet handlers seed what they were given, and the payment routes follow.
+    expect(await me('/v1/me/wallet')).toEqual({
+      cash: INR('40.00'),
+      promo: INR('0.00'),
+      expiring: [],
+    });
+    const quote = await data('POST', `/v1/bookings/${BOOKING}/credits`, {
+      wallet: 'max',
+      points: 'max',
+      giftCardCode: 'own-25',
+      voucherId: 'vch_own',
+    });
+    expect(quote.credits).toEqual([
+      { type: 'voucher', amount: INR('15.00'), ref: 'vch_own' },
+      { type: 'gift_card', amount: INR('25.00'), ref: 'OWN-25' },
+      { type: 'loyalty_points', amount: INR('20.00'), ref: '80 pts' },
+      { type: 'ota_wallet', amount: INR('40.00') },
+    ]);
+    await expectProblem(
+      await call('POST', '/v1/bookings/bkg_next/credits', { giftCardCode: 'GC-100' }),
+      422,
+      'GIFT_CARD_INVALID'
+    );
+    const intent = await createIntent('card', {}, 'key_own_seed');
+    const paid = await data('POST', `/v1/payments/${intent.id}/confirm`, {
+      token: 'tok_frictionless',
+    });
+    expect(paid.status).toBe('succeeded');
+    expect(await me('/v1/me/wallet')).toMatchObject({ cash: INR('0.00') });
+    expect((await me('/v1/me/loyalty')).points).toBe(0);
+
+    // What the wallet handlers seeded as empty stays empty: no fixture is poured into it.
+    const bare = createMockDb({ now: () => NOW });
+    server.use(
+      ...createWalletHandlers({ db: bare, giftCards: [], vouchers: [], transactions: [] }),
+      ...createHandlers({ db: bare })
+    );
+    expect(await me('/v1/me/gift-cards')).toEqual([]);
+    await expectProblem(
+      await call('POST', '/v1/bookings/bkg_bare/credits', { giftCardCode: 'GC-100' }),
+      422,
+      'GIFT_CARD_INVALID'
+    );
+    await expectProblem(
+      await call('POST', '/v1/bookings/bkg_bare/credits', { voucherId: 'vch_100' }),
+      422,
+      'VOUCHER_NOT_APPLICABLE'
+    );
+    await data('POST', '/v1/bookings/bkg_bare/credits', { wallet: INR('100.00') });
+    const spent = await data(
+      'POST',
+      '/v1/bookings/bkg_bare/payments',
+      { method: 'card' },
+      { status: 201 }
+    );
+    await data('POST', `/v1/payments/${spent.id}/confirm`, { token: 'tok_frictionless' });
+    expect(await me('/v1/me/gift-cards')).toEqual([]);
+    expect(await me('/v1/me/vouchers')).toEqual([]);
+    // The one movement of the payment (promotional credit first), not the fixture's history.
+    const history = await me('/v1/me/wallet/transactions');
+    expect(history.map((m) => [m.type, m.bucket, m.amount.amount])).toEqual([
+      ['debit', 'promo', '100.00'],
+    ]);
+  });
+
   it('spends nothing for a payment that fails or is cancelled, and rejects expired or foreign value', async () => {
     const db = createMockDb({ now: () => NOW });
     server.use(...createWalletHandlers({ db }), ...createHandlers({ db }));
@@ -1326,5 +1422,25 @@ describe('shared mock db (options.db)', () => {
     // An explicit seed of this file still wins.
     server.use(...createHandlers({ db, bookings: { ord_1: { amount: EUR('10.00') } } }));
     expect(await payable('ord_1')).toEqual(EUR('10.00'));
+    // A booking the db holds as fully paid is not payable: no intent that succeeds for nothing.
+    db.collection('bookings').set('bkg_settled', {
+      id: 'bkg_settled',
+      payment: { total: EUR('900.00'), paid: EUR('900.00'), due: EUR('0.00') },
+    });
+    server.use(...createHandlers({ db }));
+    for (const [method, path] of [
+      ['GET', '/v1/bookings/bkg_settled/payment-methods'],
+      ['POST', '/v1/bookings/bkg_settled/payment-quote'],
+      ['POST', '/v1/bookings/bkg_settled/payments'],
+    ]) {
+      const problem = await expectProblem(
+        await call(method, path, method === 'POST' ? { method: 'upi' } : undefined),
+        409,
+        'BOOKING_FAILED'
+      );
+      expect(problem.bookingStatus, path).toBe('paid');
+    }
+    const receipt = await data('GET', '/v1/bookings/bkg_settled/receipt');
+    expect(receipt.available).toBe(true);
   });
 });

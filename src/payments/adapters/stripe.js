@@ -761,7 +761,7 @@ export function stripeAdapter(options) {
 
   /**
    * @param {PaymentAction} action
-   * @param {HTMLElement} [_host]  unused: Stripe renders its own challenge UI
+   * @param {HTMLElement|null} [_host]  unused: Stripe renders its own challenge UI
    * @returns {Promise<StripeResult>}
    */
   async function handleAction(action, _host) {
