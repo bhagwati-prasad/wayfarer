@@ -1451,6 +1451,34 @@ describe('page', () => {
     ]);
   });
 
+  it('never lets the combinations of one page hide the offers of another', async () => {
+    // page 1 holds the combined offers and two outbound flights, page 2 every return flight
+    const { search, t } = setup({
+      mock: { pageSize: 10 },
+      modules: { offers: offersStub() },
+    });
+    const first = await search.create(RT);
+    expect(first.sliceOffers.map((l) => l.map((o) => o.id))).toEqual([
+      ['srch_1:9', 'srch_1:10'],
+      [],
+    ]);
+    await search.page();
+    await search.selectSliceOffer(0, 'srch_1:9');
+    // the fixture pairs 9 with 12, 13 and 14: none of them was on the page of 9
+    expect(
+      search
+        .visibleOffers(1)
+        .map((o) => o.id)
+        .sort()
+    ).toEqual(['srch_1:12', 'srch_1:13', 'srch_1:14']);
+    const combined = await search.selectSliceOffer(1, 'srch_1:12');
+    expect(combined.id).toBe('combo:srch_1:9+srch_1:12');
+    // across pages nothing is known, so nothing is claimed: pricing validates the pair
+    const { byId } = t.store.getState().search.offers;
+    expect(byId['srch_1:9'].combinableWith).toBeUndefined();
+    expect(byId['srch_1:12'].combinableWith).toBeUndefined();
+  });
+
   it('rejects without a session', async () => {
     const { search } = setup();
     expect(await rejection(search.page())).toBeInstanceOf(ValidationError);
@@ -2468,6 +2496,413 @@ describe('edge cases', () => {
   });
 });
 
+// ── ordering, late answers, dates ────────────────────────────────────────────────────────────────
+
+describe('ordering and late answers', () => {
+  /** A promise with its resolver: holds a mock answer back until the test releases it. */
+  function gate() {
+    let open;
+    const promise = new Promise((resolve) => {
+      open = resolve;
+    });
+    return { promise, open };
+  }
+
+  /** A 500 problem document. */
+  const boom = () =>
+    HttpResponse.json(
+      { type: `${BASE}/problems/internal-error`, title: 'x', status: 500, code: 'INTERNAL_ERROR' },
+      { status: 500, headers: { 'Content-Type': 'application/problem+json' } }
+    );
+
+  it('a search still expanding its alliances never takes the slice from a newer one', async () => {
+    const held = gate();
+    const places = {
+      alliances: vi.fn(async () => {
+        await held.promise;
+        return [{ code: 'ST', name: 'Star Alliance', airlines: ['AI', 'LH'] }];
+      }),
+    };
+    const { t, search, calls } = setup({ modules: { places } });
+    const older = search.create({ ...RT, alliances: ['Star Alliance'] });
+    await pause(5);
+    expect(calls).toHaveLength(0); // still waiting for the alliance table
+    const newer = await search.create(OW);
+    held.open();
+    const err = await rejection(older);
+    expect(err).toBeInstanceOf(AbortError);
+    expect(err.reason).toBe('superseded');
+    expect(calls.map((c) => c.method)).toEqual(['POST']);
+    expect(search.current().id).toBe(newer.id);
+    expect(search.params()).toEqual(OW);
+    expect(types(t, 'search:start')).toHaveLength(1);
+    expect(search.history.list()).toEqual([OW]);
+  });
+
+  it('cancel and destroy reach a search that is still preparing its request', async () => {
+    const never = gate();
+    const places = { alliances: vi.fn(() => never.promise) };
+    const first = setup({ modules: { places } });
+    const cancelled = first.search.create({ ...OW, alliances: ['Star Alliance'] });
+    await pause(5);
+    first.search.cancel();
+    const err = await rejection(cancelled);
+    expect(err).toBeInstanceOf(AbortError);
+    expect(err.reason).toBe('cancelled');
+    expect(first.calls).toHaveLength(0);
+    expect(types(first.t, 'search:*')).toEqual([]);
+    expect(first.search.status()).toBe('idle');
+
+    const second = setup({ modules: { places } });
+    const destroyed = second.search.create({ ...OW, alliances: ['Star Alliance'] });
+    await pause(5);
+    second.search.destroy();
+    expect((await rejection(destroyed)).reason).toBe('destroyed');
+    expect(second.calls).toHaveLength(0);
+    expect(second.search.status()).toBe('idle');
+  });
+
+  it('starts nothing once the module is destroyed', async () => {
+    const { t, search, calls } = setup();
+    await search.create(OW);
+    search.destroy();
+    const events = t.emitted('*').length;
+    for (const call of [() => search.create(RT), () => search.refresh(), () => search.get('x')]) {
+      const err = await rejection(call());
+      expect(err).toBeInstanceOf(AbortError);
+      expect(err.reason).toBe('destroyed');
+    }
+    expect(calls).toHaveLength(1);
+    expect(t.emitted('*')).toHaveLength(events);
+    expect(search.status()).toBe('complete'); // never left in a loading state
+  });
+
+  it('only the latest filtered re-query replaces the lists, whatever order the answers take', async () => {
+    const held = gate();
+    let n = 0;
+    let late = false;
+    const slowFirst = msw.get(`${BASE}/v1/flights/search/:id`, async () => {
+      n += 1;
+      if (n === 1) {
+        await held.promise;
+        late = true;
+      }
+      return undefined; // answered by the mock backend
+    });
+    const { t, search, count } = setup({ mock: { serverFiltered: true }, extra: [slowFirst] });
+    await search.create(COMBINED);
+
+    search.setFilters({ stops: [0] });
+    await vi.advanceTimersByTimeAsync(250);
+    await until(() => count('GET', SESSION_RE) === 1, 'first re-query sent');
+    search.setFilters({ stops: [1] });
+    await vi.advanceTimersByTimeAsync(250);
+    await until(() => count('GET', SESSION_RE) === 2, 'second re-query sent');
+    await until(() => types(t, 'search:results').length === 2, 'second re-query applied');
+    const latest = t.store.getState().search.offers.allIds;
+    expect(latest).toHaveLength(1);
+
+    held.open(); // the first answer arrives last
+    await until(() => late, 'first answer released');
+    await pause(10);
+    expect(t.store.getState().search.offers.allIds).toEqual(latest);
+    expect(types(t, 'search:results')).toHaveLength(2);
+    expect(types(t, 'search:error')).toHaveLength(0);
+    expect(t.http.inflight()).toBe(0);
+  });
+
+  it('an answer for filters the user has already changed again is not applied', async () => {
+    const held = gate();
+    let n = 0;
+    let late = false;
+    const slowFirst = msw.get(`${BASE}/v1/flights/search/:id`, async () => {
+      n += 1;
+      if (n === 1) {
+        await held.promise;
+        late = true;
+      }
+      return undefined;
+    });
+    const { t, search, count } = setup({ mock: { serverFiltered: true }, extra: [slowFirst] });
+    await search.create(COMBINED);
+    search.setFilters({ stops: [0] });
+    await vi.advanceTimersByTimeAsync(250);
+    await until(() => count('GET', SESSION_RE) === 1, 're-query sent');
+    search.setFilters({ stops: [1] }); // the debounce of the next re-query is running
+    held.open();
+    await until(() => late, 'first answer released');
+    await settle(t);
+    expect(types(t, 'search:results')).toHaveLength(1);
+    expect(t.store.getState().search.offers.allIds).toHaveLength(8);
+    await advance(t, 250);
+    expect(t.store.getState().search.offers.allIds).toHaveLength(1);
+  });
+
+  it('polls and pages of a server-filtered session ask under the filters on screen', async () => {
+    const { t, search, calls } = setup({ mock: { serverFiltered: true, pending: 2 } });
+    await search.create(COMBINED);
+    search.setFilters({ stops: [1] });
+    await advance(t, 250); // the re-query
+    expect(t.store.getState().search.offers.allIds).toHaveLength(1);
+    await advance(t, 1500); // a poll: providers are still answering
+    const poll = calls[calls.length - 1];
+    expect(poll.path).toBe('/v1/flights/search/srch_1');
+    expect(JSON.parse(poll.query.filters)).toEqual({ stops: [1] });
+    // … so the offers the filter excludes do not come back with the next batch
+    expect(t.store.getState().search.offers.allIds).toHaveLength(1);
+    expect(search.status()).toBe('complete');
+
+    const paged = setup({ mock: { serverFiltered: true, pageSize: 3 } });
+    await paged.search.create(COMBINED);
+    paged.search.setFilters({ stops: [0] });
+    await advance(paged.t, 250);
+    const page = await paged.search.page();
+    const query = paged.calls[paged.calls.length - 1].query;
+    expect(query.cursor).toBe('3');
+    expect(JSON.parse(query.filters)).toEqual({ stops: [0] });
+    expect(page).toHaveLength(3);
+    expect(page.every((o) => o.slices.every((slice) => slice.stops === 0))).toBe(true);
+
+    // a session filtered locally sends nothing of the kind
+    const local = setup({ mock: { pending: 1 } });
+    await local.search.create(COMBINED);
+    local.search.setFilters({ stops: [0] });
+    await advance(local.t, 1500);
+    expect(local.calls[local.calls.length - 1].query).toEqual({});
+  });
+
+  it('a batch that lands after the expiry does not revive the session', async () => {
+    const expiresAt = new Date(NOW + 4000).toISOString();
+    let deadline = expiresAt;
+    const late = msw.get(`${BASE}/v1/flights/search/:id`, () =>
+      HttpResponse.json(
+        facade('srch_1', (e) => {
+          e.data = e.data.filter((o) => !o.oneWay);
+          delete e.meta.oneWayCombinations;
+          e.meta.expiresAt = deadline;
+        })
+      )
+    );
+    const { t, search } = setup({ mock: { pending: 5, ttlMs: 4000 }, extra: [late] });
+    await search.create(COMBINED, { autoPoll: false });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(search.status()).toBe('expired');
+
+    // the backend still answers the session (its clock, a cache): same deadline, still expired
+    const polled = await search.poll();
+    expect(polled.status).toBe('expired');
+    expect(search.expiry().remainingMs).toBe(0);
+    expect(types(t, 'search:complete')).toHaveLength(0);
+    expect(types(t, 'search:expired')).toHaveLength(1);
+
+    // … until it moves the deadline: the session lives again and its timers are back
+    deadline = new Date(Date.now() + 10000).toISOString();
+    expect((await search.poll()).status).toBe('complete');
+    expect(search.expiry().remainingMs).toBe(10000);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(search.status()).toBe('expired');
+    expect(types(t, 'search:expired')).toHaveLength(2);
+  });
+
+  it('announces a vanished session once, however many requests find it gone', async () => {
+    const { t, search, db } = setup({ mock: { pending: 3, pageSize: 5 } });
+    await search.create(COMBINED, { autoPoll: false });
+    db.collection('search.sessions').clear();
+    expect(await rejection(search.poll())).toBeInstanceOf(SearchExpiredError);
+    expect(await rejection(search.poll())).toBeInstanceOf(SearchExpiredError);
+    expect(await rejection(search.page())).toBeInstanceOf(SearchExpiredError);
+    expect(types(t, 'search:expired')).toHaveLength(1);
+    expect(search.status()).toBe('expired');
+  });
+
+  it('a deadline beyond the reach of one timer is never announced early', async () => {
+    const days = (n) => n * 24 * 60 * 60 * 1000;
+    const far = msw.post(`${BASE}${SEARCH_PATH}`, () =>
+      HttpResponse.json(
+        facade('far_1', (e) => {
+          e.meta.expiresAt = new Date(NOW + days(40)).toISOString();
+        })
+      )
+    );
+    const { t, search } = setup({ extra: [far] });
+    await search.create(COMBINED);
+    await vi.advanceTimersByTimeAsync(days(25)); // past 2^31 − 1 ms
+    expect(search.status()).toBe('complete');
+    expect(types(t, 'search:expiring')).toHaveLength(0);
+    expect(types(t, 'search:expired')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(days(15) - 60000);
+    expect(types(t, 'search:expiring')).toHaveLength(1);
+    expect(types(t, 'search:expired')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(search.status()).toBe('expired');
+  });
+
+  it('reads a session deadline as an instant, never in the zone of this device', async () => {
+    let stamp = '2027-06-01T14:40:00+05:30'; // 09:10Z, ten minutes from now
+    const stamped = msw.post(`${BASE}${SEARCH_PATH}`, () =>
+      HttpResponse.json(
+        facade('exp_1', (e) => {
+          e.meta.expiresAt = stamp;
+        })
+      )
+    );
+    const { search } = setup({ extra: [stamped] });
+    await search.create(COMBINED);
+    expect(search.expiry()).toEqual({ expiresAt: stamp, remainingMs: 600000 });
+
+    // without an offset the stamp names no instant: the SDK's own lifetime applies instead
+    stamp = '2027-06-01T09:05:00';
+    const session = await search.create(COMBINED);
+    expect(session.meta.expiresAt).toBe(new Date(NOW + TTL_MS).toISOString());
+    expect(search.expiry().remainingMs).toBe(TTL_MS);
+    expect(session.offers[0].expiresAt).toBe(session.meta.expiresAt);
+  });
+
+  it('results left on screen by a failed refresh still expire', async () => {
+    const { t, search } = setup();
+    await search.create(COMBINED);
+    server.use(msw.post(`${BASE}${SEARCH_PATH}`, boom));
+    const err = await rejection(search.refresh());
+    expect(err).toBeInstanceOf(ApiError);
+    expect(search.status()).toBe('error');
+    expect(search.current().id).toBe('srch_1');
+    expect(search.visibleOffers()).toHaveLength(8);
+
+    await vi.advanceTimersByTimeAsync(TTL_MS - 60000);
+    expect(types(t, 'search:expiring')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(search.status()).toBe('expired');
+    expect(t.emitted('search:expired')[0].payload.sessionId).toBe('srch_1');
+    expect(t.store.getState().search.error).toBe(err);
+  });
+
+  it('a failed reload of the current session keeps its expiry too', async () => {
+    const { t, search } = setup();
+    await search.create(COMBINED);
+    server.use(msw.get(`${BASE}/v1/flights/search/:id`, boom));
+    expect(await rejection(search.get('srch_1'))).toBeInstanceOf(ApiError);
+    expect(search.status()).toBe('error');
+    await vi.advanceTimersByTimeAsync(TTL_MS);
+    expect(search.status()).toBe('expired');
+    expect(types(t, 'search:expired')).toHaveLength(1);
+  });
+
+  it('names the slice whose per-slice search failed instead of showing an empty list', async () => {
+    const flaky = msw.post(`${BASE}${SEARCH_PATH}`, async ({ request }) => {
+      const body = await request.clone().json();
+      const one = body.originDestinations.length === 1;
+      return one && body.originDestinations[0].originLocationCode === 'BOM' ? boom() : undefined;
+    });
+    const { t, search } = setup({ mock: { split: 'unsupported' }, extra: [flaky] });
+    const session = await search.create(RT);
+    expect(session.sliceOffers.map((l) => l.length)).toEqual([7, 0]);
+    expect(session.meta.warnings).toEqual([
+      expect.objectContaining({
+        code: 'SLICE_SEARCH_FAILED',
+        detail: expect.any(String),
+        source: { parameter: 'slices[1]' },
+      }),
+    ]);
+    // the warning survives a reload of the session
+    const again = await search.get('srch_1');
+    expect(again.meta.warnings).toHaveLength(1);
+    expect(t.store.getState().search.meta.warnings[0].code).toBe('SLICE_SEARCH_FAILED');
+  });
+
+  it('does not keep the caller’s filter values wired into the store', async () => {
+    const { t, search } = setup();
+    await search.create(COMBINED);
+    const stops = [0];
+    const price = { max: 40000 };
+    search.setFilters({ stops, price });
+    stops.push(1);
+    price.max = 1;
+    const { filters } = t.store.getState().search;
+    expect(filters.stops).toEqual([0]);
+    expect(filters.price).toEqual({ max: 40000 });
+    expect(stops).toEqual([0, 1]); // and the input is never frozen or changed
+  });
+
+  it('judges a departure date by the last zone on earth, not by this device', async () => {
+    const { search } = setup();
+    const on = (date) => ({ ...OW, slices: [{ ...OW.slices[0], date }] });
+    // 2027-06-01T09:00Z: it is still 31 May in UTC−12, so a flight "today" there can be searched
+    expect(search.validate(on('2027-05-31'))).toEqual({ valid: true, issues: [] });
+    const past = search.validate(on('2027-05-30'));
+    expect(past.issues.map((i) => `${i.path}:${i.code}`)).toEqual(['slices[0].date:past']);
+    // the other issues of such a search are still reported, the builder's included
+    const mixed = search.validate({
+      ...on('2027-05-31'),
+      corporateCodes: ['TOOLONG1'],
+      fareTypes: ['corporate'],
+    });
+    expect(mixed.valid).toBe(false);
+    expect(mixed.issues.some((i) => i.code === 'past')).toBe(false);
+    expect((await search.create(on('2027-05-31'))).status).toBe('complete');
+  });
+
+  it('refuses dates that are no calendar day before any request', async () => {
+    const { t, search, calls } = setup();
+    const bad = await rejection(search.priceGraph(OW, { from: '2027-02-30', to: '2027-03-02' }));
+    expect(bad).toBeInstanceOf(ValidationError);
+    expect(bad.issues[0]).toMatchObject({ path: 'from', code: 'date' });
+    expect(
+      await rejection(
+        search.explore({ origin: 'DEL', dates: { from: '2027-11-01', to: '2027-11-31' } })
+      )
+    ).toBeInstanceOf(ValidationError);
+    expect(
+      await rejection(
+        search.flexibleDates({ ...OW, slices: [{ ...OW.slices[0], date: '2027-13-01' }] })
+      )
+    ).toBeInstanceOf(ValidationError);
+    expect(calls).toHaveLength(0);
+
+    // a stored search with such a date seeds the form instead of breaking it
+    t.store.set('search', {
+      history: [{ ...OW, slices: [{ origin: 'DEL', destination: 'BOM', date: '2027-02-30' }] }],
+    });
+    expect(search.defaults().slices).toEqual([
+      { origin: 'DEL', destination: 'BOM', date: '2027-06-08' },
+    ]);
+  });
+
+  it('flexibleDates refuses a nearby radius as it refuses includeNearby (C-13)', async () => {
+    const { search, calls } = setup();
+    const err = await rejection(search.flexibleDates({ ...OW, nearbyRadiusKm: 150 }, { days: 1 }));
+    expect(err).toBeInstanceOf(ValidationError);
+    expect(err.issues[0]).toMatchObject({ path: 'nearbyRadiusKm', code: 'incompatible' });
+    expect(calls).toHaveLength(0);
+    // a radius switched off by includeNearby: false is no nearby search
+    const grid = await search.flexibleDates(
+      { ...OW, nearbyRadiusKm: 150, includeNearby: false },
+      { days: 1 }
+    );
+    expect(grid.rows).toHaveLength(3);
+  });
+
+  it('asks nothing about a session the backend never opened', async () => {
+    const plain = msw.post(`${BASE}${SEARCH_PATH}`, () => {
+      const envelope = JSON.parse(JSON.stringify(roundtrip));
+      envelope.meta = { count: envelope.data.length };
+      return HttpResponse.json(envelope);
+    });
+    const { t, search, calls } = setup({ extra: [plain] });
+    const session = await search.create(COMBINED);
+    expect(session.id).toMatch(/^local-/);
+    const err = await rejection(search.nearbyAlternatives());
+    expect(err).toBeInstanceOf(ValidationError);
+    expect(err.issues[0].code).toBe('no_session');
+    expect(calls).toHaveLength(1);
+
+    // insights falls back to the route of the search
+    const insight = await search.insights();
+    expect(calls[1].query).toMatchObject({ origin: 'DEL', destination: 'BOM' });
+    expect(calls[1].query.sessionId).toBeUndefined();
+    expect(t.store.getState().search.insights).toEqual(insight);
+  });
+});
+
 // ── access gating ────────────────────────────────────────────────────────────────────────────────
 
 describe('access gating', () => {
@@ -2508,6 +2943,78 @@ describe('access gating', () => {
     expect(types(t, 'auth:guest')).toHaveLength(1);
     await search.flexibleDates(OW, { days: 1 });
     expect(calls.filter((c) => c.path === '/v1/sessions/guest')).toHaveLength(1);
+  });
+
+  it("keeps the synchronous functions synchronous under a 'search.*' rule", async () => {
+    const gated = (level) => ({ access: { default: 'open', rules: { 'search.*': level } } });
+    const { t, search, calls } = setup({ config: gated('auth') });
+    expect(search.current()).toBeNull();
+    expect(search.status()).toBe('idle');
+    expect(search.params()).toBeNull();
+    expect(search.expiry()).toBeNull();
+    expect(search.visibleOffers()).toEqual([]);
+    expect(search.summary()).toEqual({ count: 0 });
+    expect(search.validate(RT)).toEqual({ valid: true, issues: [] });
+    expect(search.normalize(OW)).toEqual(OW);
+    expect(typeof search.toUrl(OW)).toBe('string');
+    expect(search.history.list()).toEqual([]);
+    expect(search.compare.list()).toEqual([]);
+    // setters return nothing — never a promise nobody awaits — and still throw synchronously
+    expect(search.setSort({ key: 'price' })).toBeUndefined();
+    expect(search.setFilters({ stops: [0] })).toBeUndefined();
+    expect(search.history.clear()).toBeUndefined();
+    expect(() => search.setSort({ key: 'nope' })).toThrow(ValidationError);
+    // a running search can always be released
+    expect(search.stop()).toBeUndefined();
+    expect(search.cancel()).toBeUndefined();
+    expect(t.store.getState().search.sort).toEqual({ key: 'price', dir: 'asc' });
+    expect(types(t, 'auth:required')).toHaveLength(0);
+
+    // everything that reaches the network stays gated
+    for (const call of [
+      () => search.create(RT),
+      () => search.get('srch_1'),
+      () => search.explore({ origin: 'DEL' }),
+      () => search.insights(OW),
+    ]) {
+      expect(await rejection(call())).toBeInstanceOf(AuthError);
+    }
+    expect(calls).toHaveLength(0);
+
+    // 'guest' never turns a read into a promise or opens a session for it
+    const guest = setup({ config: gated('guest') });
+    expect(guest.search.current()).toBeNull();
+    expect(guest.search.status()).toBe('idle');
+    expect(guest.calls).toHaveLength(0);
+  });
+
+  it('a function that re-enters another one keeps that one’s access level', async () => {
+    const { t, search, calls, db } = setup({
+      config: { access: { default: 'open', rules: { 'search.create': 'auth' } } },
+      authenticated: true,
+    });
+    await search.create(RT);
+    t.auth.clearTokens(); // signed out with the results still on screen
+
+    const refused = await rejection(search.refresh());
+    expect(refused).toBeInstanceOf(AuthError);
+    expect(t.emitted('auth:required').map((e) => e.payload.key)).toEqual(['search.create']);
+    expect(search.status()).toBe('complete');
+
+    // the session is gone and may not be searched again here: it expires instead
+    db.collection('search.sessions').clear();
+    const gone = await rejection(search.get('srch_1'));
+    expect(gone).toBeInstanceOf(SearchExpiredError);
+    expect(search.status()).toBe('expired');
+    expect(calls.map((c) => c.method)).toEqual(['POST', 'GET']);
+
+    // poll of another session is a get
+    const other = setup({
+      config: { access: { default: 'open', rules: { 'search.get': 'auth' } } },
+    });
+    await other.search.create(OW);
+    expect(await rejection(other.search.poll('srch_other'))).toBeInstanceOf(AuthError);
+    expect(other.calls).toHaveLength(1);
   });
 });
 

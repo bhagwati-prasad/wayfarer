@@ -11,7 +11,14 @@
  * flexible dates / calendar / price graph / explore / nearby alternatives / insights, deep links,
  * form defaults and validation against `bootstrap.limits`. Facade `meta` fields read next to the
  * Amadeus ones: `sessionId`, `expiresAt`, `status`, `providersPending`, `cursor`, `hasMore`,
- * `serverFiltered`, `split` (`'native' | 'unsupported'`) and `params`. It must not import a sibling
+ * `serverFiltered`, `split` (`'native' | 'unsupported'`) and `params`. Every call is ordered
+ * against the ones around it: a newer search under the same tag wins even while an older one is
+ * still preparing, a batch that lands after `cancel()`, `destroy()` or the expiry changes nothing,
+ * only the latest filtered re‑query replaces the lists, and an expired session stays expired until
+ * the backend moves its deadline. Dates are airport‑local and never judged by this device's
+ * calendar alone. The API sits behind the access guard; its synchronous functions are gated only
+ * by a rule of their own (never by `'search.*'`), and a function that re‑enters another one
+ * (`get` / `refresh` → `create`, `poll` → `get`) keeps that one's level. It must not import a sibling
  * module (only `filters.js`; `offers`, `alerts` and `places` are reached through `ctx.modules` at
  * call time), must not build or parse an Amadeus payload itself, must not call `fetch`, touch the
  * DOM, log through `console` or keep module‑level mutable state: timers, pollers and streams live
@@ -19,6 +26,7 @@
  */
 
 import {
+  AbortError,
   ApiError,
   NotFoundError,
   SearchExpiredError,
@@ -52,7 +60,7 @@ import { validate as runSchema, schemas } from '../utils/validation.js';
 import { addDays, diffDays, today } from '../utils/datetime.js';
 import { encodeSearchParams, decodeSearchParams, joinUrl } from '../utils/url.js';
 import { compare as compareMoney } from '../utils/money.js';
-import { deepEqual, stableStringify } from '../utils/object.js';
+import { clone, deepEqual, stableStringify } from '../utils/object.js';
 import { shortId } from '../utils/id.js';
 
 /** @typedef {import('../types.js').SearchParams} SearchParams */
@@ -159,11 +167,15 @@ import { shortId } from '../utils/id.js';
  * @property {unknown} primary  latest envelope of the session itself
  * @property {unknown[]|null} subs  fan‑out: latest envelope per slice
  * @property {string[]} subIds  fan‑out: session id per slice
+ * @property {import('../types.js').Issue[]} subWarnings  fan‑out: one warning per slice whose
+ *   search failed
  * @property {string|null} sessionId
  * @property {Record<string, Partial<Place>>} places
  * @property {string} fallbackExpiry
+ * @property {boolean} warnedExpiry  an unusable `meta.expiresAt` was reported already
  * @property {string|null} expiresAt
  * @property {string|undefined} sessionMode
+ * @property {boolean} paged  the result set arrives in pages: combinations across pages are unknown
  * @property {number|undefined} retryAfterMs
  * @property {boolean} stopped
  * @property {boolean} completed
@@ -191,6 +203,29 @@ const LOCAL_PREFIX = 'local-';
 const MAX_FLEX_DAYS = 3;
 /** Largest delay `setTimeout` honours (2^31 − 1 ms). */
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/** UTC−12, the last zone on earth to leave a calendar day, in ms behind UTC. */
+const LAST_ZONE_LAG_MS = 12 * 60 * 60 * 1000;
+/** Synchronous functions of the API: never turned into promises by a wildcard access rule. */
+const SYNC_FUNCTIONS = Object.freeze([
+  'stop',
+  'cancel',
+  'current',
+  'status',
+  'params',
+  'setFilters',
+  'resetFilters',
+  'setSort',
+  'visibleOffers',
+  'facets',
+  'summary',
+  'activeFilterChips',
+  'validate',
+  'defaults',
+  'normalize',
+  'toUrl',
+  'fromUrl',
+  'expiry',
+]);
 const MODES = Object.freeze(['poll', 'single', 'stream']);
 const TRIP_TYPES = Object.freeze(['one_way', 'round_trip', 'multi_city']);
 const RESULT_MODES = Object.freeze(['per_slice', 'combined']);
@@ -204,6 +239,8 @@ const FLAGS = Object.freeze([
 ]);
 const OPTIONAL_COUNTS = Object.freeze(['infantsSeated', 'youth', 'seniors']);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+/** A timestamp with a time and `Z` or a UTC offset at its end. */
+const INSTANT_RE = /T\d{2}:\d{2}.*(Z|[+-]\d{2}(:?\d{2})?)$/i;
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const IATA_RE = /^[A-Z]{3}$/;
 /** @type {Readonly<Sort>} */
@@ -238,14 +275,28 @@ function hasOwn(o, key) {
   return Object.prototype.hasOwnProperty.call(o, key);
 }
 
-/** @param {unknown} v @returns {boolean} a `YYYY-MM-DD` string */
+/** @param {unknown} v @returns {boolean} a `YYYY-MM-DD` string that names a real calendar day */
 function isDate(v) {
-  return typeof v === 'string' && DATE_RE.test(v);
+  if (typeof v !== 'string' || !DATE_RE.test(v)) return false;
+  try {
+    return addDays(v, 0) === v;
+  } catch {
+    return false;
+  }
 }
 
 /** @param {number} ms @returns {string} ISO‑8601 timestamp in UTC */
 function iso(ms) {
   return new Date(ms).toISOString();
+}
+
+/**
+ * Whether `v` is an ISO‑8601 timestamp that names an instant: a time with `Z` or a UTC offset.
+ * @param {unknown} v
+ * @returns {boolean}
+ */
+function isInstant(v) {
+  return typeof v === 'string' && INSTANT_RE.test(v.trim()) && Number.isFinite(Date.parse(v));
 }
 
 /**
@@ -575,7 +626,10 @@ function priceDiffers(a, b) {
 
 /**
  * Create the `search` module (`client.search`): registers the `search` slice (only `history` is
- * persisted) and returns its API behind the access guard (`search.*` is `'open'` by default).
+ * persisted) and returns its API behind the access guard (`search.*` is `'open'` by default). The
+ * network functions are guarded under `search.<name>`; the synchronous ones (reads, pure helpers,
+ * local setters, `stop` / `cancel`) only by a rule that names them, never by a `'search.*'`
+ * wildcard, so they keep returning values instead of promises.
  * Effects: state `search` (initial) · storage read (history) · a store subscription on
  * `offers.selection.bySlice`, released by `destroy()`.
  * @param {import('../core/context.js').ModuleContext} ctx
@@ -625,6 +679,12 @@ export function createSearchModule(ctx) {
   const streams = new Set();
   /** @type {Set<string>} */
   const tags = new Set();
+  /**
+   * Searches still preparing their request (alliance lookup): their run has not begun, so a newer
+   * search, `cancel()` and `destroy()` reach them here.
+   * @type {Set<{ tag: string, controller: AbortController }>}
+   */
+  const preparing = new Set();
   /** @type {Run|null} */
   let active = null;
   let seq = 0;
@@ -635,11 +695,22 @@ export function createSearchModule(ctx) {
   let expiredTimer = null;
   /** @type {unknown} */
   let requeryTimer = null;
+  /** The filtered re‑query in flight; a newer one aborts it. @type {AbortController|null} */
+  let requeryInFlight = null;
 
   // ── small closures ──
 
   /** @returns {SearchState} */
   const state = () => /** @type {SearchState} */ (store.getState()[SLICE]);
+
+  // A function that re-enters another public one (`get` → `create` when the session is gone,
+  // `poll` → `get` for another session, `refresh` → the `create` request) keeps the access level
+  // of the function it stands in for.
+  const guardedCreate = ctx.access.guard('search.create', create);
+  const guardedGet = ctx.access.guard('search.get', get);
+  const guardedRerun = ctx.access.guard('search.create', rerun);
+  /** @param {string} key @returns {boolean} whether calling `key` now passes the access check */
+  const allowed = (key) => ctx.access.can(key);
 
   /** @param {string} event @param {Record<string, unknown>} payload */
   const emit = (event, payload) => events.emit(event, payload);
@@ -689,6 +760,28 @@ export function createSearchModule(ctx) {
   function clearRequery() {
     clear(requeryTimer);
     requeryTimer = null;
+  }
+
+  /** @param {string} reason @returns {AbortError} the rejection of a search that never began */
+  const abandoned = (reason) =>
+    new AbortError(
+      reason === 'destroyed' ? 'The search module was destroyed' : `Search ${reason}`,
+      {
+        reason,
+      }
+    );
+
+  /**
+   * Give up the searches that are still preparing their request — those under `tag`, or all of
+   * them — so that an older call can never take the slice from a newer one.
+   * @param {string|undefined} tag @param {'superseded'|'cancelled'|'destroyed'} reason
+   */
+  function abandonPreparing(tag, reason) {
+    for (const entry of Array.from(preparing)) {
+      if (tag !== undefined && entry.tag !== tag) continue;
+      preparing.delete(entry);
+      entry.controller.abort(reason);
+    }
   }
 
   /** @param {Run|null} run @returns {boolean} whether `run` still owns the slice */
@@ -747,7 +840,8 @@ export function createSearchModule(ctx) {
    * Validate normalised params: the `searchParams` schema under `bootstrap.limits` (seated versus
    * total travelers, infants per adult, legs, advance days, enumerations), what the provider request
    * would drop (`searchRequestIssues`: unsupported fare types, flex dates next to nearby airports,
-   * unknown alliances) and whatever the request builder itself refuses.
+   * unknown alliances) and whatever the request builder itself refuses. Dates are airport‑local:
+   * one is past only when it is past in every time zone, never by this device's calendar alone.
    * @param {SearchParams} params  normalised
    * @param {Record<string, any>} [options]  request options (default: `requestOptions()`)
    * @returns {ValidationResult}
@@ -764,8 +858,21 @@ export function createSearchModule(ctx) {
       });
       base = runSchema(schemas.searchParams({}), params, context);
     }
+    // A departure date is local to its airport, the reference day above to this device: a date is
+    // only refused as past once it is past everywhere on earth (the day in UTC−12), so a traveler
+    // ahead of the origin's zone can still search its "today".
+    const lastToday = iso(ctx.now() - LAST_ZONE_LAG_MS).slice(0, 10);
+    const slices = Array.isArray(params.slices) ? params.slices : [];
     /** @type {ValidationIssue[]} */
-    const issues = base.issues.map(localize);
+    const issues = base.issues
+      .filter((issue) => {
+        if (issue.code !== 'past') return true;
+        const match = /^slices\[(\d+)\]\.date$/.exec(issue.path);
+        const slice = match ? slices[Number(match[1])] : undefined;
+        return !(isObj(slice) && isDate(slice.date) && slice.date >= lastToday);
+      })
+      .map(localize);
+    const schemaValid = issues.length === 0;
     const seen = new Set(issues.map((i) => `${i.path}|${i.code}`));
     const paths = new Set(issues.map((i) => i.path));
     /** @param {ValidationIssue[]} list */
@@ -778,7 +885,7 @@ export function createSearchModule(ctx) {
       }
     };
     add(searchRequestIssues(params, { alliances: options.alliances, limits: options.limits }));
-    if (base.valid) {
+    if (schemaValid) {
       try {
         toSearchRequest(params, options);
       } catch (e) {
@@ -985,11 +1092,15 @@ export function createSearchModule(ctx) {
 
   /**
    * Start a run: the previous one stops (its requests are aborted when it shares the tag), timers
-   * of the previous session are cleared and in‑flight requests with `tag` are aborted.
+   * of the previous session are cleared and in‑flight requests with `tag` are aborted. After
+   * `destroy()` nothing starts any more.
    * @param {{ tag: string, params: SearchParams|null, wanted: Run['wanted'], mode: Run['mode'], autoPoll: boolean, fresh: boolean, preserve: boolean, opts: RequestOpts }} spec
    * @returns {Run}
+   * @throws {AbortError} once the module is destroyed
    */
   function begin(spec) {
+    if (destroyed) throw abandoned('destroyed');
+    abandonPreparing(spec.tag, 'superseded');
     if (active) halt(active, active.tag === spec.tag);
     clearExpiry();
     clearRequery();
@@ -1017,11 +1128,14 @@ export function createSearchModule(ctx) {
       primary: null,
       subs: null,
       subIds: [],
+      subWarnings: [],
       sessionId: null,
       places: {},
       fallbackExpiry: iso(ctx.now() + SESSION_TTL_MS),
+      warnedExpiry: false,
       expiresAt: null,
       sessionMode: undefined,
+      paged: false,
       retryAfterMs: undefined,
       stopped: false,
       completed: false,
@@ -1085,8 +1199,12 @@ export function createSearchModule(ctx) {
     for (const [code, place] of Object.entries(run.places)) {
       if (Object.keys(place).length) known[code] = place;
     }
-    /** @param {unknown} envelope */
-    const optionsFor = (envelope) => {
+    /**
+     * Adapter options; `expiresAt` overrides what the envelopes say and is only given when they
+     * name no usable deadline.
+     * @param {string} [expiresAt]
+     */
+    const optionsFor = (expiresAt) => {
       /** @type {Record<string, any>} */
       const options = {
         resultMode: run.wanted === 'combined' ? 'combined' : 'per_slice',
@@ -1096,24 +1214,45 @@ export function createSearchModule(ctx) {
       if (run.params) options.params = run.params;
       if (run.sessionId) options.sessionId = run.sessionId;
       if (Object.keys(known).length) options.places = known;
-      if (!str(envelopeMeta(envelope).expiresAt)) options.expiresAt = run.fallbackExpiry;
+      if (expiresAt) options.expiresAt = expiresAt;
       return options;
+    };
+    // A deadline without a UTC offset names no instant: read in this device's zone it would be
+    // hours off, so the session then lives for the SDK's own lifetime instead.
+    /** @param {unknown} envelope @returns {string|undefined} */
+    const deadlineOf = (envelope) => {
+      const stamp = str(envelopeMeta(envelope).expiresAt);
+      if (stamp && !isInstant(stamp) && !run.warnedExpiry) {
+        run.warnedExpiry = true;
+        log('warn', 'search: meta.expiresAt carries no UTC offset and is ignored', { stamp });
+      }
+      return stamp && isInstant(stamp) ? stamp : undefined;
     };
     const primary = fromSearchResponse(
       /** @type {any} */ (run.primary ?? []),
-      optionsFor(run.primary)
+      optionsFor(deadlineOf(run.primary) ? undefined : run.fallbackExpiry)
     );
     if (!run.subs) return primary;
-    const options = optionsFor(run.subs.find((sub) => str(envelopeMeta(sub).expiresAt)));
+    const answered = run.subs.filter((sub) => sub !== undefined && sub !== null);
+    const deadlines = /** @type {string[]} */ (answered.map(deadlineOf).filter(Boolean));
+    // Every slice names its deadline: the adapter takes the earliest. Otherwise the earliest
+    // usable one, else the SDK's own lifetime.
+    const override =
+      deadlines.length === answered.length && deadlines.length > 0
+        ? undefined
+        : deadlines.sort((x, y) => Date.parse(x) - Date.parse(y))[0] || run.fallbackExpiry;
     const merged = mergeOneWaySearches(/** @type {any} */ (run.subs), {
-      ...options,
+      ...optionsFor(override),
       sessionIds: run.subIds,
     });
     merged.offers = primary.offers;
     merged.meta.total += primary.meta.total;
-    if (primary.meta.warnings) {
-      merged.meta.warnings = [...primary.meta.warnings, ...(merged.meta.warnings || [])];
-    }
+    const warnings = [
+      ...(primary.meta.warnings || []),
+      ...(merged.meta.warnings || []),
+      ...run.subWarnings,
+    ];
+    if (warnings.length) merged.meta.warnings = warnings;
     const a = Date.parse(primary.meta.expiresAt);
     const b = Date.parse(merged.meta.expiresAt);
     if (Number.isFinite(a) && (!Number.isFinite(b) || a < b))
@@ -1184,6 +1323,19 @@ export function createSearchModule(ctx) {
       merge(lists[i], sliceIds[i]);
     }
 
+    // A page names the combinations among its own offers only: across pages they are unknown.
+    // No such list may hide an offer of another page — the pair is validated by pricing (C‑8).
+    const facade = envelopeMeta(run.primary);
+    if (facade.hasMore === true || str(facade.cursor)) run.paged = true;
+    if (run.paged) {
+      for (const id of sliceIds.flat()) {
+        const offer = byId[id];
+        if (!isObj(offer) || offer.combinableWith === undefined) continue;
+        const { combinableWith: _partial, ...rest } = offer;
+        byId[id] = rest;
+      }
+    }
+
     let resultMode = /** @type {'per_slice'|'combined'} */ ('combined');
     if (
       run.wanted !== 'combined' &&
@@ -1214,7 +1366,6 @@ export function createSearchModule(ctx) {
     const filters = keep ? prev.filters : baseFilters(facets, params);
     const sort = keep ? prev.sort : DEFAULT_SORT;
 
-    const facade = envelopeMeta(run.primary);
     if (fresh || !run.sessionMode) run.sessionMode = session.meta.sessionMode;
     /** @type {NonNullable<SearchState['meta']>} */
     const meta = {
@@ -1269,31 +1420,63 @@ export function createSearchModule(ctx) {
     return { ids: batchIds, added };
   }
 
-  /** Arm `search:expiring` (60 s before) and `search:expired` for the session of `run`. */
+  /**
+   * Arm `search:expiring` (60 s before) and `search:expired` for the session of `run`. A deadline
+   * beyond what one timer can wait for (2^31 − 1 ms) is reached in several legs, never early.
+   */
   function armExpiry(/** @type {Run} */ run, /** @type {string|null} */ expiresAt) {
     if (!expiresAt || run.expiresAt === expiresAt) return;
     const at = Date.parse(expiresAt);
     if (!Number.isFinite(at)) return;
     run.expiresAt = expiresAt;
     clearExpiry();
-    const remaining = at - ctx.now();
-    expiringTimer = later(() => {
-      expiringTimer = null;
-      if (!isLive(run)) return;
-      emit('search:expiring', {
-        sessionId: state().sessionId,
-        expiresAt,
-        remainingMs: Math.max(0, at - ctx.now()),
-      });
-    }, remaining - EXPIRING_LEAD_MS);
-    expiredTimer = later(() => {
-      expiredTimer = null;
-      expire(run);
-    }, remaining);
+    /**
+     * @param {number} due  epoch ms
+     * @param {() => void} fn
+     * @param {(handle: unknown) => void} keep  stores the pending handle (`null` once fired)
+     */
+    const schedule = (due, fn, keep) => {
+      const wait = due - ctx.now();
+      keep(
+        later(() => {
+          if (wait > MAX_TIMER_MS) {
+            schedule(due, fn, keep);
+            return;
+          }
+          keep(null);
+          fn();
+        }, wait)
+      );
+    };
+    // A session that is past its deadline already is not announced as about to expire.
+    if (at > ctx.now()) {
+      schedule(
+        at - EXPIRING_LEAD_MS,
+        () => {
+          if (!isLive(run)) return;
+          emit('search:expiring', {
+            sessionId: state().sessionId,
+            expiresAt,
+            remainingMs: Math.max(0, at - ctx.now()),
+          });
+        },
+        (handle) => {
+          expiringTimer = handle;
+        }
+      );
+    }
+    schedule(
+      at,
+      () => expire(run),
+      (handle) => {
+        expiredTimer = handle;
+      }
+    );
   }
 
   /**
    * The session is gone (timer, or the backend said so): polling stops, results stay visible.
+   * Announced once per session, however many requests find it gone.
    * @param {Run} run @param {unknown} [error]
    */
   function expire(run, error) {
@@ -1302,12 +1485,11 @@ export function createSearchModule(ctx) {
     clearExpiry();
     clearRequery();
     const s = state();
-    store.set(
-      SLICE,
-      { status: 'expired', error: isSdkError(error) ? error : s.error },
-      { action: 'search/expired' }
-    );
-    emit('search:expired', { sessionId: s.sessionId, expiresAt: s.expiresAt });
+    const next = isSdkError(error) ? error : s.error;
+    const already = s.status === 'expired';
+    if (already && next === s.error) return;
+    store.set(SLICE, { status: 'expired', error: next }, { action: 'search/expired' });
+    if (!already) emit('search:expired', { sessionId: s.sessionId, expiresAt: s.expiresAt });
   }
 
   /** Mark the run complete and announce it once. */
@@ -1335,12 +1517,14 @@ export function createSearchModule(ctx) {
    * @returns {{ ids: string[], added: number }}
    */
   function commit(run, session, how) {
+    // A batch that lands after the expiry (a request in flight when the timer fired, a manual
+    // poll) does not revive the session — unless the backend moved its deadline.
+    const deadline = Date.parse(session.meta.expiresAt);
+    const lapsed =
+      state().status === 'expired' && !(Number.isFinite(deadline) && deadline > ctx.now());
+    const keepStatus = how.keepStatus === true || lapsed;
     // A stopped run takes no further batches on its own: what it holds is the result.
-    const status = how.keepStatus
-      ? undefined
-      : how.complete || run.stopped
-        ? 'complete'
-        : 'streaming';
+    const status = keepStatus ? undefined : how.complete || run.stopped ? 'complete' : 'streaming';
     const batch = applyBatch(run, session, {
       action: how.action,
       status,
@@ -1360,7 +1544,7 @@ export function createSearchModule(ctx) {
       resultMode: s.resultMode,
       batch: run.batches,
     });
-    if (how.complete && !how.keepStatus) finish(run);
+    if (how.complete && !keepStatus) finish(run);
     return batch;
   }
 
@@ -1380,6 +1564,7 @@ export function createSearchModule(ctx) {
         store.set(SLICE, { status: 'cancelled' }, { action: 'search/cancelled' });
         emit('search:cancelled', { sessionId: s.sessionId, tag: run.tag, reason: 'aborted' });
       }
+      keepExpiry(run);
       return err;
     }
     if (err instanceof SearchExpiredError && state().sessionId) {
@@ -1390,7 +1575,34 @@ export function createSearchModule(ctx) {
     const s = state();
     store.set(SLICE, { status: 'error', error: err }, { action: 'search/error' });
     emit('search:error', { error: err, sessionId: s.sessionId, params: s.params });
+    keepExpiry(run);
     return err;
+  }
+
+  /**
+   * A run that failed may leave an earlier session on screen (a refresh, a reload of the current
+   * session, `keepPrevious`): its results still expire, so the timers its start cleared come back.
+   * @param {Run} run
+   */
+  function keepExpiry(run) {
+    const s = state();
+    if (s.sessionId && s.status !== 'expired') armExpiry(run, s.expiresAt);
+  }
+
+  /**
+   * What every GET of a server‑filtered session asks under — the re‑query, but also its polls and
+   * pages, which would otherwise bring back the offers the filters on screen exclude. Empty for a
+   * session filtered locally.
+   * @returns {Record<string, unknown>}
+   */
+  function serverQuery() {
+    const s = state();
+    if (!s.meta || s.meta.serverFiltered !== true) return {};
+    return {
+      filters: compactFilters(s.filters, defaultFilters(s.facets)),
+      sort: s.sort.key,
+      dir: s.sort.dir || 'asc',
+    };
   }
 
   /**
@@ -1402,12 +1614,13 @@ export function createSearchModule(ctx) {
     const signal = combineSignals(opts.signal, run.controller.signal);
     /** @type {number|undefined} */
     let retryAfterMs;
-    /** @param {string} id */
-    const request = async (id) => {
+    /** @param {string} id @param {Record<string, unknown>} [query] */
+    const request = async (id, query = {}) => {
       const res = await http.get(endpoints.get('search.poll', { id }), {
         ...opts,
         tag: run.tag,
         signal,
+        query: { ...query, ...(isObj(opts.query) ? opts.query : {}) },
       });
       const wait = retryAfterOf(res, ctx.now());
       if (wait !== undefined) retryAfterMs = Math.max(retryAfterMs ?? 0, wait);
@@ -1426,7 +1639,7 @@ export function createSearchModule(ctx) {
     } else {
       const id = run.sessionId;
       if (!id || id.startsWith(LOCAL_PREFIX)) return { complete: true };
-      run.primary = await request(id);
+      run.primary = await request(id, serverQuery());
       adoptSessionId(run, run.primary);
     }
     if (!isLive(run)) return { complete: true };
@@ -1607,7 +1820,7 @@ export function createSearchModule(ctx) {
       );
       if (table) options.alliances = table;
     } catch (e) {
-      if (isAbort(e)) throw e;
+      if (isAbort(e)) throw isSdkError(e) ? e : wrap(e);
       log('debug', 'search: alliances could not be expanded', { error: e });
     }
   }
@@ -1627,8 +1840,34 @@ export function createSearchModule(ctx) {
     if (!checked.valid) {
       throw new ValidationError('Invalid search parameters', { issues: checked.issues });
     }
+    if (destroyed) throw abandoned('destroyed');
+    // This call is the latest under its tag from here on, whatever it still has to wait for.
+    abandonPreparing(how.tag, 'superseded');
     if (Array.isArray(params.alliances) && params.alliances.length && !options.alliances) {
-      await resolveAlliances(params, options, o);
+      const entry = { tag: how.tag, controller: new AbortController() };
+      preparing.add(entry);
+      const signal = combineSignals(o.signal, entry.controller.signal);
+      // The lookup may ignore its signal: the wait ends on the abort itself, not on its answer.
+      let wake = () => {};
+      const aborted = new Promise((resolve) => {
+        wake = () => resolve(undefined);
+        if (signal.aborted) wake();
+        else signal.addEventListener('abort', wake, { once: true });
+      });
+      try {
+        await Promise.race([resolveAlliances(params, options, { signal }), aborted]);
+      } catch (e) {
+        if (!signal.aborted) throw e;
+      } finally {
+        signal.removeEventListener('abort', wake);
+        preparing.delete(entry);
+      }
+      // A newer search, `cancel()` or `destroy()` came first: this one must not take the slice.
+      if (entry.controller.signal.aborted) {
+        const reason = entry.controller.signal.reason;
+        throw abandoned(typeof reason === 'string' ? reason : 'superseded');
+      }
+      if (signal.aborted) throw abandoned('aborted');
       const unknown = searchRequestIssues(params, options).filter(
         (i) => i.code === 'alliance_unknown'
       );
@@ -1702,9 +1941,19 @@ export function createSearchModule(ctx) {
         const aborted = failures.find((r) => isAbort(r.reason));
         if (aborted) throw aborted.reason;
         if (failures.length === settled.length) throw failures[0].reason;
-        for (const failure of failures) {
-          log('warn', 'search: a per-slice search failed', { error: failure.reason });
-        }
+        run.subWarnings = [];
+        settled.forEach((r, i) => {
+          if (r.status !== 'rejected') return;
+          log('warn', 'search: a per-slice search failed', { error: r.reason, sliceIndex: i });
+          // An empty slice list must not read as "no flights": the session says what failed.
+          const cause = isSdkError(r.reason) ? r.reason : wrap(r.reason);
+          run.subWarnings.push({
+            code: 'SLICE_SEARCH_FAILED',
+            title: 'A per-slice search failed',
+            detail: cause.message,
+            source: { parameter: `slices[${i}]` },
+          });
+        });
         run.subs = settled.map((r) => (r.status === 'fulfilled' ? r.value : undefined));
         run.subIds = run.subs.map(
           (sub, i) => str(envelopeMeta(sub).sessionId) || `${run.sessionId}-${i}`
@@ -1742,7 +1991,9 @@ export function createSearchModule(ctx) {
    * Validate, abort any previous search with the same `tag`, open a session and keep it moving
    * (poll / stream per `mode`) until complete. Resolves on the first batch; later batches arrive
    * through `search:results`. `resultMode` defaults to `per_slice`: when the backend answers
-   * combined offers only, one one‑way search per slice is issued in parallel (C‑8).
+   * combined offers only, one one‑way search per slice is issued in parallel (C‑8); a slice whose
+   * search failed is named by a `SLICE_SEARCH_FAILED` entry of `meta.warnings`. A call superseded,
+   * cancelled or made after `destroy()` rejects with `AbortError`.
    * Effects: net `POST search.create` (+ one per slice on fan‑out), then `GET search.poll` or
    * `GET search.stream` · state `search` · storage `search.history` · timer poll + expiry · emit
    * `search:start`, `search:results`×n, `search:complete|search:error`.
@@ -1771,7 +2022,8 @@ export function createSearchModule(ctx) {
 
   /**
    * Load an existing session (back navigation, shared link) and resume polling when it is not
-   * complete. A session the backend no longer knows is searched again when its params are known.
+   * complete. A session the backend no longer knows is searched again when its params are known
+   * and the caller may call `search.create`; otherwise it reads as expired.
    * Effects: net `GET search.get` · state `search` · timer · emit `search:results`.
    * @param {string} sessionId
    * @param {{ resume?: boolean }} [options]
@@ -1805,6 +2057,8 @@ export function createSearchModule(ctx) {
       run.places = previous.places;
       run.subs = previous.subs;
       run.subIds = previous.subIds;
+      run.subWarnings = previous.subWarnings;
+      run.paged = previous.paged;
     } else {
       store.set(
         SLICE,
@@ -1831,7 +2085,13 @@ export function createSearchModule(ctx) {
     }
     try {
       const signal = combineSignals(req.signal, run.controller.signal);
-      const response = await http.get(endpoints.get('search.get', { id }), { ...req, tag, signal });
+      const response = await http.get(endpoints.get('search.get', { id }), {
+        ...req,
+        tag,
+        signal,
+        // reloading the session on screen keeps asking under its filters (server mode)
+        query: { ...(same ? serverQuery() : {}), ...(isObj(req.query) ? req.query : {}) },
+      });
       run.primary = response;
       run.retryAfterMs = retryAfterOf(response, ctx.now());
       adoptSessionId(run, response);
@@ -1850,8 +2110,11 @@ export function createSearchModule(ctx) {
     } catch (e) {
       const gone = e instanceof NotFoundError || e instanceof SearchExpiredError;
       if (gone && isLive(run)) {
-        // The facade's cache is gone: run the same search again when we know what it was.
-        if (same && prev.params) return create(prev.params, { tag }, req);
+        // The facade's cache is gone: run the same search again when we know what it was — as
+        // `search.create`, so behind its access level.
+        if (same && prev.params && allowed('search.create')) {
+          return guardedCreate(prev.params, { tag }, req);
+        }
         const expired =
           e instanceof SearchExpiredError
             ? e
@@ -1882,7 +2145,7 @@ export function createSearchModule(ctx) {
     const id = str(sessionId) || s.sessionId;
     if (!id) throw invalid('sessionId', 'no_session', 'there is no search session to poll');
     const run = active;
-    if (id !== s.sessionId || !run) return get(id, { resume: false }, opts);
+    if (id !== s.sessionId || !run) return guardedGet(id, { resume: false }, opts);
     try {
       await pollOnce(run, isObj(opts) ? opts : {});
     } catch (e) {
@@ -1909,11 +2172,13 @@ export function createSearchModule(ctx) {
   }
 
   /**
-   * Abort the search in flight and clear its results (params and history stay).
+   * Abort the search in flight — one that is still preparing its request included — and clear its
+   * results (params and history stay).
    * Effects: net abort tag · timer clear · state `search` · emit `search:cancelled`.
    * @returns {void}
    */
   function cancel() {
+    abandonPreparing(undefined, 'cancelled');
     const run = active;
     const s = state();
     if (!run && !s.sessionId) return;
@@ -2043,13 +2308,22 @@ export function createSearchModule(ctx) {
 
   /**
    * Run the current params again (after expiry or a price change); filters and sort are kept, the
-   * previous results stay visible until the new ones arrive, and the selection is matched again by
-   * flights. Effects: as `create` (no history entry) · emit `offer:priceChanged|offer:deselected`.
+   * previous results stay visible until the new ones arrive (and keep their own expiry should the
+   * re‑run fail), and the selection is matched again by flights. It issues the `search.create`
+   * request, so it also needs that function's access level. Effects: as `create` (no history
+   * entry) · emit `offer:priceChanged|offer:deselected`.
    * @param {RequestOpts} [opts]
    * @returns {Promise<SearchSession>}
    * @throws {ValidationError|SearchExpiredError}
    */
   async function refresh(opts = {}) {
+    if (!state().params) throw invalid('params', 'no_search', 'there is no search to refresh');
+    // The re-run is a `search.create` request: it stays behind that access level too.
+    return guardedRerun(opts);
+  }
+
+  /** Body of `refresh`. @param {RequestOpts} opts @returns {Promise<SearchSession>} */
+  async function rerun(opts) {
     const prev = state();
     if (!prev.params) throw invalid('params', 'no_search', 'there is no search to refresh');
     const snapshot = selectionSnapshot(prev);
@@ -2114,22 +2388,24 @@ export function createSearchModule(ctx) {
     const run = active;
     const s = state();
     if (!run || !isLive(run) || !s.sessionId) return;
+    // Answers may overtake each other: only the latest re-query may replace the lists.
+    if (requeryInFlight) requeryInFlight.abort('superseded');
+    const own = new AbortController();
+    requeryInFlight = own;
+    /** @returns {boolean} whether this answer is still the one the filters on screen ask for */
+    const latest = () => isLive(run) && requeryInFlight === own && requeryTimer === null;
     try {
       const response = await http.get(endpoints.get('search.setFilters', { id: s.sessionId }), {
         ...run.opts,
         tag: run.tag,
-        signal: combineSignals(run.opts.signal, run.controller.signal),
-        query: {
-          filters: compactFilters(s.filters, defaultFilters(s.facets)),
-          sort: s.sort.key,
-          dir: s.sort.dir || 'asc',
-        },
+        signal: combineSignals(run.opts.signal, run.controller.signal, own.signal),
+        query: serverQuery(),
       });
-      if (!isLive(run)) return;
+      if (!latest()) return;
       run.primary = response;
       adoptSessionId(run, response);
       const session = await build(run);
-      if (!isLive(run)) return;
+      if (!latest()) return;
       commit(run, session, {
         action: 'search/filtered',
         complete: runPending(run) === 0,
@@ -2137,7 +2413,7 @@ export function createSearchModule(ctx) {
         replaceLists: true,
       });
     } catch (e) {
-      if (isAbort(e) || !isLive(run)) return;
+      if (isAbort(e) || own.signal.aborted || !isLive(run)) return;
       const err = pollFailure(run, e);
       if (err instanceof SearchExpiredError) return;
       log('warn', 'search: the filtered re-query failed', { error: err });
@@ -2147,6 +2423,8 @@ export function createSearchModule(ctx) {
         params: s.params,
         recoverable: true,
       });
+    } finally {
+      if (requeryInFlight === own) requeryInFlight = null;
     }
   }
 
@@ -2168,7 +2446,8 @@ export function createSearchModule(ctx) {
     const next = replace ? {} : { ...state().filters };
     for (const [key, value] of Object.entries(partial)) {
       if (value === undefined) delete next[key];
-      else next[key] = value;
+      // a copy: the caller's arrays and objects must not stay wired into the store
+      else next[key] = clone(value);
     }
     commitFilters(/** @type {Filters} */ (next), Object.keys(partial), 'search/setFilters');
   }
@@ -2288,7 +2567,7 @@ export function createSearchModule(ctx) {
     const cursor = str(p.cursor) || (s.meta ? s.meta.cursor : undefined);
     if (!cursor && !(s.meta && s.meta.hasMore === true)) return [];
     /** @type {Record<string, unknown>} */
-    const query = { ...(isObj(o.query) ? o.query : {}) };
+    const query = { ...serverQuery(), ...(isObj(o.query) ? o.query : {}) };
     if (cursor) query.cursor = cursor;
     const limit = num(p.limit);
     if (limit !== undefined && limit > 0) query.limit = Math.trunc(limit);
@@ -2416,9 +2695,14 @@ export function createSearchModule(ctx) {
     }
     const combined = await offers.combine(ids, opts);
     if (!isObj(combined) || !str(combined.id)) return combined || null;
-    // Only the combination of what is still chosen becomes the selection.
+    // Only the combination of what is still chosen becomes the selection — and nothing is written
+    // once the module is destroyed or another session took the slice.
     const now = readSelection().bySlice;
-    if (ids.every((offerId, i) => now[i] === offerId) && state().sessionId === s.sessionId) {
+    if (
+      !destroyed &&
+      ids.every((offerId, i) => now[i] === offerId) &&
+      state().sessionId === s.sessionId
+    ) {
       if (!hasOwn(state().offers.byId, combined.id)) {
         store.set(
           SLICE,
@@ -2523,7 +2807,8 @@ export function createSearchModule(ctx) {
    * @param {{ days?: number }} [options]  1..3 (default 3)
    * @param {RequestOpts} [opts]
    * @returns {Promise<DateGrid>}
-   * @throws {ValidationError} for a bad route or `days`, or next to nearby airports (C‑13)
+   * @throws {ValidationError} for a bad route or `days`, or next to nearby airports — `includeNearby`
+   *   or a radius that `includeNearby: false` does not switch off (C‑13)
    */
   async function flexibleDates(params, options = {}, opts = {}) {
     const p = routeParams(params, { date: true });
@@ -2536,9 +2821,11 @@ export function createSearchModule(ctx) {
         max,
       });
     }
-    if (p.includeNearby === true) {
+    // A radius switches nearby airports on unless `includeNearby: false` switches it off (C‑13).
+    const radius = typeof p.nearbyRadiusKm === 'number' && p.nearbyRadiusKm > 0;
+    if (p.includeNearby === true || (radius && p.includeNearby !== false)) {
       throw invalid(
-        'includeNearby',
+        p.includeNearby === true ? 'includeNearby' : 'nearbyRadiusKm',
         'incompatible',
         'flexible dates cannot be combined with nearby airports'
       );
@@ -2682,11 +2969,15 @@ export function createSearchModule(ctx) {
    * @param {string} [sessionId]  default: the current session
    * @param {RequestOpts} [opts]
    * @returns {Promise<{ airports: { place: Place, price: Money }[], dates: { date: string, price: Money }[] }>}
-   * @throws {ValidationError} without a session
+   * @throws {ValidationError} without a session the backend opened (a backend without sessions
+   *   has nothing to look up)
    */
   async function nearbyAlternatives(sessionId, opts = {}) {
     const id = str(sessionId) || state().sessionId;
-    if (!id) throw invalid('sessionId', 'no_session', 'there is no search session');
+    // An id minted here (a backend without sessions) names nothing the backend could look up.
+    if (!id || id.startsWith(LOCAL_PREFIX)) {
+      throw invalid('sessionId', 'no_session', 'there is no search session');
+    }
     const response = await fetchAux('search.nearbyAlternatives', { id }, {}, opts);
     const data = isObj(response.data) ? response.data : {};
     return {
@@ -2697,8 +2988,8 @@ export function createSearchModule(ctx) {
 
   /**
    * Typical price range, trend and buy / wait advice for a session or for params (default: the
-   * current search). Effects: net `GET search.insights` · state `search.insights` (when the answer
-   * is about the current search).
+   * current search — by its session when the backend opened one, else by its route). Effects: net
+   * `GET search.insights` · state `search.insights` (when the answer is about the current search).
    * @param {string|SearchParams} [target]
    * @param {RequestOpts} [opts]
    * @returns {Promise<PriceInsight>}
@@ -2716,7 +3007,7 @@ export function createSearchModule(ctx) {
       const p = routeParams(target, { date: true });
       query = routeQuery(p);
       aboutCurrent = s.params !== null && deepEqual(p, s.params);
-    } else if (s.sessionId) {
+    } else if (s.sessionId && !s.sessionId.startsWith(LOCAL_PREFIX)) {
       query = { sessionId: s.sessionId };
       aboutCurrent = true;
     } else {
@@ -2737,7 +3028,8 @@ export function createSearchModule(ctx) {
   /**
    * Check params against `bootstrap.limits` (seated and total travelers, infants per adult, legs,
    * advance days) and against what the flight provider can express (fare types, flexible dates
-   * next to nearby airports). The params are normalised first. Effects: none.
+   * next to nearby airports). The params are normalised first. A departure date is airport‑local:
+   * it is `past` only once it is past in every time zone. Effects: none.
    * @param {SearchParams} params
    * @returns {ValidationResult}
    */
@@ -2951,6 +3243,9 @@ export function createSearchModule(ctx) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    abandonPreparing(undefined, 'destroyed');
+    if (requeryInFlight) requeryInFlight.abort('destroyed');
+    requeryInFlight = null;
     if (active) halt(active, true);
     active = null;
     for (const poller of Array.from(pollers)) poller.cancel('destroyed');
@@ -3008,5 +3303,50 @@ export function createSearchModule(ctx) {
     track: trackSearch,
     destroy,
   };
-  return ctx.access.wrap('search', api);
+  const gated = ctx.access.wrap('search', api);
+
+  /** @param {string} key @returns {boolean} whether the access policy has a rule naming `key` */
+  function hasExplicitRule(key) {
+    const policy = typeof ctx.access.policy === 'function' ? ctx.access.policy() : null;
+    const rules = isObj(policy) && isObj(policy.rules) ? policy.rules : {};
+    if (hasOwn(rules, key)) return true;
+    const parts = key.split('.');
+    for (let i = parts.length - 1; i >= 2; i -= 1) {
+      if (hasOwn(rules, `${parts.slice(0, i).join('.')}.*`)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Synchronous functions (reads of the store, pure helpers, local setters, `stop` / `cancel`)
+   * stay callable under a `'search.*'` rule: a guard would turn their return value into a promise
+   * — a rejected one for an anonymous caller — and could keep `stop` / `cancel` from releasing a
+   * running search (docs/api/01-core.md §1.1). They are guarded only by a rule of their own.
+   * @template {(...args: any[]) => any} F
+   * @param {string} key @param {F} fn @param {F} guarded
+   * @returns {F}
+   */
+  function open(key, fn, guarded) {
+    /** @this {unknown} @param {...any} args */
+    function opened(...args) {
+      return hasExplicitRule(key) ? guarded.apply(this, args) : fn.apply(this, args);
+    }
+    return /** @type {F} */ (/** @type {unknown} */ (opened));
+  }
+
+  /** @type {Record<string, any>} */
+  const out = { ...gated, history: { ...gated.history }, compare: { ...gated.compare } };
+  for (const name of SYNC_FUNCTIONS) {
+    out[name] = open(`${SLICE}.${name}`, /** @type {any} */ (api)[name], out[name]);
+  }
+  for (const group of /** @type {const} */ (['history', 'compare'])) {
+    for (const name of Object.keys(api[group])) {
+      out[group][name] = open(
+        `${SLICE}.${group}.${name}`,
+        /** @type {any} */ (api[group])[name],
+        out[group][name]
+      );
+    }
+  }
+  return /** @type {SearchApi} */ (out);
 }

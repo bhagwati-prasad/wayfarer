@@ -8,7 +8,9 @@
  * per call (2 → 1 → 0 by default), with cursor paging and `filters` re‑queries on request;
  * `…/stream` plays the same countdown as server‑sent events; `…/alternatives`,
  * `/v1/flights/prices/{grid,calendar,graph,insights}` and `/v1/flights/explore` answer the fixtures
- * of `fixtures/search/`, re‑keyed to the dates asked for. Fixture choice: one slice →
+ * of `fixtures/search/` — grid, calendar and graph re‑keyed to the dates asked for, the adjacent
+ * dates of the alternatives to the first departure date of the session, insights and explore as
+ * they are. Fixture choice: one slice →
  * `search-oneway-out` (`search-oneway-in` from the return origin), three or more →
  * `search-multicity`, two → `search-international` when the route leaves the country, else
  * `search-roundtrip`; one‑way offers are only kept when the body asks for them
@@ -21,14 +23,16 @@
  * live in `db.collection('search.sessions')` as `{ id, envelope: { data, meta, dictionaries },
  * pending, expiresAt, request }`, so other handler files sharing the db can resolve
  * `<sessionId>:<offerId>`. Successes answer `{ data, meta? }` envelopes, failures RFC 9457
- * `application/problem+json` (Amadeus‑style ones with the `errors[]` extension). Dev / test only:
- * no module‑level mutable state, never imported by `src/index.js`, and only the routes of the
- * `search.*` keys this file owns (availability belongs to the offers handlers).
+ * `application/problem+json` (Amadeus‑style ones with the `errors[]` extension) — a malformed
+ * request is always answered with a 400, never with an exception. Dev / test only: all state lives
+ * in the db (sessions, id sequences), there is no module‑level mutable state, it is never imported
+ * by `src/index.js`, and it must only serve the routes of the `search.*` keys this file owns
+ * (availability belongs to the offers handlers).
  */
 
 import { http, HttpResponse, delay } from 'msw';
 import { createEndpoints } from '../../core/endpoints.js';
-import { addDays } from '../../utils/datetime.js';
+import { addDays, diffDays } from '../../utils/datetime.js';
 import { createMockDb, isMockDb } from '../db.js';
 import roundtripFixture from '../fixtures/amadeus/search-roundtrip.json';
 import onewayOutFixture from '../fixtures/amadeus/search-oneway-out.json';
@@ -77,6 +81,8 @@ const DEFAULT_TTL_MS = 20 * 60 * 1000;
 const MAX_SLICES = 6;
 const MAX_GRAPH_POINTS = 120;
 const MAX_FLEX_DAYS = 3;
+/** Departure date the adjacent dates of `fixtures/search/alternatives.json` are centred on. */
+const ALTERNATIVES_DATE = '2027-11-20';
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const IATA_RE = /^[A-Z]{3}$/;
@@ -121,9 +127,32 @@ function code(v) {
   return (str(v) || '').toUpperCase();
 }
 
+/** @param {unknown} v @returns {v is string} a `YYYY-MM-DD` string that names a real calendar day */
+function isDate(v) {
+  if (typeof v !== 'string' || !DATE_RE.test(v)) return false;
+  try {
+    return addDays(v, 0) === v;
+  } catch {
+    return false;
+  }
+}
+
 /** @param {number} ms @returns {string} ISO‑8601 timestamp with a UTC offset */
 function iso(ms) {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+/**
+ * First departure date of a cached search request: the POST body or the query of the GET fast path.
+ * @param {unknown} request
+ * @returns {string|undefined}
+ */
+function firstDateOf(request) {
+  if (!isObject(request)) return undefined;
+  const first = Array.isArray(request.originDestinations) ? request.originDestinations[0] : null;
+  const range = isObject(first) ? first.departureDateTimeRange : null;
+  const date = isObject(range) ? range.date : request.departureDate;
+  return isDate(date) ? date : undefined;
 }
 
 /** Origin of the first offer of a fixture. @param {{ data: any[] }} fixture */
@@ -163,7 +192,6 @@ export function createHandlers(options = {}) {
   const retryAfter = typeof o.retryAfter === 'number' && o.retryAfter >= 0 ? o.retryAfter : null;
   const ttlMs = typeof o.ttlMs === 'number' && o.ttlMs > 0 ? o.ttlMs : DEFAULT_TTL_MS;
   const scenario = isObject(o.scenario) ? o.scenario : {};
-  let requestSeq = 0;
 
   /** @returns {Map<string, any>} the session records of this backend */
   const sessions = () => db.collection(SESSIONS);
@@ -180,8 +208,7 @@ export function createHandlers(options = {}) {
    * @param {Record<string, string>} [headers]
    */
   function problem(request, status, problemCode, detail, extensions = {}, headers = {}) {
-    requestSeq += 1;
-    const requestId = request.headers.get('x-request-id') || `req_mock_search_${requestSeq}`;
+    const requestId = request.headers.get('x-request-id') || db.nextId('req_mock_search');
     return HttpResponse.json(
       {
         type: `${DEFAULT_BASE_URL}/problems/${problemCode.toLowerCase().replace(/_/g, '-')}`,
@@ -505,7 +532,7 @@ export function createHandlers(options = {}) {
               `/originDestinations/${i}/destinationLocationCode`
             );
           }
-          if (!DATE_RE.test(String(date))) {
+          if (!isDate(date)) {
             throw invalid(
               'date must be YYYY-MM-DD',
               `/originDestinations/${i}/departureDateTimeRange/date`
@@ -541,8 +568,11 @@ export function createHandlers(options = {}) {
               '/destinationLocationCode'
             );
           }
-          if (!DATE_RE.test(query.get('departureDate') || '')) {
+          if (!isDate(query.get('departureDate'))) {
             throw invalid('departureDate must be YYYY-MM-DD', '/departureDate');
+          }
+          if (query.get('returnDate') && !isDate(query.get('returnDate'))) {
+            throw invalid('returnDate must be YYYY-MM-DD', '/returnDate');
           }
           if (!(Number(query.get('adults')) >= 1)) {
             throw invalid('adults must be at least 1', '/adults');
@@ -597,8 +627,17 @@ export function createHandlers(options = {}) {
       http.get(
         pattern,
         handle(({ params }) => {
-          sessionOf(String(params.id));
-          return ok(copy(alternativesFixture));
+          const session = sessionOf(String(params.id));
+          const alternatives = copy(alternativesFixture);
+          // The fixture is centred on ALTERNATIVES_DATE: its adjacent dates follow the session's.
+          const date = firstDateOf(session.request);
+          if (date) {
+            alternatives.dates = alternatives.dates.map((entry) => ({
+              ...entry,
+              date: addDays(date, diffDays(ALTERNATIVES_DATE, entry.date)),
+            }));
+          }
+          return ok(alternatives);
         })
       )
     ),
@@ -611,9 +650,8 @@ export function createHandlers(options = {}) {
         const route = routeOf(query);
         const out = query.get('departureDate') || '';
         const back = query.get('returnDate') || '';
-        if (!DATE_RE.test(out)) throw invalid('departureDate must be YYYY-MM-DD', '/departureDate');
-        if (back && !DATE_RE.test(back))
-          throw invalid('returnDate must be YYYY-MM-DD', '/returnDate');
+        if (!isDate(out)) throw invalid('departureDate must be YYYY-MM-DD', '/departureDate');
+        if (back && !isDate(back)) throw invalid('returnDate must be YYYY-MM-DD', '/returnDate');
         const days = query.get('days') === null ? MAX_FLEX_DAYS : Number(query.get('days'));
         if (!Number.isInteger(days) || days < 1 || days > MAX_FLEX_DAYS) {
           throw invalid(`days must be between 1 and ${MAX_FLEX_DAYS}`, '/days');
@@ -683,8 +721,8 @@ export function createHandlers(options = {}) {
         const route = routeOf(query);
         const from = query.get('from') || '';
         const to = query.get('to') || '';
-        if (!DATE_RE.test(from)) throw invalid('from must be YYYY-MM-DD', '/from');
-        if (!DATE_RE.test(to)) throw invalid('to must be YYYY-MM-DD', '/to');
+        if (!isDate(from)) throw invalid('from must be YYYY-MM-DD', '/from');
+        if (!isDate(to)) throw invalid('to must be YYYY-MM-DD', '/to');
         if (to < from) throw invalid('to cannot precede from', '/to');
         const points = [];
         for (let i = 0, date = from; date <= to && i < MAX_GRAPH_POINTS && !route.empty; i += 1) {
@@ -725,8 +763,14 @@ export function createHandlers(options = {}) {
           .map((t) => t.trim().toLowerCase())
           .filter(Boolean);
         const directOnly = query.get('directOnly') === 'true';
-        const from = query.get('from') || (query.get('month') ? `${query.get('month')}-01` : '');
-        const to = query.get('to') || (query.get('month') ? `${query.get('month')}-31` : '');
+        const month = query.get('month') || '';
+        if (month && !MONTH_RE.test(month)) throw invalid('month must be YYYY-MM', '/month');
+        for (const key of ['from', 'to']) {
+          const value = query.get(key);
+          if (value && !isDate(value)) throw invalid(`${key} must be YYYY-MM-DD`, `/${key}`);
+        }
+        const from = query.get('from') || (month ? `${month}-01` : '');
+        const to = query.get('to') || (month ? `${month}-31` : '');
         const list = copy(exploreFixture).filter((destination) => {
           const place = destination.place;
           if (place.code === origin) return false;

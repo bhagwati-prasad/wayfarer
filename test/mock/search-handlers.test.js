@@ -288,6 +288,32 @@ describe('POST /v2/shopping/flight-offers', () => {
     await expectProblem(raw, 400, 'VALIDATION_FAILED');
   });
 
+  it('answers a date that is no calendar day with a 400, never with an exception', async () => {
+    server.use(...createHandlers());
+    const route = 'origin=DEL&destination=BOM';
+    const quick = 'originLocationCode=DEL&destinationLocationCode=BOM&adults=1';
+    const impossible = await expectProblem(
+      await post(SEARCH, searchBody([['DEL', 'BOM', '2027-02-30']])),
+      400,
+      'VALIDATION_FAILED'
+    );
+    expect(impossible.errors[0].source.pointer).toBe(
+      '/originDestinations/0/departureDateTimeRange/date'
+    );
+    for (const path of [
+      `${SEARCH}?${quick}&departureDate=2027-02-30`,
+      `${SEARCH}?${quick}&departureDate=2027-11-20&returnDate=2027-11-31`,
+      `/v1/flights/prices/grid?${route}&departureDate=2027-02-30`,
+      `/v1/flights/prices/grid?${route}&departureDate=2027-11-20&returnDate=2027-13-01`,
+      `/v1/flights/prices/graph?${route}&from=2027-02-30&to=2027-03-02`,
+      `/v1/flights/prices/graph?${route}&from=2027-02-27&to=2027-02-29`,
+      '/v1/flights/explore?origin=DEL&from=2027-11-31&to=2027-12-05',
+      '/v1/flights/explore?origin=DEL&month=2027-13',
+    ]) {
+      await expectProblem(await get(path), 400, 'VALIDATION_FAILED');
+    }
+  });
+
   it('request markers select the error scenarios', async () => {
     server.use(...createHandlers());
     const from = (origin) => post(SEARCH, searchBody([[origin, 'BOM', '2027-11-20']]));
@@ -803,6 +829,32 @@ describe('GET /v1/flights/explore and …/alternatives', () => {
     expect(data).toEqual(fixture('search/alternatives.json'));
     await expectProblem(await get('/v1/flights/search/srch_nope/alternatives'), 404, 'NOT_FOUND');
   });
+
+  it('alternatives keeps its adjacent dates around the first departure date of the session', async () => {
+    server.use(...createHandlers());
+    const adjacent = ['2028-02-27', '2028-02-28', '2028-03-01', '2028-03-02'];
+    const created = await open([
+      ['DEL', 'BOM', '2028-02-29'],
+      ['BOM', 'DEL', '2028-03-07'],
+    ]);
+    const { data } = await (
+      await get(`/v1/flights/search/${created.meta.sessionId}/alternatives`)
+    ).json();
+    expect(data.dates.map((d) => d.date)).toEqual(adjacent);
+    for (const entry of data.dates) expectMoney(entry.price);
+    expect(data.airports).toEqual(fixture('search/alternatives.json').airports);
+
+    // a session opened through the GET fast path has its date in the query
+    const quick = await (
+      await get(
+        `${SEARCH}?originLocationCode=DEL&destinationLocationCode=BOM&adults=1&departureDate=2028-02-29`
+      )
+    ).json();
+    const viaQuick = await (
+      await get(`/v1/flights/search/${quick.meta.sessionId}/alternatives`)
+    ).json();
+    expect(viaQuick.data.dates.map((d) => d.date)).toEqual(adjacent);
+  });
 });
 
 // ── options: db, baseUrl, endpoints, auth, delay ─────────────────────────────────────────────────
@@ -853,6 +905,37 @@ describe('options', () => {
       404,
       'NOT_FOUND'
     );
+  });
+
+  it('numbers its problem documents from the db, not from a counter of its own', async () => {
+    const db = createMockDb();
+    server.use(
+      ...createHandlers({ db, baseUrl: 'https://a.ota.test' }),
+      ...createHandlers({ db, baseUrl: 'https://b.ota.test' })
+    );
+    const ids = [];
+    for (const base of ['https://a.ota.test', 'https://b.ota.test', 'https://a.ota.test']) {
+      const problem = await expectProblem(
+        await get('/v1/flights/search/srch_nope', { base }),
+        404,
+        'NOT_FOUND'
+      );
+      ids.push(problem.requestId);
+    }
+    expect(ids).toEqual(['req_mock_search_1', 'req_mock_search_2', 'req_mock_search_3']);
+    db.reset();
+    const after = await expectProblem(
+      await get('/v1/flights/search/srch_nope', { base: 'https://b.ota.test' }),
+      404,
+      'NOT_FOUND'
+    );
+    expect(after.requestId).toBe('req_mock_search_1');
+    // a request id sent by the client is echoed instead
+    const echoed = await get('/v1/flights/search/srch_nope', {
+      base: 'https://a.ota.test',
+      headers: { 'X-Request-Id': 'req_client_7' },
+    });
+    expect((await expectProblem(echoed, 404, 'NOT_FOUND')).requestId).toBe('req_client_7');
   });
 
   it('never mutates the fixtures it answers from', async () => {
