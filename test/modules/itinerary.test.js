@@ -2289,3 +2289,227 @@ describe('itinerary — access', () => {
     expect(await fails(itinerary.extend({ signal: controller.signal }))).toBeInstanceOf(AbortError);
   });
 });
+
+// ── a backend that answers less than the whole cart ──────────────────────────────────────────────
+
+describe('itinerary — lean backends', () => {
+  const DAY = 24 * 60 * MINUTE;
+  /** Inline cart routes: `routes[key]` builds the `data` (and optional `meta`) of the answer. */
+  const lean = (routes) =>
+    Object.entries(routes).map(([key, answer]) => {
+      const [method, path] = key.split(' ');
+      return msw[method.toLowerCase()](`${BASE}${path}`, async ({ request, params }) => {
+        const text = await request.text();
+        const out = await answer(text ? JSON.parse(text) : undefined, params);
+        if (out instanceof Response) return out;
+        return out === undefined ? new HttpResponse(null, { status: 204 }) : HttpResponse.json(out);
+      });
+    });
+
+  it('converts raw flight offers and derives what the cart does not state', async () => {
+    fakeClock();
+    const { itinerary, slice } = setup({
+      extra: lean({
+        'POST /v1/itineraries': (body) => ({
+          data: { id: 'cart_raw', offers: body.offers.map((offer) => offer.raw) },
+          meta: {
+            sessionId: 's1',
+            expiresAt: '2027-06-01T10:15:00Z',
+            dictionaries: pricingFixture.dictionaries,
+          },
+        }),
+      }),
+    });
+    const cart = await itinerary.create({ offerIds: ['s1:1'] });
+    expect(cart).toMatchObject({
+      id: 'cart_raw',
+      status: 'active',
+      passengers: { adults: 2, children: 1, infants: 1 },
+      ancillaries: [],
+      expiresAt: '2027-06-01T10:15:00Z',
+      createdAt: '2027-06-01T10:00:00Z',
+    });
+    expect(cart.offers.map((o) => o.id)).toEqual(['s1:1']);
+    expect(cart.offers[0].slices[0].origin.code).toBe('DEL');
+    expect(cart.price.total).toEqual(TOTAL);
+    expect(cart.price.base).toEqual(INR('27915.75'));
+    expect(cart.slots).toHaveLength(4);
+    // only the provider rules are known
+    expect(cart.requirements.threeDsRequired).toBe(true);
+    expect(cart.requirements.gstAvailable).toBe(false);
+    expect(slice().expiresAt).toBe('2027-06-01T10:15:00Z');
+    expect(itinerary.expiry().remainingMs).toBe(15 * MINUTE);
+  });
+
+  it('falls back to the offers it priced and lives without a deadline', async () => {
+    fakeClock();
+    const { itinerary, events } = setup({
+      extra: lean({ 'POST /v1/itineraries': () => ({ data: { id: 'cart_bare' } }) }),
+    });
+    const cart = await itinerary.create({ offerIds: ['s1:1'] });
+    expect(cart.offers.map((o) => o.id)).toEqual(['s1:1']);
+    expect(cart.offers[0].raw.id).toBe('1');
+    expect(cart.price.total).toEqual(TOTAL);
+    expect(cart).not.toHaveProperty('expiresAt');
+    expect(itinerary.expiry()).toBeNull();
+    expect(itinerary.summary().countdown).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(itinerary.validate().issues.map((i) => i.path)).toEqual(['travelers', 'contact']);
+    vi.advanceTimersByTime(DAY);
+    expect(events('itinerary:expired')).toEqual([]);
+  });
+
+  it('gives back the raw payload to offers that come without it', async () => {
+    const { itinerary } = setup({
+      extra: lean({
+        'POST /v1/itineraries': (body) => ({
+          data: {
+            id: 'cart_slim',
+            offers: body.offers.map(({ raw: _raw, ...offer }) => offer),
+            expiresAt: '2099-01-01T00:00:00Z',
+          },
+        }),
+      }),
+    });
+    const cart = await itinerary.create({ offerIds: ['s1:1'] });
+    expect(cart.offers[0].raw.id).toBe('1');
+    expect(cart.offers[0].raw.travelerPricings).toHaveLength(4);
+  });
+
+  it('rejects an answer that is no cart', async () => {
+    const { itinerary, slice } = setup({
+      extra: lean({ 'POST /v1/itineraries': () => ({ data: 'nope' }) }),
+    });
+    const error = await fails(itinerary.create({ offerIds: ['s1:1'] }));
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ code: 'MALFORMED_RESPONSE', status: 502 });
+    expect(slice()).toEqual({ ...INITIAL, error });
+
+    const priceless = setup({
+      offers: [],
+      stored: 'cart_x',
+      extra: lean({ 'GET /v1/itineraries/:id': () => ({ data: { id: 'cart_x', offers: [] } }) }),
+    });
+    expect(await fails(priceless.itinerary.resume())).toMatchObject({ code: 'MALFORMED_RESPONSE' });
+  });
+
+  it('patches the cart with partial answers', async () => {
+    fakeClock();
+    const saved = travelers().map((traveler, i) => ({ ...traveler, id: `t${i + 1}` }));
+    const { itinerary, cart, state, slice, events } = await withCart({
+      extra: lean({
+        'PUT /v1/itineraries/:id/travelers': (body) => ({
+          data: { travelers: saved, contact: body.contact },
+        }),
+        'PATCH /v1/itineraries/:id/contact': () => undefined,
+        'PATCH /v1/itineraries/:id': () => ({ data: {} }),
+        'POST /v1/itineraries/:id/price/accept': () => ({
+          data: { acceptedAt: '2027-06-01T10:00:30Z' },
+        }),
+        'POST /v1/itineraries/:id/extend': () => ({
+          data: {},
+          meta: { expiresAt: '2027-06-01T10:45:00Z' },
+        }),
+        'POST /v1/itineraries/:id/price-lock': () => ({
+          data: { id: 'bkg_9', type: 'price_lock', status: 'pending_payment', lockId: 'lk_9' },
+        }),
+      }),
+    });
+
+    await itinerary.setTravelers(travelers(), contact());
+    expect(itinerary.travelers().map((t) => t.id)).toEqual(['t1', 't2', 't3', 't4']);
+    expect(itinerary.slots().map((s) => s.travelerId)).toEqual(['t1', 't2', 't3', 't4']);
+    expect(itinerary.contact()).toEqual(contact());
+
+    const who = { ...contact(), email: 'other@example.com' };
+    expect((await itinerary.setContact(who)).contact).toEqual(who);
+
+    await itinerary.setMetadata({ a: 1 });
+    expect((await itinerary.setMetadata({ b: 2 })).metadata).toEqual({ a: 1, b: 2 });
+    expect(
+      (await itinerary.setPassengers({ adults: 2, children: 1, infants: 1 })).price.total
+    ).toEqual(TOTAL);
+
+    state.pricing = () => HttpResponse.json(clone(priceChangedFixture));
+    await itinerary.reprice({ force: true });
+    const accepted = await itinerary.acceptPriceChange();
+    expect(accepted.priceChange).toEqual({
+      from: TOTAL,
+      to: CHANGED_TOTAL,
+      acceptedAt: '2027-06-01T10:00:30Z',
+    });
+    expect(accepted.price.total).toEqual(CHANGED_TOTAL);
+
+    const extended = await itinerary.extend();
+    expect(extended.expiresAt).toBe('2027-06-01T10:45:00Z');
+    expect(slice().expiresAt).toBe('2027-06-01T10:45:00Z');
+    vi.advanceTimersByTime(43 * MINUTE);
+    expect(events('itinerary:expiring')).toHaveLength(1);
+
+    const booking = await itinerary.lock('lock_24h');
+    expect(booking.id).toBe('bkg_9');
+    expect(slice().lockId).toBe('lk_9');
+    // everything else of the cart is untouched
+    expect(itinerary.current()).toMatchObject({ id: cart.id, status: 'active' });
+    expect(itinerary.current().offers[0].id).toBe('s1:1');
+  });
+
+  it('keeps the travelers it sent when the backend answers nothing', async () => {
+    const { itinerary } = await withCart({
+      extra: lean({ 'PUT /v1/itineraries/:id/travelers': () => undefined }),
+    });
+    await itinerary.setTravelers(travelers(), contact());
+    expect(itinerary.travelers().map((t) => t.slotId)).toEqual(['1', '2', '3', '4']);
+    expect(itinerary.slots().every((slot) => slot.travelerId === undefined)).toBe(true);
+    expect(itinerary.contact()).toEqual(contact());
+  });
+
+  it('rejects a price-lock answer that is no booking', async () => {
+    const { itinerary, slice } = await withCart({
+      extra: lean({ 'POST /v1/itineraries/:id/price-lock': () => ({ data: {} }) }),
+    });
+    expect(await fails(itinerary.lock('lock_24h'))).toMatchObject({ code: 'MALFORMED_RESPONSE' });
+    expect(slice().lockId).toBeNull();
+  });
+
+  it('arms deadlines beyond the range of a timer', async () => {
+    fakeClock();
+    const expiresAt = new Date(T0 + 40 * DAY).toISOString().replace('.000Z', 'Z');
+    const { itinerary, events } = setup({
+      extra: lean({ 'POST /v1/itineraries': () => ({ data: { id: 'cart_long', expiresAt } }) }),
+    });
+    await itinerary.create({ offerIds: ['s1:1'] });
+    vi.advanceTimersByTime(40 * DAY - 2 * MINUTE - 1);
+    expect(events('itinerary:expiring')).toEqual([]);
+    expect(itinerary.current().status).toBe('active');
+    vi.advanceTimersByTime(1);
+    expect(events('itinerary:expiring')).toEqual([
+      expect.objectContaining({ itineraryId: 'cart_long', remainingMs: 2 * MINUTE }),
+    ]);
+    vi.advanceTimersByTime(2 * MINUTE);
+    expect(events('itinerary:expired')).toHaveLength(1);
+  });
+
+  it('does not take a provider warning alone for a change of the fare', async () => {
+    const { itinerary, state, events } = await withCart({
+      pricing: () => HttpResponse.json(clone(priceChangedFixture)),
+    });
+    expect(itinerary.current().priceChange).toEqual({ from: TOTAL, to: CHANGED_TOTAL });
+    await itinerary.acceptPriceChange();
+    // the same answer again: the 37200 warning is still there, the amounts are those of the cart
+    const again = await itinerary.reprice({ force: true });
+    expect(again.changed).toBe(false);
+    expect(events('itinerary:priceChanged')).toEqual([]);
+    expect(itinerary.current().priceChange.acceptedAt).toBeDefined();
+    // a booking class that moved at the same price is a change
+    state.pricing = (body) =>
+      pricedAsSent(body, (answer) => {
+        for (const tp of answer.data.flightOffers[0].travelerPricings) {
+          for (const detail of tp.fareDetailsBySegment) detail.class = 'Q';
+        }
+      });
+    const reclassed = await itinerary.reprice({ force: true });
+    expect(reclassed).toMatchObject({ changed: true, from: CHANGED_TOTAL, to: CHANGED_TOTAL });
+    expect(events('itinerary:priceChanged')[0].changeReasons).toContain('class');
+  });
+});

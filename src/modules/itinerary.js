@@ -205,8 +205,8 @@ const CART_INCLUDE = Object.freeze(['bags', 'other-services', 'detailed-fare-rul
 const NOT_COMBINABLE_CODE = 2668;
 /** Amadeus sell failures → `OfferUnavailableError.reason` (C‑5). */
 const UNAVAILABLE_REASONS = Object.freeze({ 34651: 'sold_out', 34107: 'withdrawn' });
-/** What a pricing diff reports besides amounts: these always count as a change. */
-const STRUCTURAL_REASONS = Object.freeze(['class', 'brandedFare', 'currency', 'warning']);
+/** What a pricing diff reports besides amounts: these always count as a change of the fare. */
+const STRUCTURAL_REASONS = Object.freeze(['class', 'brandedFare', 'currency']);
 const STATUSES = Object.freeze(['active', 'expired', 'booked', 'abandoned']);
 /** Endpoint key of each change to the offers of the cart (one `PATCH` route). */
 const OFFER_KEYS = Object.freeze({
@@ -1541,14 +1541,30 @@ export function createItineraryModule(ctx) {
   }
 
   /**
-   * Tell what a pricing made while building or changing a cart found: `offer:priceChanged` per
+   * Whether a pricing found another fare than the offers it replaces carried: the booking class,
+   * the brand or the currency moved, or the flights cost something else. Selected ancillaries the
+   * provider priced along are left out of the comparison, and a provider warning alone — the amounts
+   * being the same — is no change. Totals that cannot be compared leave the adapter's verdict.
+   * @param {PricingResult} result
+   * @param {Offer[]} previous
+   * @param {Offer[]} pricedOffers
+   * @returns {boolean}
+   */
+  function fareMoved(result, previous, pricedOffers) {
+    if (result.changeReasons.some((reason) => STRUCTURAL_REASONS.includes(reason))) return true;
+    const from = total(previous.map(flightOnly));
+    const to = total(pricedOffers.map(flightOnly));
+    return from && to ? !sameMoney(from, to) : result.changed;
+  }
+
+  /**
+   * Tell that the pricing made while building a cart found another fare: `offer:priceChanged` per
    * moved offer and — with `opts.meta.throwOnPriceChange` — a `PriceChangedError`.
    * @param {PricingResult} result
    * @param {Offer[]} pricedOffers
    * @param {RequestOpts} [opts]
    */
   function announcePricing(result, pricedOffers, opts) {
-    if (!result.changed) return;
     const moved = new Set(result.changes.map((change) => change.offerId).filter(Boolean));
     const targets = pricedOffers.filter((offer) => moved.size === 0 || moved.has(offer.id));
     for (const offer of targets) {
@@ -1571,9 +1587,9 @@ export function createItineraryModule(ctx) {
     }
   }
 
-  /** @param {PricingResult} result @returns {PriceChange|undefined} the change a pricing found */
+  /** @param {PricingResult} result @returns {PriceChange|undefined} the totals of a moved fare */
   function changeOf(result) {
-    return result.changed && isMoney(result.from) && isMoney(result.to)
+    return isMoney(result.from) && isMoney(result.to)
       ? { from: result.from, to: result.to }
       : undefined;
   }
@@ -1734,7 +1750,8 @@ export function createItineraryModule(ctx) {
         include: CART_INCLUDE,
       });
       assertCurrent(mine, undefined, opts);
-      announcePricing(result, offers, opts);
+      const moved = fareMoved(result, chosen, offers);
+      if (moved) announcePricing(result, offers, opts);
       const body = defined({
         offerIds: offers.map((offer) => offer.id),
         offers,
@@ -1748,7 +1765,7 @@ export function createItineraryModule(ctx) {
         ctx.http.post(ctx.endpoints.get('itinerary.create'), body, req(opts))
       );
       assertCurrent(mine, res.data, opts);
-      const change = changeOf(result);
+      const change = moved ? changeOf(result) : undefined;
       const answered = toItinerary(res.data, res.meta, {
         known: offers,
         requirements: result.requirements,
@@ -1904,7 +1921,7 @@ export function createItineraryModule(ctx) {
       }),
       { known: offers, requirements: result.requirements }
     );
-    const found = changeOf(result);
+    const found = fareMoved(result, next, offers) ? changeOf(result) : undefined;
     const updated = found ? { ...answered, priceChange: found } : answered;
     const stored = apply(cart, updated, 'offers');
     markPriced(stored);
@@ -2138,17 +2155,9 @@ export function createItineraryModule(ctx) {
       throw failed(e, cart.id);
     }
     const { result, offers } = outcome;
-    const folded =
-      selections.length > 0 ||
-      [...cart.offers, ...offers].some((offer) => isMoney(offer.price?.ancillaries));
     const fromFlights = total(cart.offers.map(flightOnly));
     const toFlights = total(offers.map(flightOnly));
-    let changed = result.changed;
-    if (folded) {
-      changed =
-        result.changeReasons.some((reason) => STRUCTURAL_REASONS.includes(reason)) ||
-        (fromFlights && toFlights ? !sameMoney(fromFlights, toFlights) : result.changed);
-    }
+    const changed = fareMoved(result, cart.offers, offers);
 
     const latest = cartNow();
     const base = latest && latest.id === cart.id ? latest : cart;
