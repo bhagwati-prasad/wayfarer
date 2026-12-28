@@ -1202,6 +1202,27 @@ describe('alerts.forSearch', () => {
     expect(t.alerts.forSearch(april('2027-04-12')).id).toBe('alr_3');
   });
 
+  it('treats multi-city legs in any order as the same search', async () => {
+    const t = setup();
+    const legs = [
+      { origin: 'DEL', destination: 'BOM', date: '2027-03-01' },
+      { origin: 'BOM', destination: 'GOI', date: '2027-03-05' },
+      { origin: 'GOI', destination: 'BLR', date: '2027-03-09' },
+    ];
+    const alert = await t.alerts.create({ params: { slices: [legs[2], legs[0], legs[1]] } });
+    expect(alert.params.tripType).toBe('multi_city');
+    expect(alert.params.slices).toEqual(legs);
+    expect(t.alerts.forSearch({ slices: [legs[1], legs[2], legs[0]] }).id).toBe(alert.id);
+    expect(t.alerts.forSearch({ slices: [legs[0], legs[1]] })).toBeNull();
+    // a return before the departure is not reordered: it is an error
+    const error = await rejection(() =>
+      t.alerts.create({
+        params: { slices: [legs[1], { origin: 'GOI', destination: 'BOM', date: '2027-03-02' }] },
+      })
+    );
+    expect(paths(error)).toEqual(['params.slices[1].date:dateOrder']);
+  });
+
   it('never throws and never reaches the network', async () => {
     const t = setup();
     await t.alerts.list();
@@ -1220,7 +1241,7 @@ describe('alerts.forSearch', () => {
       { origin: '' },
       { dateRange: {} },
       { slices: [{ origin: 'DEL', destination: 'BOM', date: '2027-02-12' }], cabin: 7 },
-      { slices: [{}], passengers: { adults: Symbol('one') } },
+      { slices: [{}], passengers: { adults: Symbol('one'), youth: Symbol('two') } },
       cyclic,
     ]) {
       expect(t.alerts.forSearch(value)).toBeNull();

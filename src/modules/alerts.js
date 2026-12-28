@@ -78,6 +78,7 @@ import { isEmail, isIata } from '../utils/validation.js';
  * @property {string} [offerId]     the favourited offer, while the backend still knows it
  * @property {boolean} [expired]    the offer expired: only the route is left
  * @property {Money} [price]        price of the offer when it was saved
+ * @property {DateTime} [expiresAt] when the favourited offer stops being bookable
  * @property {DateTime} [createdAt] creation time
  */
 
@@ -347,8 +348,9 @@ function inferTripType(slices) {
  * `SearchParams` in the canonical spelling the comparison and the backend need: place codes
  * upper‑cased, dates trimmed, passenger counts as numbers with the defaults of `search.normalize`
  * (one adult unless youth / seniors travel), cabin lower‑cased (default `economy`), trip type taken
- * from the slices when absent. Every other member (filters, currency, …) is copied as given. Never
- * mutates its input and never throws; what is wrong stays wrong for the validation to name.
+ * from the slices when absent, multi‑city legs in chronological order. Every other member
+ * (filters, currency, …) is copied as given. Never mutates its input and never throws; what is
+ * wrong stays wrong for the validation to name.
  * @param {Record<string, any>} p
  * @returns {Record<string, any>}
  */
@@ -363,7 +365,10 @@ function normalizeSearch(p) {
     return slice;
   });
   const pax = isPlainObject(p.passengers) ? p.passengers : {};
-  const otherAdults = ['youth', 'seniors'].some((key) => Number(countOf(pax[key], 0)) > 0);
+  const otherAdults = ['youth', 'seniors'].some((key) => {
+    const count = countOf(pax[key], 0);
+    return typeof count === 'number' && count > 0;
+  });
   /** @type {Record<string, any>} */
   const passengers = {
     adults: countOf(pax.adults, otherAdults ? 0 : 1),
@@ -381,6 +386,17 @@ function normalizeSearch(p) {
   out.cabin = cabinOf(p.cabin);
   const given = typeof p.tripType === 'string' ? p.tripType.trim().toLowerCase() : '';
   out.tripType = TRIP_TYPES.includes(given) ? given : inferTripType(out.slices);
+  if (
+    out.tripType === 'multi_city' &&
+    out.slices.every((/** @type {unknown} */ s) => isPlainObject(s) && isDateStr(s.date))
+  ) {
+    out.slices = out.slices
+      .map((/** @type {Record<string, any>} */ slice, /** @type {number} */ at) => ({ slice, at }))
+      .sort((/** @type {any} */ a, /** @type {any} */ b) =>
+        a.slice.date < b.slice.date ? -1 : a.slice.date > b.slice.date ? 1 : a.at - b.at
+      )
+      .map((/** @type {any} */ entry) => entry.slice);
+  }
   return out;
 }
 
@@ -1474,7 +1490,7 @@ export function createAlertsModule(ctx) {
   async function runSavedSearch(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const search = ctx.modules.search;
+    const search = ctx.modules ? ctx.modules.search : undefined;
     if (!search || typeof search.create !== 'function') {
       throw new UnsupportedError('The search module is required to run a saved search', {
         feature: 'search.create',
@@ -1531,11 +1547,12 @@ export function createAlertsModule(ctx) {
     const issues = [];
     /** @type {Record<string, any>} */
     const body = {};
-    if (isPlainObject(target) && hasOwn(target, 'route')) {
-      body.route = checkRoute(target.route, 'route', issues);
+    /** @type {Record<string, any>|null} */
+    const named = isPlainObject(target) ? target : null;
+    if (named && hasOwn(named, 'route')) {
+      body.route = checkRoute(named.route, 'route', issues);
     } else {
-      const named = isPlainObject(target);
-      const offerId = idOf(named ? target.offerId : target);
+      const offerId = idOf(named ? named.offerId : target);
       if (!offerId) issues.push(issue(named ? 'offerId' : 'target', 'required'));
       else if (offerId.length > MAX_OFFER_ID_LENGTH) {
         issues.push(issue('offerId', 'maxLength', { max: MAX_OFFER_ID_LENGTH }));
