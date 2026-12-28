@@ -9,7 +9,8 @@
  * listed in `components` under its documented name; every string goes through `ui.t` with its
  * English default in `messages`. It must import nothing from `src/ui` but `./core.js`, call only
  * the public client API (`client.store` for the `ui.toasts` / `ui.dialogs` slice, `client.places`
- * for a logo URL), touch the DOM only inside functions (importing it in Node is safe, and a
+ * for a logo URL, `client.i18n` for the locale), touch the DOM only inside functions (importing
+ * it in Node is safe, and a
  * builder without a container creates no node), keep no state at module level (what a ui owns
  * lives on the ui, what a document shares lives on the document), never set `innerHTML`, write
  * inline handlers, use `eval` / `new Function` or log through `console`, never throw anything but
@@ -409,11 +410,9 @@ function headingLevel(level, fallback) {
  */
 function buildDialog(ui, name, options) {
   const given = isObject(options) ? options : {};
-  const container = hasOwn.call(given, 'container')
-    ? given.container
-    : globalDocument()
-      ? ui.portal()
-      : null;
+  // `container: null` asks for a headless dialog; leaving it out means the portal
+  const container =
+    given.container !== undefined ? given.container : globalDocument() ? ui.portal() : null;
   return createBuilder(ui, name, container, given, (ctx) => {
     const uid = ctx.id('');
     /** @type {() => void} */
@@ -568,7 +567,7 @@ function buildDialog(ui, name, options) {
         if (state.open) activate(root);
         else deactivate();
       },
-      view: (state, act, { h: el, t, cls, id, icon, options: o }) => {
+      view: (state, act, { h: el, t, cls, id, icon, error, options: o }) => {
         if (!state.open) return null;
         const hasTitle = present(o.title);
         const alert = o.role === 'alertdialog';
@@ -607,6 +606,8 @@ function buildDialog(ui, name, options) {
                     icon('close')
                   )
             ),
+            // a failed action is reported inside the dialog, not behind its backdrop
+            error(),
             el('div', { id: id('body'), class: cls('body') }, body),
             buttons.length
               ? el(
@@ -1348,6 +1349,7 @@ export function tabs(ui, container, options = {}) {
         },
         view: (state, act, { h: el, cls, id, options: o }) => {
           const list = items();
+          if (list.length === 0) return null;
           const vertical = o.orientation === 'vertical';
           const panels = list.some((item) => present(item.content));
           return el(
@@ -1628,6 +1630,7 @@ export function accordion(ui, container, options = {}) {
         onUpdate: () => ctx.set({ open: valid(ctx.get().open) }),
         view: (state, act, { h: el, cls, id, icon, options: o }) => {
           const list = items();
+          if (list.length === 0) return null;
           const level = headingLevel(o.headingLevel, 3);
           const open = toList(state.open);
           return el(
@@ -2209,6 +2212,8 @@ export function infiniteScroll(ui, container, options = {}) {
         ctx.onDom(view, 'scroll', onScroll, { capture: true, passive: true });
         ctx.onDom(view, 'resize', onScroll, { passive: true });
         actions.check();
+        // and once more a frame later: a parent builder places the sentinel after creating it
+        onScroll();
       };
 
       ctx.set({ loading: false, done: ctx.options.hasMore === false, failed: false });
@@ -2591,12 +2596,14 @@ export function airlineLogo(ui, code, options = {}) {
 /**
  * A price: the amount through `ui.fmt.money`, an optional "per passenger" label and an optional
  * struck-through earlier price that screen readers hear as "Was …" (and the current one as
- * "Now …"). A pure atom; hosts replace its markup with the `priceTag` partial. Effects: none.
+ * "Now …"). `strike: true` strikes through the price itself (it is the earlier one). A pure atom;
+ * hosts replace its markup with the `priceTag` partial. Effects: none.
  * @param {UI} ui
  * @param {Money|null|undefined} money
- * @param {{ perPax?: boolean, strike?: Money|null, label?: VChild, display?: 'symbol'|'code'|'narrow' }} [options]
- *   `perPax: true` adds the "per passenger" label (`label` replaces its text); `strike` is the
- *   earlier, higher price.
+ * @param {{ perPax?: boolean|'pax'|'total', strike?: Money|boolean|null, label?: VChild, display?: 'symbol'|'code'|'narrow' }} [options]
+ *   `perPax: true` (or `'pax'`) adds the "per passenger" label, `'total'` the "total" label
+ *   (`label` replaces the text); `strike` is the earlier, higher price shown struck through
+ *   before this one, or `true` when `money` itself is that earlier price.
  * @returns {VChild}
  * @throws {ConfigError} on a bad ui
  */
@@ -2605,9 +2612,16 @@ export function priceText(ui, money, options = {}) {
   const o = isObject(options) ? options : {};
   const display = o.display ? { display: o.display } : undefined;
   const amount = ui.fmt.money(money, display);
-  const was = isObject(o.strike) ? ui.fmt.money(/** @type {Money} */ (o.strike), display) : '';
-  const label = present(o.label) ? o.label : o.perPax === true ? ui.t('common.perPax') : null;
-  const data = { money, strike: o.strike || null, perPax: o.perPax === true, amount, was, label };
+  const struck = o.strike === true && amount !== '';
+  const was = struck
+    ? amount
+    : isObject(o.strike)
+      ? ui.fmt.money(/** @type {Money} */ (o.strike), display)
+      : '';
+  const perPax = o.perPax === true || o.perPax === 'pax';
+  const per = perPax ? ui.t('common.perPax') : o.perPax === 'total' ? ui.t('common.total') : null;
+  const label = present(o.label) ? o.label : per;
+  const data = { money, strike: o.strike || null, perPax, amount, was, label, struck };
   return ui.template('priceTag', data, () => {
     const hide = ui.cls('visually-hidden');
     /** @param {string} key @param {VNode} value */
@@ -2627,24 +2641,26 @@ export function priceText(ui, money, options = {}) {
       },
       amount
     );
+    const earlier = (/** @type {VNode} */ shown) =>
+      h(
+        'del',
+        { class: ui.cls('price-text', 'strike') },
+        spoken('components.primitives.priceWas', shown)
+      );
     return h(
       'span',
-      { class: ui.cls('price-text', null, { sale: !!was }) },
-      was
-        ? h(
-            'del',
-            { class: ui.cls('price-text', 'strike') },
-            spoken('components.primitives.priceWas', h('span', null, was))
-          )
-        : null,
-      was ? ' ' : null,
-      was
-        ? h(
-            'span',
-            { class: ui.cls('price-text', 'now') },
-            spoken('components.primitives.priceNow', value)
-          )
-        : value,
+      { class: ui.cls('price-text', null, { sale: !!was && !struck, struck }) },
+      was && !struck ? earlier(h('span', null, was)) : null,
+      was && !struck ? ' ' : null,
+      struck
+        ? earlier(value)
+        : was
+          ? h(
+              'span',
+              { class: ui.cls('price-text', 'now') },
+              spoken('components.primitives.priceNow', value)
+            )
+          : value,
       present(label) ? ' ' : null,
       present(label) ? h('span', { class: ui.cls('price-text', 'per') }, label) : null
     );
@@ -2749,7 +2765,7 @@ function buildFloating(ui, kind, anchor, options) {
   const target = resolved;
   const container = !target
     ? null
-    : hasOwn.call(options, 'container')
+    : options.container !== undefined
       ? options.container
       : ui.portal();
   return createBuilder(ui, kind, container, options, (ctx) => {
@@ -3060,8 +3076,9 @@ function patchVNode(node, pick, patch) {
  * is a `role="alert"`, so it is announced when it appears. A pure atom: pass `id` (from
  * `helpers.id(name)`) so the ids stay the same from one render to the next. Effects: none.
  * @param {UI} ui
- * @param {{ label?: VChild, input?: VChild, hint?: VChild, error?: VChild|boolean, required?: boolean, optional?: boolean, id?: string }} [options]
- *   `error: true` marks the field invalid without a message; `optional` adds "(Optional)".
+ * @param {{ label?: VChild, input?: VChild, hint?: VChild, error?: VChild|boolean|ValidationIssue, required?: boolean, optional?: boolean, id?: string }} [options]
+ *   `error`: the message (a validation issue is shown by its `message`); `true` marks the field
+ *   invalid without one. `optional` adds "(Optional)".
  * @returns {VNode}
  * @throws {ConfigError} on a bad ui
  */
@@ -3069,7 +3086,9 @@ export function formField(ui, options = {}) {
   prime(ui, 'formField');
   const o = isObject(options) ? options : {};
   const hasError = present(o.error);
-  const errorText = o.error === true ? null : o.error;
+  // a validation issue is shown by its message
+  const issue = isObject(o.error) && !isVNode(o.error) && !isDomNode(o.error) ? o.error : null;
+  const errorText = o.error === true ? null : issue ? issue.message : o.error;
   const required = o.required === true;
   let base = typeof o.id === 'string' && o.id ? o.id : '';
   let controlId = '';
@@ -3159,12 +3178,17 @@ export function formField(ui, options = {}) {
       : null,
     h('div', { class: ui.cls('form-field', 'control') }, control),
     present(o.hint)
-      ? h('p', { id: `${base}-hint`, class: ui.cls('form-field', 'hint') }, o.hint)
+      ? h('p', { key: 'hint', id: `${base}-hint`, class: ui.cls('form-field', 'hint') }, o.hint)
       : null,
     hasError && present(errorText)
       ? h(
           'p',
-          { id: `${base}-error`, class: ui.cls('form-field', 'error'), role: 'alert' },
+          {
+            key: 'error',
+            id: `${base}-error`,
+            class: ui.cls('form-field', 'error'),
+            role: 'alert',
+          },
           ui.icon('error', { size: '1em' }),
           ' ',
           errorText
@@ -3204,9 +3228,9 @@ function controlProps(o) {
 export function select(ui, options = {}) {
   prime(ui, 'select');
   const o = isObject(options) ? options : {};
-  const entries = toList(o.options).map((entry) =>
-    isObject(entry) ? entry : { value: entry, label: String(entry) }
-  );
+  const entries = toList(o.options)
+    .filter((entry) => entry !== null && entry !== undefined)
+    .map((entry) => (isObject(entry) ? entry : { value: entry, label: String(entry) }));
   /** @param {any} entry */
   const option = (entry) =>
     h(
@@ -3328,14 +3352,15 @@ export function checkbox(ui, options = {}) {
 export function radioGroup(ui, options = {}) {
   prime(ui, 'radioGroup');
   const o = isObject(options) ? options : {};
-  const entries = toList(o.options).map((entry) =>
-    isObject(entry) ? entry : { value: entry, label: String(entry) }
-  );
+  const entries = toList(o.options)
+    .filter((entry) => entry !== null && entry !== undefined)
+    .map((entry) => (isObject(entry) ? entry : { value: entry, label: String(entry) }));
   const id = typeof o.id === 'string' && o.id ? o.id : null;
   const name = typeof o.name === 'string' && o.name ? o.name : id ? `${id}-radio` : ui.id('radio');
   const horizontal = o.orientation === 'horizontal';
   const off = o.disabled === true;
-  const selected = entries.findIndex((entry) => entry.value === o.value);
+  const wanted = o.value === undefined || o.value === null ? null : String(o.value);
+  const selected = entries.findIndex((entry) => String(entry.value) === wanted);
   // one tab stop: the checked radio, else the first that can be checked
   const stop = selected !== -1 ? selected : rove(off ? [] : entries, -1, 'first');
   /** @param {any} event */
@@ -3415,6 +3440,23 @@ export function radioGroup(ui, options = {}) {
   );
 }
 
+/**
+ * The issue a host's `validate` hook reports for a value the atom itself found valid, if any. The
+ * hook returns a translated message, or `{ code?, message }`; anything else means "fine".
+ * @param {Record<string, any>} o @param {string} path @param {string} value
+ * @returns {ValidationIssue|null}
+ */
+function hookIssue(o, path, value) {
+  if (typeof o.validate !== 'function') return null;
+  const out = o.validate(value);
+  if (typeof out === 'string' && out) return { path, code: 'custom', message: out };
+  if (isObject(out) && typeof out.message === 'string' && out.message) {
+    const code = typeof out.code === 'string' && out.code ? out.code : 'custom';
+    return { path, code, message: out.message };
+  }
+  return null;
+}
+
 /** @param {unknown} text @returns {string} the ASCII digits of a text (other scripts' digits included) */
 function digitsOf(text) {
   let out = '';
@@ -3455,16 +3497,21 @@ function dialCodes(countries) {
 /**
  * Phone number input: a select of country calling codes (the list is passed in) and a `tel` field
  * for the national number. Controlled: `value` is an E.164 number (`+919876543210`, split by the
- * longest matching calling code, `country` deciding between countries that share one) or the
- * national number as typed; `onChange(e164, detail)` reports every edit with `detail = { country,
- * dialCode, national, e164, valid, issues }`. The E.164 form is `+`, the calling code and the
+ * longest matching calling code, `country` deciding between countries that share one), the
+ * domain's `Phone` (`{ countryCode, number }`) or the national number as typed;
+ * `onChange(e164, detail)` reports every edit with `detail = { country, dialCode, national, e164,
+ * phone, valid, issues }`, `phone` being the same number as a `Phone`. The E.164 form is `+`, the
+ * calling code and the
  * national digits without the trunk prefix (`0` unless the country entry says otherwise with
- * `trunkPrefix`); it is `''` while the field is empty and `valid` only when it is a possible
- * E.164 number. A number pasted with its `+` and calling code selects the country. A pure atom.
- * Effects: none.
+ * `trunkPrefix`); it is `''` while the field is empty. `issues` holds what is wrong, with
+ * translated messages: `required`, `phone` (not a possible E.164 number) or what the `validate`
+ * hook returns for a number that passed; `valid` means there is none. A number pasted with its
+ * `+` and calling code selects the country. A pure atom. Effects: none.
  * @param {UI} ui
- * @param {{ countries?: Array<{ code: string, dialCode: string, name?: string, trunkPrefix?: string }>, value?: string, country?: string, onChange?: (e164: string, detail: { country: string, dialCode: string, national: string, e164: string, valid: boolean, issues: ValidationIssue[] }) => void, id?: string, name?: string, label?: string, placeholder?: string, disabled?: boolean, required?: boolean, invalid?: boolean, describedBy?: string }} [options]
+ * @param {{ countries?: Array<{ code: string, dialCode: string, name?: string, trunkPrefix?: string }>, value?: string|{ countryCode: string, number: string }, country?: string, onChange?: (e164: string, detail: { country: string, dialCode: string, national: string, e164: string, phone: { countryCode: string, number: string }, valid: boolean, issues: ValidationIssue[] }) => void, validate?: (e164: string) => string|{ code?: string, message: string }|null|undefined|void, id?: string, name?: string, label?: string, placeholder?: string, disabled?: boolean, required?: boolean, invalid?: boolean, describedBy?: string }} [options]
  *   `country` is the ISO code of the selected country (default: the first of the list).
+ *   `validate` is the host's own check of a possible number: it returns a translated message (or
+ *   `{ code, message }`) to reject it.
  * @returns {VNode}
  * @throws {ConfigError} on a bad ui
  */
@@ -3472,6 +3519,7 @@ export function phoneInput(ui, options = {}) {
   prime(ui, 'phoneInput');
   const o = isObject(options) ? options : {};
   const countries = dialCodes(o.countries);
+  const phone = isObject(o.value) ? o.value : null;
   const raw = typeof o.value === 'string' ? o.value : '';
   const wanted = typeof o.country === 'string' ? o.country.trim().toUpperCase() : '';
   /** @param {string} text @returns {{ country: any, national: string }|null} an international number, split */
@@ -3486,10 +3534,19 @@ export function phoneInput(ui, options = {}) {
         .sort((a, b) => b.dial.length - a.dial.length)[0];
     return match ? { country: match, national: digits.slice(match.dial.length) } : null;
   };
-  const parsed = split(raw);
-  const current = parsed
-    ? parsed.country
-    : countries.find((c) => c.code === wanted) || countries[0] || null;
+  /** @param {Record<string, any>} value @returns {{ country: any, national: string }} a `Phone`, placed in the list */
+  const fromPhone = (value) => {
+    const dial = digitsOf(value.countryCode);
+    const number = value.number === null || value.number === undefined ? '' : String(value.number);
+    const country =
+      countries.find((c) => c.code === wanted && c.dial === dial) ||
+      countries.find((c) => c.dial === dial) ||
+      null;
+    return { country, national: number };
+  };
+  const parsed = phone ? fromPhone(phone) : split(raw);
+  const current =
+    (parsed && parsed.country) || countries.find((c) => c.code === wanted) || countries[0] || null;
   const national = parsed ? parsed.national : raw.trim().startsWith('+') ? digitsOf(raw) : raw;
 
   /** @param {any} country @param {string} text @param {any} event */
@@ -3502,14 +3559,18 @@ export function phoneInput(ui, options = {}) {
       digits = digits.slice(chosen.trunk.length);
     }
     const e164 = chosen && digits ? `+${chosen.dial}${digits}` : '';
-    const valid = e164 !== '' && isPhone(e164);
     /** @type {ValidationIssue[]} */
     const issues = [];
     const path = typeof o.name === 'string' && o.name ? o.name : 'phone';
-    if (!digits && o.required === true) {
-      issues.push({ path, code: 'required', message: ui.t('validation.required') });
-    } else if (digits && !valid) {
+    if (!digits) {
+      if (o.required === true) {
+        issues.push({ path, code: 'required', message: ui.t('validation.required') });
+      }
+    } else if (!e164 || !isPhone(e164)) {
       issues.push({ path, code: 'phone', message: ui.t('validation.phone') });
+    } else {
+      const extra = hookIssue(o, path, e164);
+      if (extra) issues.push(extra);
     }
     invoke(
       o.onChange,
@@ -3519,7 +3580,8 @@ export function phoneInput(ui, options = {}) {
         dialCode: chosen ? `+${chosen.dial}` : '',
         national: typed,
         e164,
-        valid,
+        phone: { countryCode: chosen ? `+${chosen.dial}` : '', number: digits },
+        valid: issues.length === 0,
         issues,
       },
       event
@@ -3568,11 +3630,13 @@ export function phoneInput(ui, options = {}) {
  * on to the next field, Backspace in an empty field goes back and clears, Arrow keys, Home and
  * End move, a pasted (or autofilled: the first field is `autocomplete="one-time-code"`) code is
  * spread over the fields; the keypad is numeric (`inputmode="numeric"`). Controlled: `value` is
- * the code so far, `onChange(value, { complete })` reports every edit and `onComplete(value)` the
- * moment the last field is filled. `type: 'alphanumeric'` also takes letters. The fields always
- * run left to right. A pure atom. Effects: none (its handlers move the focus between its fields).
+ * the code so far, `onChange(value, { complete, valid, issues })` reports every edit and
+ * `onComplete(value)` the moment the last field is filled; a complete code goes through the
+ * `validate` hook, whose message (if any) is the one issue. `type: 'alphanumeric'` also takes
+ * letters. The fields always run left to right. A pure atom. Effects: none (its handlers move the
+ * focus between its fields).
  * @param {UI} ui
- * @param {{ length?: number, value?: string, onChange?: (value: string, detail: { complete: boolean }) => void, onComplete?: (value: string) => void, type?: 'numeric'|'alphanumeric', mask?: boolean, id?: string, name?: string, label?: string, disabled?: boolean, invalid?: boolean, describedBy?: string }} [options]
+ * @param {{ length?: number, value?: string, onChange?: (value: string, detail: { complete: boolean, valid: boolean, issues: ValidationIssue[] }) => void, onComplete?: (value: string) => void, validate?: (code: string) => string|{ code?: string, message: string }|null|undefined|void, type?: 'numeric'|'alphanumeric', mask?: boolean, id?: string, name?: string, label?: string, disabled?: boolean, invalid?: boolean, describedBy?: string }} [options]
  *   `length` defaults to 6 (1 to 12); `mask` hides the characters like a password.
  * @returns {VNode}
  * @throws {ConfigError} on a bad ui
@@ -3603,8 +3667,16 @@ export function otpInput(ui, options = {}) {
     const code = next.slice(0, length);
     focusCell(event, focus);
     if (code === value) return;
-    invoke(o.onChange, code, { complete: code.length === length }, event);
-    if (code.length === length) invoke(o.onComplete, code);
+    const complete = code.length === length;
+    const path = typeof o.name === 'string' && o.name ? o.name : 'code';
+    const extra = complete ? hookIssue(o, path, code) : null;
+    invoke(
+      o.onChange,
+      code,
+      { complete, valid: complete && !extra, issues: extra ? [extra] : [] },
+      event
+    );
+    if (complete) invoke(o.onComplete, code);
   };
   /**
    * Put `typed` into the code from the field at `index` on (never leaving a gap before it).
@@ -3653,6 +3725,16 @@ export function otpInput(ui, options = {}) {
       );
     }
   };
+  /**
+   * Backspace as touch keyboards report it (no usable `keydown`): in an empty field it takes the
+   * digit before, like the key does.
+   * @param {number} index @param {any} event
+   */
+  const onBeforeInput = (index, event) => {
+    if (event.inputType !== 'deleteContentBackward' || value[index] || index === 0) return;
+    event.preventDefault();
+    commit(value.slice(0, index - 1) + value.slice(index), event, index - 1);
+  };
   /** @param {any} event */
   const onPaste = (event) => {
     const data = event.clipboardData;
@@ -3685,6 +3767,7 @@ export function otpInput(ui, options = {}) {
         'data-index': index,
         onInput: (/** @type {any} */ event) => onInput(index, event),
         onKeyDown: (/** @type {any} */ event) => onKeyDown(index, event),
+        onBeforeInput: (/** @type {any} */ event) => onBeforeInput(index, event),
         onFocus: (/** @type {any} */ event) => {
           if (event.target && typeof event.target.select === 'function') event.target.select();
         },
@@ -3806,12 +3889,12 @@ function dateBound(bound) {
  * `min`, not after `max`. Controlled: `value` is `YYYY-MM-DD` (shown in the locale's order) or the
  * unfinished text as typed; `onChange(value, detail)` reports every edit with `value` the ISO date
  * once the text is a date (else the text) and `detail = { iso, text, valid, issues }`, the issues
- * carrying translated messages (`required`, `date`, `min`, `max`); `onCommit` reports the same
- * when the field is left. The field is `aria-invalid` for a complete date outside the range (and
+ * carrying translated messages (`required`, `date`, `min`, `max`, or what the `validate` hook
+ * returns for a date that passed those); `onCommit` reports the same when the field is left. The field is `aria-invalid` for a complete date outside the range (and
  * with `invalid: true`); the expected format is its placeholder and its description. A pure atom.
  * Effects: none.
  * @param {UI} ui
- * @param {{ min?: string|Date, max?: string|Date, value?: string, onChange?: (value: string, detail: { iso: string|null, text: string, valid: boolean, issues: ValidationIssue[] }) => void, onCommit?: (value: string, detail: { iso: string|null, text: string, valid: boolean, issues: ValidationIssue[] }) => void, format?: string, id?: string, name?: string, label?: string, placeholder?: string, autocomplete?: string, disabled?: boolean, required?: boolean, invalid?: boolean, describedBy?: string }} [options]
+ * @param {{ min?: string|Date, max?: string|Date, value?: string, onChange?: (value: string, detail: { iso: string|null, text: string, valid: boolean, issues: ValidationIssue[] }) => void, onCommit?: (value: string, detail: { iso: string|null, text: string, valid: boolean, issues: ValidationIssue[] }) => void, validate?: (iso: string) => string|{ code?: string, message: string }|null|undefined|void, format?: string, id?: string, name?: string, label?: string, placeholder?: string, autocomplete?: string, disabled?: boolean, required?: boolean, invalid?: boolean, describedBy?: string }} [options]
  *   `format`: a pattern of `DD`, `MM`, `YYYY` (default: the locale's order). `autocomplete`:
  *   e.g. `'bday'` for a date of birth.
  * @returns {VNode}
@@ -3852,6 +3935,9 @@ export function dateInput(ui, options = {}) {
         code: 'max',
         message: ui.t('components.primitives.dateMax', { max: ui.fmt.date(max) }),
       });
+    } else {
+      const extra = hookIssue(o, path, iso);
+      if (extra) issues.push(extra);
     }
     return {
       value: iso || typed,

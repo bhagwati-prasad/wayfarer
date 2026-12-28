@@ -261,6 +261,185 @@ describe('docs/api/10-ui.md §2', () => {
   });
 });
 
+// ── the common contract ─────────────────────────────────────────────────────────────────────────
+
+describe('common contract', () => {
+  it('gives every builder the documented handle, with and without a container', () => {
+    const { ui, container } = setup();
+    const anchor = hostButton('Anchor');
+    const make = (target) => [
+      ui.modal({ title: 'M', container: target === null ? null : undefined }),
+      ui.sheet({ title: 'S', container: target === null ? null : undefined }),
+      ui.countdown(target, { until: Date.now() + 1000 }),
+      ui.tabs(target, { items: [{ id: 'a', label: 'A' }] }),
+      ui.stepper(target, { steps: ['a'] }),
+      ui.accordion(target, { items: [{ id: 'a', title: 'A' }] }),
+      ui.rangeSlider(target, {}),
+      ui.pagination(target, { page: 1, pageCount: 2 }),
+      ui.infiniteScroll(target, {}),
+      ui.loadingOverlay(target),
+      ui.tooltip(target === null ? null : anchor, 'Tip'),
+      ui.popover(target === null ? null : anchor, 'Pop'),
+    ];
+    const names = [
+      'modal',
+      'sheet',
+      'countdown',
+      'tabs',
+      'stepper',
+      'accordion',
+      'range-slider',
+      'pagination',
+      'infinite-scroll',
+      'loading-overlay',
+      'tooltip',
+      'popover',
+    ];
+    for (const target of [container, null]) {
+      const handles = make(target);
+      expect(handles.map((handle) => handle.name)).toEqual(names);
+      for (const handle of handles) {
+        for (const member of [
+          'update',
+          'getValue',
+          'setValue',
+          'validate',
+          'setBusy',
+          'setError',
+          'on',
+          'off',
+          'focus',
+          'destroy',
+          'getState',
+          'subscribe',
+        ]) {
+          expect(handle[member], `${handle.name}.${member}`).toBeTypeOf('function');
+        }
+        expect(handle.validate()).toEqual({ valid: true, issues: [] });
+        if (target === null) {
+          expect(handle.el, handle.name).toBeNull();
+        } else {
+          // the builder name is the BEM block of its root
+          expect(handle.el.className).toBe(`wf-root wf-${handle.name}`);
+          expect(handle.el.getAttribute('data-wf-builder')).toBe(handle.name);
+        }
+        handle.destroy();
+        expect(handle.destroyed).toBe(true);
+      }
+    }
+  });
+
+  it('destroys every builder without a trace: no node, listener, timer, attribute or state', () => {
+    vi.useFakeTimers();
+    const { ui, client, container } = setup();
+    const anchor = hostButton('Anchor');
+    const before = { anchor: anchor.outerHTML, container: container.outerHTML };
+    const tracker = trackListeners();
+    const modal = ui.modal({ title: 'M', content: 'c', actions: [{ label: 'OK' }] });
+    const sheet = ui.sheet({ title: 'S', content: 'c' });
+    const tip = ui.tooltip(anchor, 'Tip');
+    const pop = ui.popover(anchor, h('button', { type: 'button' }, 'In'), { trigger: 'manual' });
+    const handles = [
+      modal,
+      sheet,
+      tip,
+      pop,
+      ui.countdown(container, { until: Date.now() + 60000, warnAtMs: 1000 }),
+      ui.tabs(container, { items: [{ id: 'a', label: 'A', content: 'x' }] }),
+      ui.stepper(container, { steps: ['a', 'b'], current: 'b', onNavigate: () => {} }),
+      ui.accordion(container, { items: [{ id: 'a', title: 'A', content: 'x', open: true }] }),
+      ui.rangeSlider(container, { value: [10, 20] }),
+      ui.pagination(container, { page: 2, pageCount: 5 }),
+      ui.infiniteScroll(container, { onMore: () => new Promise(() => {}) }),
+      /** @type {any} */ (ui.loadingOverlay(container)),
+    ];
+    ui.toast('One');
+    ui.toast('Two', { type: 'error', durationMs: 0 });
+    modal.open();
+    sheet.open();
+    pop.show();
+    tip.show(500);
+    handles[10].load();
+    expect(tracker.live().length).toBeGreaterThan(10);
+    expect(pendingTimers()).toBeGreaterThan(2);
+    expect(client.store.getState().ui.dialogs).toHaveLength(2);
+
+    for (const handle of handles) handle.destroy();
+    ui.unmountAll(); // the toast stack has no handle of its own to destroy
+    expect(tracker.live()).toEqual([]);
+    expect(pendingTimers()).toBe(0);
+    expect(portalOf().childNodes).toHaveLength(0);
+    expect(container.outerHTML).toBe(before.container);
+    expect(anchor.outerHTML).toBe(before.anchor);
+    expect(client.store.getState().ui.dialogs).toEqual([]);
+    expect(client.store.getState().ui.toasts).toEqual([]);
+    expect(document.documentElement.hasAttribute('style')).toBe(false);
+    expect(document.documentElement.hasAttribute('data-wf-scroll-lock')).toBe(false);
+    // and nothing happens afterwards
+    vi.advanceTimersByTime(120000);
+    window.dispatchEvent(new Event('scroll'));
+    anchor.dispatchEvent(new MouseEvent('mouseenter'));
+    expect(pendingTimers()).toBe(0);
+    expect(portalOf().childNodes).toHaveLength(0);
+  });
+
+  it('lets a host replace the view of a builder and keep its behaviour', async () => {
+    const { ui, container } = setup();
+    const onChange = vi.fn();
+    // the controller (state, actions) is the builder; the markup is the host's own
+    const pages = ui.pagination(container, {
+      page: 1,
+      pageCount: 3,
+      onChange,
+      render: (state, actions, { h: el }) =>
+        el(
+          'button',
+          { type: 'button', class: 'host-next', onClick: actions.next },
+          `Page ${state.page}`
+        ),
+    });
+    const button = /** @type {HTMLElement} */ (container.querySelector('.host-next'));
+    expect(button.textContent).toBe('Page 1');
+    click(button);
+    await flush();
+    expect(button.textContent).toBe('Page 2');
+    expect(onChange).toHaveBeenCalledWith(2);
+    expect(container.querySelector('nav')).toBeNull();
+    pages.destroy();
+
+    // a dialog drawn by the host is still trapped, locked and closed with Escape
+    const opener = hostButton();
+    opener.focus();
+    const modal = ui.modal({
+      title: 'Host dialog',
+      render: (state, actions, { h: el }) =>
+        state.open
+          ? el(
+              'section',
+              { role: 'dialog', 'aria-label': 'Host dialog', class: 'host-dialog' },
+              el('button', { type: 'button', onClick: () => actions.close('host') }, 'Done')
+            )
+          : null,
+    });
+    modal.open();
+    const done = within(modal.el).getByRole('button', { name: 'Done' });
+    expect(document.activeElement).toBe(done);
+    expect(tab()).toBe(done);
+    expect(document.documentElement.style.overflow).toBe('hidden');
+    press(done, 'Escape');
+    expect(modal.getState().open).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    // wrapping the default markup instead of replacing it
+    const tabs = ui.tabs(container, {
+      items: [{ id: 'a', label: 'A' }],
+      label: 'Wrapped',
+      render: (state, actions, { h: el, defaultView }) =>
+        el('div', { class: 'host-frame' }, defaultView()),
+    });
+    expect(tabs.el.querySelector('.host-frame > .wf-tabs__wrap [role="tab"]')).not.toBeNull();
+  });
+});
+
 // ── modal ───────────────────────────────────────────────────────────────────────────────────────
 
 describe('modal', () => {
@@ -418,7 +597,11 @@ describe('modal', () => {
     await flush();
     expect(modal.getState().open).toBe(true);
     expect(modal.getState().error?.source).toBe('run');
-    expect(within(modal.el).getAllByRole('alert')[0].textContent).not.toContain('ECONNRESET');
+    // reported inside the dialog (not behind its backdrop), never with the raw text
+    const failed = within(within(modal.el).getByRole('dialog')).getByRole('alert');
+    expect(failed.textContent).toContain('Connection problem');
+    expect(modal.el.textContent).not.toContain('ECONNRESET');
+    expectNoA11yBasics(document.body);
   });
 
   it('stacks: the dialog opened last is on top and is the one Escape closes', () => {
@@ -1035,6 +1218,25 @@ describe('countdown', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('calls nothing after destroy, not even an expiry that was already due', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10000);
+    const { ui, container } = setup();
+    const onExpire = vi.fn();
+    const onWarn = vi.fn();
+    const late = ui.countdown(container, { until: 5000, onExpire });
+    late.destroy();
+    const soon = ui.countdown(container, { until: 10500, warnAtMs: 60000, onExpire, onWarn });
+    soon.destroy();
+    await flush(3);
+    vi.advanceTimersByTime(5000);
+    expect(onExpire).not.toHaveBeenCalled();
+    expect(onWarn).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(container.childNodes).toHaveLength(0);
+    expect(document.querySelector('[data-wf-live] *')).toBeNull();
+  });
+
   it('shows nothing without a deadline, an error state for a bad one, and works headless', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
@@ -1221,6 +1423,11 @@ describe('tabs', () => {
 
   it('is a switcher without content, takes values and options, and works headless', async () => {
     const { ui, container } = setup();
+    // nothing to switch between: nothing rendered
+    const none = ui.tabs(container, { items: null });
+    expect(none.el.querySelector('[role="tablist"]')).toBeNull();
+    expect(none.getValue()).toBeNull();
+    none.destroy();
     const handle = ui.tabs(container, {
       items: [
         { id: 'upcoming', label: 'Upcoming', controls: 'trips-panel' },
@@ -1445,6 +1652,10 @@ describe('accordion', () => {
 
   it('opens one at a time with multiple: false, takes values and works headless', async () => {
     const { ui, container } = setup();
+    const none = ui.accordion(container, {});
+    expect(none.el.querySelector('.wf-accordion__list')).toBeNull();
+    expect(none.getValue()).toEqual([]);
+    none.destroy();
     const many = Array.from({ length: 7 }, (_, i) => ({
       id: `q${i}`,
       title: `Q${i}`,
@@ -2503,6 +2714,28 @@ describe('priceText', () => {
     ).toEqual([' before', 'only ', ' today']);
   });
 
+  it('strikes through the price itself with strike: true, and labels a total', () => {
+    const { ui } = setup();
+    const box = mountAtom(ui, ui.priceText({ amount: '120', currency: 'EUR' }, { strike: true }));
+    const root = /** @type {HTMLElement} */ (box.firstElementChild);
+    expect(root.className).toBe('wf-price-text wf-price-text--struck');
+    expect(plain(root.textContent || '')).toBe('Was €120.00');
+    expect(root.querySelector('del > data')?.getAttribute('value')).toBe('120');
+    expect(root.querySelector('.wf-price-text__now')).toBeNull();
+    // nothing to strike through
+    expect(mountAtom(ui, ui.priceText(null, { strike: true })).querySelector('del')).toBeNull();
+    const total = mountAtom(
+      ui,
+      ui.priceText({ amount: '240', currency: 'EUR' }, { perPax: 'total' })
+    );
+    expect(plain(total.textContent || '')).toBe('€240.00 total');
+    const pax = mountAtom(ui, ui.priceText({ amount: '120', currency: 'EUR' }, { perPax: 'pax' }));
+    expect(plain(pax.textContent || '')).toBe('€120.00 per passenger');
+    expect(
+      mountAtom(ui, ui.priceText({ amount: '1', currency: 'EUR' }, { perPax: false })).textContent
+    ).toBe('€1.00');
+  });
+
   it('goes through the priceTag partial', () => {
     const { ui } = setup();
     ui.registerTemplate('priceTag', (data, el) =>
@@ -3006,6 +3239,18 @@ describe('formField', () => {
     expect(again.required).toBe(false);
     expect(box.querySelector('label')?.textContent).toBe('First name (Optional)');
     expect(box.querySelector('[role="alert"]')).toBeNull();
+    // a validation issue is shown by its message
+    ui.mount(
+      box,
+      ui.formField({
+        id: 'first-name',
+        label: 'First name',
+        input: h('input', { type: 'text' }),
+        error: { path: 'firstName', code: 'required', message: 'This field is required' },
+      })
+    );
+    expect(plain(within(box).getByRole('alert').textContent || '')).toBe('This field is required');
+    expect(input.getAttribute('aria-describedby')).toBe('first-name-error');
     // error: true marks the field without a message
     ui.mount(
       box,
@@ -3156,6 +3401,9 @@ describe('select', () => {
 
   it('carries its states and is named by a form field', () => {
     const { ui } = setup();
+    // holes in the option list are left out
+    const sparse = mountAtom(ui, ui.select({ label: 'Stops', options: [null, 0, undefined, 1] }));
+    expect(Array.from(sparse.querySelectorAll('option'), (o) => o.value)).toEqual(['0', '1']);
     const box = mountAtom(
       ui,
       ui.formField({
@@ -3375,6 +3623,24 @@ describe('radioGroup', () => {
     // nothing chosen yet: the first one is the tab stop
     expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['0', '-1']);
     expectNoA11yBasics(box);
+    // values that are not strings: matched the way the DOM holds them, reported as they are
+    const onChange = vi.fn();
+    const numbers = mountAtom(
+      ui,
+      ui.radioGroup({
+        legend: 'Bags',
+        options: [
+          { value: 0, label: 'None' },
+          { value: 1, label: 'One' },
+        ],
+        value: '1',
+        onChange,
+      })
+    );
+    const [none, one] = /** @type {HTMLInputElement[]} */ (within(numbers).getAllByRole('radio'));
+    expect(one.checked).toBe(true);
+    click(none);
+    expect(onChange).toHaveBeenCalledWith(0, expect.anything());
 
     const off = mountAtom(
       ui,
@@ -3477,6 +3743,7 @@ describe('phoneInput', () => {
       dialCode: '+91',
       national: '098765 43210',
       e164: '+919876543210',
+      phone: { countryCode: '+91', number: '9876543210' },
       valid: true,
       issues: [],
     });
@@ -3501,7 +3768,7 @@ describe('phoneInput', () => {
     type(number(), '');
     expect(onChange.mock.calls.at(-1)).toEqual([
       '',
-      expect.objectContaining({ e164: '', valid: false, issues: [] }),
+      expect.objectContaining({ e164: '', valid: true, issues: [] }),
     ]);
   });
 
@@ -3527,6 +3794,20 @@ describe('phoneInput', () => {
     expect(view({})).toEqual(['IN', '']);
     // an unknown calling code: the digits, under the first country
     expect(view({ value: '+8613800138000' })).toEqual(['IN', '8613800138000']);
+    // the domain's Phone ({ countryCode, number }) is a value too
+    expect(view({ value: { countryCode: '+44', number: '20 7946 0958' } })).toEqual([
+      'GB',
+      '20 7946 0958',
+    ]);
+    expect(view({ value: { countryCode: '1', number: 4165550123 }, country: 'CA' })).toEqual([
+      'CA',
+      '4165550123',
+    ]);
+    expect(view({ value: { countryCode: '+999', number: '123' }, country: 'US' })).toEqual([
+      'US',
+      '123',
+    ]);
+    expect(view({ value: { countryCode: '+91' } })).toEqual(['IN', '']);
     // a broken list entry is left out
     const box = mountAtom(
       ui,
@@ -3560,6 +3841,7 @@ describe('phoneInput', () => {
       dialCode: '+44',
       national: '2079460958',
       e164: '+442079460958',
+      phone: { countryCode: '+44', number: '2079460958' },
       valid: true,
       issues: [],
     });
@@ -3579,6 +3861,21 @@ describe('phoneInput', () => {
     // other scripts' digits are digits
     change(number(), '٩٨٧٦٥٤٣٢١٠');
     expect(onChange.mock.calls.at(-1)?.[0]).toBe('+449876543210');
+    // the host's own check is asked about a possible number only
+    const validate = vi.fn((e164) =>
+      e164.startsWith('+4470') ? 'Personal numbers cannot be used' : ''
+    );
+    const hooked = build(ui, { country: 'GB' }, { validate });
+    change(hooked.number(), '12');
+    expect(validate).not.toHaveBeenCalled();
+    change(hooked.number(), '070 1234 5678');
+    expect(validate).toHaveBeenCalledWith('+447012345678');
+    expect(hooked.onChange.mock.calls.at(-1)?.[1]).toMatchObject({
+      valid: false,
+      issues: [{ path: 'phone', code: 'custom', message: 'Personal numbers cannot be used' }],
+    });
+    change(hooked.number(), '020 7946 0958');
+    expect(hooked.onChange.mock.calls.at(-1)?.[1]).toMatchObject({ valid: true, issues: [] });
 
     const off = mountAtom(
       ui,
@@ -3692,11 +3989,19 @@ describe('otpInput', () => {
     expect(state.value).toBe('48213');
     expect(cells().map((c) => c.value)).toEqual(['4', '8', '2', '1', '3', '']);
     expect(document.activeElement).toBe(cells()[5]);
-    expect(onChange).toHaveBeenLastCalledWith('48213', { complete: false });
+    expect(onChange).toHaveBeenLastCalledWith('48213', {
+      complete: false,
+      valid: false,
+      issues: [],
+    });
     expect(onComplete).not.toHaveBeenCalled();
     type(cells()[5], '7', { replace: false });
     expect(state.value).toBe('482137');
-    expect(onChange).toHaveBeenLastCalledWith('482137', { complete: true });
+    expect(onChange).toHaveBeenLastCalledWith('482137', {
+      complete: true,
+      valid: true,
+      issues: [],
+    });
     expect(onComplete).toHaveBeenCalledTimes(1);
     expect(onComplete).toHaveBeenCalledWith('482137');
     // the focus stays on the last field
@@ -3799,6 +4104,41 @@ describe('otpInput', () => {
     type(cells()[1], '7', { replace: false });
     type(cells()[2], '-', { replace: false });
     expect(state.value).toBe('A7');
+  });
+
+  it('takes Backspace from a touch keyboard and runs the validate hook on a complete code', () => {
+    const { ui } = setup();
+    const validate = vi.fn((code) => (code === '0000' ? 'This code has expired' : null));
+    const { state, onChange, onComplete, cells } = build(ui, '12', {
+      length: 4,
+      validate,
+      name: 'otp',
+    });
+    // no usable keydown on touch keyboards: "beforeinput" says what is about to happen
+    const before = (el, inputType) => {
+      const event = new Event('beforeinput', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'inputType', { value: inputType });
+      el.dispatchEvent(event);
+      return event;
+    };
+    cells()[2].focus();
+    expect(before(cells()[2], 'insertText').defaultPrevented).toBe(false);
+    expect(before(cells()[2], 'deleteContentBackward').defaultPrevented).toBe(true);
+    expect(state.value).toBe('1');
+    expect(document.activeElement).toBe(cells()[1]);
+    // in a filled field, and in the first one, the browser does the deleting
+    expect(before(cells()[0], 'deleteContentBackward').defaultPrevented).toBe(false);
+    expect(validate).not.toHaveBeenCalled();
+
+    cells()[0].value = '0000';
+    cells()[0].dispatchEvent(new Event('input', { bubbles: true }));
+    expect(validate).toHaveBeenCalledWith('0000');
+    expect(onChange).toHaveBeenLastCalledWith('0000', {
+      complete: true,
+      valid: false,
+      issues: [{ path: 'otp', code: 'custom', message: 'This code has expired' }],
+    });
+    expect(onComplete).toHaveBeenCalledWith('0000');
   });
 });
 
@@ -3985,6 +4325,28 @@ describe('dateInput', () => {
       expect.objectContaining({ valid: false, issues: [expect.objectContaining({ code: 'min' })] }),
       expect.anything()
     );
+  });
+
+  it('asks the validate hook about a date that passed its own checks', () => {
+    const { ui } = setup({ prefs: { locale: 'en-GB' } });
+    const validate = vi.fn((iso) =>
+      iso > '2008-11-22' ? { code: 'age', message: 'An adult must be 18 or older' } : undefined
+    );
+    const { onChange, input } = build(ui, '', { max: '2026-11-22', validate });
+    change(input(), '01/01/2015');
+    expect(validate).toHaveBeenCalledWith('2015-01-01');
+    expect(onChange.mock.calls.at(-1)?.[1]).toMatchObject({
+      iso: '2015-01-01',
+      valid: false,
+      issues: [{ path: 'dob', code: 'age', message: 'An adult must be 18 or older' }],
+    });
+    change(input(), '01/01/1990');
+    expect(onChange.mock.calls.at(-1)?.[1]).toMatchObject({ valid: true, issues: [] });
+    // not asked about what is no date, or outside the range
+    validate.mockClear();
+    change(input(), '01/01');
+    change(input(), '01/01/2030');
+    expect(validate).not.toHaveBeenCalled();
   });
 
   it('follows the order of the locale, or a format of the host', () => {
