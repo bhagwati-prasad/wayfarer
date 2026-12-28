@@ -276,6 +276,16 @@ async function withCart(options = {}, params = { offerIds: ['s1:1'] }) {
 const travelers = () => clone(travelersFixture.travelers);
 const contact = () => clone(travelersFixture.contact);
 
+/** The create route of a backend whose cart does not carry its requirements. */
+function createWithoutRequirements(db) {
+  return msw.post(`${BASE}/v1/itineraries`, async ({ request }) => {
+    const inner = await getResponse(createHandlers({ db }), request.clone());
+    const body = await inner.json();
+    delete body.data.requirements;
+    return HttpResponse.json(body, { status: inner.status });
+  });
+}
+
 // ── factory ──────────────────────────────────────────────────────────────────────────────────────
 
 describe('createItineraryModule', () => {
@@ -1308,22 +1318,10 @@ describe('itinerary.requirements', () => {
   });
 
   it('loads the backend rules on a miss and merges them with the pricing ones', async () => {
-    const bare = (data) => {
-      const cart = clone(data);
-      delete cart.requirements;
-      return cart;
-    };
     const db = createMockDb();
     const { itinerary, cart, paths, slice } = await withCart({
       db,
-      extra: [
-        // a backend whose cart does not carry the requirements
-        msw.post(`${BASE}/v1/itineraries`, async ({ request }) => {
-          const inner = await getResponse(createHandlers({ db }), request.clone());
-          const body = await inner.json();
-          return HttpResponse.json({ data: bare(body.data) }, { status: 201 });
-        }),
-      ],
+      extra: [createWithoutRequirements(db)],
     });
     // until then only the provider rules are known
     expect(cart.requirements.gstAvailable).toBe(false);
@@ -1546,16 +1544,24 @@ describe('itinerary.setTravelers', () => {
   });
 
   it('loads the requirements first when they are not known yet', async () => {
-    const first = await withCart();
-    first.t.destroy();
-    const again = setup({ db: first.db, stored: first.cart.id });
-    await again.itinerary.resume();
-    again.db.collection('itineraries').get(first.cart.id).requirements = undefined;
-    // a cart read without its requirements: the rules are fetched before validating
-    await again.itinerary.get({ fresh: true });
-    again.log.length = 0;
-    await again.itinerary.setTravelers(travelers(), contact());
-    expect(again.paths()).toEqual([`PUT /v1/itineraries/${first.cart.id}/travelers`]);
+    const db = createMockDb();
+    const { itinerary, cart, paths } = await withCart({
+      db,
+      extra: [createWithoutRequirements(db)],
+    });
+    // the backend caps names at 30 characters, the provider rules alone would allow 35
+    const long = travelers();
+    long[0].lastName = 'X'.repeat(32);
+    const checked = await itinerary.setTravelers(long, contact(), { validateOnly: true });
+    expect(paths()).toEqual([`GET /v1/itineraries/${cart.id}/requirements`]);
+    expect(checked.issues).toContainEqual(
+      expect.objectContaining({ path: 'travelers[0].lastName', code: 'maxLength' })
+    );
+    await itinerary.setTravelers(travelers(), contact());
+    expect(paths()).toEqual([
+      `GET /v1/itineraries/${cart.id}/requirements`,
+      `PUT /v1/itineraries/${cart.id}/travelers`,
+    ]);
   });
 });
 
@@ -1653,10 +1659,9 @@ describe('itinerary.priceBreakdown / summary', () => {
   });
 
   it('adds selections the cart total does not hold yet', async () => {
-    const { itinerary, cart } = await withCart({
+    const { itinerary, cart, t } = await withCart({
       slices: { ancillaries: { context: null, selected: [] } },
     });
-    const { t } = { t: cleanup[cleanup.length - 1] };
     t.store.set('ancillaries', {
       context: { type: 'itinerary', id: cart.id },
       selected: [selections('x')[0]],
@@ -2241,6 +2246,20 @@ describe('itinerary — access', () => {
     expect(paths()).toEqual([]);
     expect(t.auth.isGuest()).toBe(false);
     expect(t.emitted('auth:required')).toEqual([]);
+  });
+
+  it('gates a getter the policy names explicitly', async () => {
+    const { itinerary, t } = setup({
+      guest: false,
+      config: { access: { rules: { 'itinerary.*': 'guest', 'itinerary.summary': 'auth' } } },
+    });
+    const error = await fails(itinerary.summary());
+    expect(error).toBeInstanceOf(AuthError);
+    expect(t.emitted('auth:required').map((e) => e.payload.key)).toEqual(['itinerary.summary']);
+    // the wildcard alone does not gate the other getters
+    expect(itinerary.current()).toBeNull();
+    t.authenticateAs();
+    expect(itinerary.summary().id).toBeNull();
   });
 
   it("rejects an anonymous caller with AuthError and auth:required when the policy says 'auth'", async () => {

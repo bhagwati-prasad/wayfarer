@@ -82,7 +82,7 @@ import { paxCountsValid, schemas, validate as runSchema } from '../utils/validat
 /**
  * The `itinerary` store slice (docs/README.md §5, plus `lockId`). `current` is the cart; the other
  * fields mirror it so that UI code can watch one value (`s.itinerary.promo`). `status` is `'idle'`
- * while there is no cart and `'loading'` while the first one is being created or loaded.
+ * while there is no cart and `'loading'` while the first one is being created.
  * @typedef {Object} ItineraryState
  * @property {Itinerary|null} current
  * @property {'idle'|'loading'|Itinerary['status']} status
@@ -230,9 +230,9 @@ const UNSAFE_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype']);
 
 /**
  * Read‑only helpers. The default policy gates `itinerary.*` at `'guest'`, which would turn a
- * synchronous getter into a promise (and a guest login) for an anonymous caller, so these are
- * returned unwrapped (docs/api/01-core.md §1.1). `clear` is among them: it answers `void` at once
- * and its `DELETE` is best effort.
+ * synchronous getter into a promise (and a guest login) for an anonymous caller, so these stay
+ * `'open'` (docs/api/01-core.md §1.1) and go through the guard only when the policy has a rule of
+ * their own. `clear` is among them: it answers `void` at once and its `DELETE` is best effort.
  */
 const UNGUARDED = Object.freeze([
   'current',
@@ -778,8 +778,8 @@ function holdOf(offer) {
 /**
  * Create the `itinerary` module (`client.itinerary`). Registers the `itinerary` slice (memory only;
  * the cart id alone is kept in storage under `itinerary.id`) and returns the API behind the access
- * guard (`itinerary.*` is `'guest'` by default; the synchronous getters and `clear` stay unguarded).
- * Effects: state `itinerary` (initial).
+ * guard (`itinerary.*` is `'guest'` by default; the synchronous getters and `clear` stay open
+ * unless the policy names them). Effects: state `itinerary` (initial).
  * @param {ModuleContext} ctx
  * @returns {ItineraryApi}
  */
@@ -1743,8 +1743,9 @@ export function createItineraryModule(ctx) {
     assertSameParty(p.passengers, chosen);
     assertCurrent(mine, undefined, opts);
     const hadCart = cartNow() !== null;
-    if (!hadCart)
+    if (!hadCart) {
       ctx.store.set(SLICE, { status: 'loading', error: null }, { action: 'itinerary/creating' });
+    }
     try {
       const { result, offers } = await price('itinerary.price', chosen, opts, {
         include: CART_INCLUDE,
@@ -1808,7 +1809,8 @@ export function createItineraryModule(ctx) {
 
   /**
    * The itinerary with this id (default: the current one). The current cart is answered from state
-   * unless `fresh` is set; another id is loaded and becomes the current cart.
+   * unless `fresh` is set (`get({ fresh: true })` reloads it); another id is loaded and becomes the
+   * current cart.
    * Effects: net `GET /v1/itineraries/{id}` (fresh or miss) · state `itinerary` · storage · timer.
    * @param {string} [id]
    * @param {{ fresh?: boolean }} [options]
@@ -3190,7 +3192,24 @@ export function createItineraryModule(ctx) {
     clear,
     destroy,
   };
+  /** @param {string} key @returns {boolean} whether the access policy names this very function */
+  function hasOwnRule(key) {
+    try {
+      const policy = ctx.access.policy();
+      return isObject(policy) && own(policy.rules, key) !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
   const guarded = ctx.access.wrap(SLICE, api);
-  for (const name of UNGUARDED) guarded[name] = api[name];
+  for (const name of UNGUARDED) {
+    const gated = guarded[name];
+    const direct = api[name];
+    /** @this {unknown} @param {...any} args */
+    guarded[name] = function opened(...args) {
+      return hasOwnRule(`${SLICE}.${name}`) ? gated.apply(this, args) : direct.apply(this, args);
+    };
+  }
   return /** @type {ItineraryApi} */ (guarded);
 }
