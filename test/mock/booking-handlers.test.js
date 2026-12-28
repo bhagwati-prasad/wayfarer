@@ -1336,17 +1336,25 @@ describe('GET /v1/itineraries/{id}/hold-options', () => {
       itinerary: { id: 'itn_instant', offers: [{ ...offer, instantTicketingRequired: true }] },
     });
     db.collection('itineraries').set('itn_old', { id: 'itn_old', status: 'expired', offers: [] });
+    db.collection('itineraries').set('itn_late', {
+      id: 'itn_late',
+      status: 'active',
+      offers: [],
+      expiresAt: '2027-10-18T09:11:00Z',
+    });
     const { call } = backend({ db });
     // lastTicketingDate 2027-10-21: the seven-day hold would outlast it
     const capped = await call('GET', '/v1/itineraries/itn_gds/hold-options');
     expect(capped.body.data.map((o) => o.id)).toEqual(['hold_free_24h', 'hold_paid_72h']);
     const instant = await call('GET', '/v1/itineraries/itn_instant/hold-options');
     expect(instant.body).toEqual({ data: [], meta: { allowed: false } });
-    expectProblem(
-      await call('GET', '/v1/itineraries/itn_old/hold-options'),
-      410,
-      'ITINERARY_EXPIRED'
-    );
+    for (const id of ['itn_old', 'itn_late']) {
+      expectProblem(
+        await call('GET', `/v1/itineraries/${id}/hold-options`),
+        410,
+        'ITINERARY_EXPIRED'
+      );
+    }
     // a hold must name an option that was offered for the itinerary
     const refused = await call(
       'POST',
@@ -1412,6 +1420,8 @@ describe('state', () => {
     bookings.get(FIXTURE_ID).status = 'cancelled';
     const cancelled = await call('GET', `${ORDERS}/${enc(FIXTURE_ID)}`);
     expect(cancelled.status).toBe(200);
+    // the order does not show it: the facade states the status
+    expect(cancelled.body.meta.status).toBe('cancelled');
     expect(cancelled.body.meta.availableActions).toEqual(['support']);
     expect(cancelled.body.data.tickets).toBeUndefined();
     // a bare record, as the header of src/mock/db.js describes it

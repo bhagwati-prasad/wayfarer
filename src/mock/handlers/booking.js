@@ -24,6 +24,8 @@
  * - **issuance** tickets the order at once and answers it as `issuance.json`; **patch** merges
  *   travelers (by id), contacts, remarks and traveler pricings; **delete** answers `204`, keeps the
  *   record as `cancelled` for the trips routes and makes the order routes answer `404` from then on.
+ *   A record another handlers file marked `cancelled` / `refunded` / `expired` stays readable, with
+ *   that status stated as `meta.status`.
  * - **by‑reference** answers `order-by-reference.json` for a record locator (or OTA reference) and
  *   the matching `lastName` (+ `email`): an order of this backend, else the fixture booking
  *   (`Q8ZX4M` / `SHARMA`), which is then registered as a ticketed booking. `meta.accessToken` is a
@@ -191,6 +193,9 @@ const ACTIONS = Object.freeze({
   failed: ['support'],
   cancelled: ['support'],
 });
+
+/** Record statuses the order itself may not show, which the facade therefore states as `meta.status`. */
+const STATED_STATUSES = new Set(['cancelled', 'refunded', 'expired']);
 
 /** Accepted spellings of a scenario → its canonical name. */
 const SCENARIO_ALIASES = Object.freeze({
@@ -583,6 +588,9 @@ export function createHandlers(options = {}) {
     /** @type {Record<string, any>} */
     const meta = {};
     if (record.reference) meta.reference = record.reference;
+    // a status another handlers file put on the record (a cancellation by the trips routes) is not
+    // written on the order: the facade states it (C‑28)
+    if (STATED_STATUSES.has(record.status) && record.deleted !== true) meta.status = record.status;
     if (str(record.createdAt)) meta.createdAt = record.createdAt;
     if (officeTz) meta.officeTz = officeTz;
     meta.availableActions = [...(ACTIONS[record.status] ?? ACTIONS.failed)];
@@ -1092,7 +1100,7 @@ export function createHandlers(options = {}) {
   const remove = route(['booking.abandon'], ({ request, params }) => {
     const record = recordOf(params.id, request);
     for (const segment of segmentsOf(record.order)) segment.bookingStatus = 'CANCELLED';
-    for (const document of objects(record.order.tickets)) document.documentStatus = 'VOID';
+    for (const doc of objects(record.order.tickets)) doc.documentStatus = 'VOID';
     record.status = 'cancelled';
     record.deleted = true;
     delete record.holdExpiresAt;
@@ -1136,15 +1144,15 @@ export function createHandlers(options = {}) {
     /** @type {Record<string, any>[]} */
     const out = [];
     const flightTickets = objects(order.tickets).filter(
-      (document) => document.documentType === 'ETICKET' || document.documentType === 'PTICKET'
+      (doc) => doc.documentType === 'ETICKET' || doc.documentType === 'PTICKET'
     );
-    for (const document of flightTickets) {
-      const available = document.documentStatus === 'ISSUED';
+    for (const doc of flightTickets) {
+      const available = doc.documentStatus === 'ISSUED';
       /** @type {Record<string, any>} */
-      const entry = { type: 'eticket', label: `E-ticket ${document.documentNumber}`, available };
+      const entry = { type: 'eticket', label: `E-ticket ${doc.documentNumber}`, available };
       if (available) entry.url = documentUrl(record, 'eticket');
-      entry.passengerId = String(document.travelerId);
-      entry.number = String(document.documentNumber);
+      entry.passengerId = String(doc.travelerId);
+      entry.number = String(doc.documentNumber);
       out.push(entry);
     }
     if (flightTickets.length === 0)
@@ -1169,11 +1177,11 @@ export function createHandlers(options = {}) {
   const download = route(['booking.download'], ({ request, params }) => {
     const record = recordOf(params.id, request);
     const type = String(params.type);
-    const matching = documentsOf(record).filter((document) => document.type === type);
+    const matching = documentsOf(record).filter((doc) => doc.type === type);
     if (matching.length === 0) {
       throw new Reply(404, 'NOT_FOUND', `This booking has no ${type} document`);
     }
-    if (!matching.some((document) => document.available)) {
+    if (!matching.some((doc) => doc.available)) {
       throw new Reply(409, 'CONFLICT', `The ${type} document is not ready yet`, {
         retryable: true,
       });
@@ -1328,10 +1336,11 @@ export function createHandlers(options = {}) {
     if (id === 'itn_missing' || id.endsWith('-missing')) {
       throw new Reply(404, 'NOT_FOUND', `Itinerary ${id} was not found`);
     }
-    const status = isObject(cart)
-      ? (str(cart.status) ?? (isObject(cart.itinerary) ? str(cart.itinerary.status) : undefined))
-      : undefined;
-    if (id === 'itn_expired' || id.endsWith('-expired') || status === 'expired') {
+    const stored = isObject(cart) && isObject(cart.itinerary) ? cart.itinerary : cart;
+    const status = isObject(stored) ? str(stored.status) : undefined;
+    const expiry = isObject(stored) ? Date.parse(String(stored.expiresAt ?? '')) : NaN;
+    const lapsed = !Number.isNaN(expiry) && expiry <= now();
+    if (id === 'itn_expired' || id.endsWith('-expired') || status === 'expired' || lapsed) {
       throw new Reply(410, 'ITINERARY_EXPIRED', `Itinerary ${id} has expired`, {
         itineraryId: id,
       });

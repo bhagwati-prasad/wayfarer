@@ -61,8 +61,6 @@ import { isEmail } from '../utils/validation.js';
 /** @typedef {import('../types.js').HoldOption} HoldOption */
 /** @typedef {import('../types.js').Itinerary} Itinerary */
 /** @typedef {import('../types.js').Phone} Phone */
-/** @typedef {import('../types.js').Segment} Segment */
-/** @typedef {import('../types.js').Slice} Slice */
 /** @typedef {import('../types.js').ValidationIssue} ValidationIssue */
 /** @typedef {import('../errors/index.js').SdkError} SdkError */
 
