@@ -662,8 +662,14 @@ export function createBookingModule(ctx) {
         reject(aborted('aborted'));
         return;
       }
-      /** @type {{ cancel: () => void }} */
-      let timer;
+      const done = () => {
+        sleepers.delete(sleeper);
+        if (signal) signal.removeEventListener('abort', onAbort);
+      };
+      const timer = later(() => {
+        done();
+        resolve();
+      }, ms);
       const sleeper = {
         /** @param {unknown} error */
         abort(error) {
@@ -672,15 +678,10 @@ export function createBookingModule(ctx) {
           reject(error);
         },
       };
-      const onAbort = () => sleeper.abort(aborted('aborted'));
-      const done = () => {
-        sleepers.delete(sleeper);
-        if (signal) signal.removeEventListener('abort', onAbort);
-      };
-      timer = later(() => {
-        done();
-        resolve();
-      }, ms);
+      /** Listener of the caller's signal. */
+      function onAbort() {
+        sleeper.abort(aborted('aborted'));
+      }
       sleepers.add(sleeper);
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
     });
@@ -1485,6 +1486,13 @@ export function createBookingModule(ctx) {
       const blocking = objects(isObject(verdict) ? verdict.issues : undefined).filter(
         (entry) => !String(entry.path ?? '').startsWith('consents')
       );
+      if (blocking.some((entry) => entry.path === 'itinerary' && entry.code === 'expired')) {
+        throw new ItineraryExpiredError('The itinerary has expired', {
+          itineraryId: itinerary.id,
+        });
+      }
+      const moved = blocking.find((entry) => entry.code === 'price_change_pending');
+      if (moved) throw priceChanged(itinerary, isObject(moved.params) ? moved.params : {});
       if (blocking.length > 0) {
         throw invalid(
           'The itinerary is not ready to be booked',
