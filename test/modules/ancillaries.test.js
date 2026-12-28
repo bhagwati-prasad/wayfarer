@@ -1,14 +1,16 @@
 // Tests for src/modules/ancillaries.js (docs/api/06-itinerary.md §3): the module driven against the
 // in-memory backend of src/mock/handlers/ancillaries.js through the MSW server of test/setup.js, with
 // a real test context (test/helpers/ctx.js) and a stubbed itinerary module. Contexts are destroyed
-// after every test so no timer, listener or request leaks.
+// after every test so no timer, listener or request leaks. Besides the documented behaviour it pins
+// the races the module has to survive: answers that arrive after the cart was replaced, cleared or
+// changed, a seat map that is older than the selection, a change that fails half way. It must not
+// reach a real backend, depend on the wall clock or on the order of other test files.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { http as msw, HttpResponse, getResponse } from 'msw';
 import { server } from '../setup.js';
 import { createAncillariesModule } from '../../src/modules/ancillaries.js';
 import { createHandlers } from '../../src/mock/handlers/ancillaries.js';
 import { createMockDb } from '../../src/mock/db.js';
-import { DEFAULT_ENDPOINTS } from '../../src/core/endpoints.js';
 import { createTestContext, TEST_GUEST, TEST_TOKENS } from '../helpers/ctx.js';
 import itineraryFixture from '../../src/mock/fixtures/ancillaries/itinerary.json';
 import catalogFixture from '../../src/mock/fixtures/ancillaries/catalog.json';
@@ -18,6 +20,7 @@ import {
   AuthError,
   ConflictError,
   ItineraryExpiredError,
+  NetworkError,
   NotFoundError,
   UnprocessableError,
   ValidationError,
@@ -175,6 +178,40 @@ function setup(options = {}) {
   };
 }
 
+/** A promise the test opens by hand: what awaits `held` goes on when `open()` is called. */
+function gate() {
+  let open;
+  const held = new Promise((resolve) => {
+    open = resolve;
+  });
+  return { held, open };
+}
+
+/**
+ * A handler that lets the backend answer `method path` as usual (it falls through to the mock) but
+ * holds the request until `g.open()` — the answer is then computed late and arrives late.
+ */
+function holdRequest(method, path, g) {
+  return msw[method](`${BASE}${path}`, async () => {
+    await g.held;
+    return undefined;
+  });
+}
+
+/** An RFC 9457 answer of the backend. */
+function problemAnswer(status, code) {
+  return HttpResponse.json(
+    { type: 'about:blank', title: code, status, code },
+    { status, headers: { 'Content-Type': 'application/problem+json' } }
+  );
+}
+
+/** Wait (in real time) until `count` requests of the context are in flight. */
+async function inFlight(t, count = 1) {
+  for (let i = 0; i < 500 && t.http.inflight() < count; i += 1) await pause(1);
+  expect(t.http.inflight()).toBe(count);
+}
+
 function seatIn(map, number) {
   for (const cabin of map.cabins) {
     for (const row of cabin.rows) {
@@ -222,11 +259,53 @@ describe('createAncillariesModule', () => {
     expect(t.storage.keys().filter((k) => k.includes('ancillaries'))).toEqual([]);
   });
 
+  it('keeps traveler data out of its slice, its events, its log lines and the storage', async () => {
+    const lines = [];
+    const { ancillaries, t, state } = setup({
+      config: { logger: { level: 'debug', sink: (entry) => lines.push(entry) } },
+      extra: [msw.get(`${BASE}${ITN}/seatmaps/seg_2`, () => problemAnswer(500, 'INTERNAL'))],
+    });
+    await ancillaries.catalog();
+    await ancillaries.seats.map('seg_1');
+    await ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'trv_2', seatNumber: '13A' });
+    await ancillaries.baggage.set({ passengerId: 'pax_1', sliceId: 'slc_1', serviceId: 'bag_15' });
+    await ancillaries.insurance.add('ins_basic', { passengerIds: ['trv_1', 'trv_3'] });
+    await ancillaries.protections.add('prot_flex');
+    // a refused seat whose map cannot be refreshed: the one line the module logs itself
+    await fails(
+      ancillaries.seats.select({ segmentId: 'seg_2', passengerId: 'trv_2', seatNumber: '12A' })
+    );
+    ancillaries.seats.canSelect(
+      { number: '12A', available: true, characteristics: ['E'] },
+      'pax_3'
+    );
+    ancillaries.validate();
+    await t.store.persist.flush();
+    // names and dates of birth of the cart's travelers, which the seat rules read
+    const personal = itineraryFixture.travelers.flatMap((p) => [p.firstName, p.lastName, p.dob]);
+    const leaks = (value) => personal.filter((text) => JSON.stringify(value).includes(text));
+    expect(leaks(state())).toEqual([]);
+    // what the module logs itself (the http client's debug trace of bodies is not its doing)
+    const mine = lines.filter((entry) => entry.scope !== 'http');
+    expect(mine.map((entry) => entry.level)).toEqual(['warn']);
+    expect(mine[0].msg).toContain('seat map refresh after a conflict failed');
+    expect(leaks(mine)).toEqual([]);
+    const events = ['ancillaries', 'seats', 'insurance', 'protections'].flatMap((name) =>
+      t.emitted(`${name}:changed`).map((e) => e.payload)
+    );
+    expect(events).toHaveLength(4);
+    expect(leaks(events)).toEqual([]);
+    // passengers are named by their slot id only
+    expect(t.emitted('insurance:changed')[0].payload.passengerIds).toEqual(['pax_1', 'pax_3']);
+    // and nothing of the module reaches a storage
+    expect(t.storage.keys().filter((k) => k.includes('ancillaries'))).toEqual([]);
+    expect(leaks(t.storage.keys().map((k) => t.storage.get(k)))).toEqual([]);
+  });
+
   it('adds the post-booking endpoint keys without touching the ones that exist', () => {
     const { t } = setup({
       config: { endpoints: { 'ancillaries.addForBooking': '/api/orders/{id}/extras' } },
     });
-    expect(DEFAULT_ENDPOINTS['ancillaries.seats.selectForBooking']).toBeUndefined();
     expect(t.endpoints.get('ancillaries.addForBooking', { id: 'b' })).toBe('/api/orders/b/extras');
     expect(t.endpoints.all()['ancillaries.addForBooking'].method).toBe('GET');
     const added = {
@@ -316,6 +395,48 @@ describe('ancillaries.catalog', () => {
     expect(mapped.problem.type).toBe('https://api.ota.com/problems/itinerary-expired');
     expect(remote.paths()).toEqual(['GET /v1/itineraries/itn_expired/ancillaries']);
     expect(remote.state().catalog).toBeNull();
+  });
+
+  it('reads a booked or abandoned cart but refuses to change it, before any request', async () => {
+    for (const status of ['booked', 'abandoned']) {
+      server.resetHandlers();
+      const { ancillaries, t, paths, state } = setup({
+        itinerary: { ...clone(itineraryFixture), status },
+      });
+      const changes = [
+        () => ancillaries.add({ serviceId: 'svc_carbon' }),
+        () => ancillaries.remove('sel_1'),
+        () => ancillaries.clear(),
+        () =>
+          ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_2', seatNumber: '13A' }),
+        () => ancillaries.seats.unselect({ segmentId: 'seg_1', passengerId: 'pax_2' }),
+        () => ancillaries.seats.autoAssign(),
+        () => ancillaries.baggage.set({ passengerId: 'pax_1', sliceId: 'slc_1', serviceId: null }),
+        () => ancillaries.meals.set({ passengerId: 'pax_1', segmentId: 'seg_1', serviceId: null }),
+        () => ancillaries.insurance.add('ins_basic'),
+        () => ancillaries.insurance.remove(),
+        () => ancillaries.insurance.decline(),
+        () => ancillaries.protections.add('prot_flex'),
+        () => ancillaries.protections.remove('prot_flex'),
+        () => ancillaries.extras.add('svc_carbon'),
+        () => ancillaries.bundles.apply('bdl_value'),
+      ];
+      for (const change of changes) {
+        const error = await fails(change());
+        expectIssue(error, 'itinerary', 'not_active');
+        expect(error.issues[0].params).toEqual({ status });
+      }
+      expect(paths()).toEqual([]);
+      expect(state()).toEqual(INITIAL);
+      // what the cart offered can still be read (a confirmation page shows it)
+      expect((await ancillaries.catalog()).services.length).toBeGreaterThan(0);
+      expect((await ancillaries.seats.map('seg_1')).segmentId).toBe('seg_1');
+      expect(await ancillaries.insurance.quotes()).toHaveLength(2);
+      // after purchase the same functions work on the booking
+      const bound = ancillaries.withContext({ bookingId: 'bkg_1' });
+      expect((await bound.add({ serviceId: 'svc_carbon' })).ancillaries).toHaveLength(1);
+      expect(t.emitted('ancillaries:changed')).toHaveLength(1);
+    }
   });
 
   it('maps a backend 404 to NotFoundError and keeps the request id', async () => {
@@ -494,11 +615,9 @@ describe('ancillaries.add / remove / clear', () => {
     const { ancillaries, t, log, state } = setup({ real: true });
     await ancillaries.catalog();
     const before = t.store.get('itinerary.current');
-    const itinerary = await ancillaries.add({
-      serviceId: 'bag_15',
-      passengerId: 'trv_1',
-      sliceId: 'slc_1',
-    });
+    // a frozen argument: the module reads what it is given and never writes to it
+    const params = Object.freeze({ serviceId: 'bag_15', passengerId: 'trv_1', sliceId: 'slc_1' });
+    const itinerary = await ancillaries.add(params);
     expect(log.at(-1)).toMatchObject({
       method: 'POST',
       path: `${ITN}/ancillaries`,
@@ -943,6 +1062,14 @@ describe('ancillaries.seats.canSelect', () => {
     // the segment itself may be given; it carries the travel date
     const later = { id: 'other', departureAt: '2027-03-11T08:00:00+05:30' };
     expect(can(exit, teen('2012-03-11'), later)).toEqual({ ok: true });
+    // the date is the one the airport's clock shows, whatever the offset says about UTC
+    const lateNight = { id: 'other', departureAt: '2027-03-11T00:30:00+05:30' };
+    expect(can(exit, teen('2012-03-11'), lateNight)).toEqual({ ok: true });
+    const earlyWest = { id: 'other', departureAt: '2027-03-10T23:30:00-08:00' };
+    expect(can(exit, teen('2012-03-11'), earlyWest)).toEqual({ ok: false, reason: 'exit_row_age' });
+    // without a segment the first flight of the cart gives the date, not today
+    expect(can(exit, teen('2012-03-11'))).toEqual({ ok: false, reason: 'exit_row_age' });
+    expect(can(exit, teen('2012-03-10'))).toEqual({ ok: true });
     // an adult fare without a date of birth is taken at its word
     expect(can(exit, { type: 'ADT' }, 'seg_1')).toEqual({ ok: true });
     expect(can(exit, { type: 'YTH' })).toEqual({ ok: true });
@@ -1033,6 +1160,9 @@ describe('ancillaries.seats.select / unselect', () => {
       passengerId: 'pax_2',
       seatNumber: '10A',
       selection: itinerary.ancillaries,
+      // the whole cart, as in ancillaries:changed, so a listener can mirror it from this event
+      selected: itinerary.ancillaries,
+      total: INR('600.00'),
     });
     expect(t.emitted('ancillaries:changed')).toEqual([]);
   });
@@ -1148,6 +1278,68 @@ describe('ancillaries.seats.select / unselect', () => {
     expect(state().seatMapsBySegment).toEqual({});
   });
 
+  it('stops offering a refused seat when the map cannot be refreshed', async () => {
+    const backend = { down: false };
+    const { ancillaries, t, paths, state } = setup({
+      extra: [
+        msw.get(`${BASE}${ITN}/seatmaps/seg_1`, () =>
+          backend.down ? problemAnswer(500, 'INTERNAL') : undefined
+        ),
+      ],
+    });
+    const before = await ancillaries.seats.map('seg_1');
+    backend.down = true;
+    const select = () =>
+      fails(
+        ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_2', seatNumber: '12A' })
+      );
+    expect(await select()).toBeInstanceOf(ConflictError);
+    expect(paths()).toEqual([
+      `GET ${ITN}/seatmaps/seg_1`,
+      `POST ${ITN}/seats`,
+      `GET ${ITN}/seatmaps/seg_1`,
+    ]);
+    const after = state().seatMapsBySegment.seg_1;
+    expect(seatIn(after, '12A').available).toBe(false);
+    expect(seatIn(after, '12A').selectedBy).toBeUndefined();
+    // a new map object; the old one and the untouched cabin are left alone
+    expect(seatIn(before, '12A').available).toBe(true);
+    expect(after.cabins[0]).toBe(before.cabins[0]);
+    expect(seatIn(after, '12B')).toBe(seatIn(before, '12B'));
+    expect(state().selected).toEqual([]);
+    expect(t.emitted('seats:changed')).toEqual([]);
+    // the refused seat is not asked for again, neither by the module nor through the local check
+    expectIssue(await select(), 'seatNumber', 'unavailable');
+    expect(paths().filter((p) => p === `POST ${ITN}/seats`)).toHaveLength(1);
+  });
+
+  it('recognises the seat of a selection whose detail is free text', async () => {
+    const itinerary = clone(itineraryFixture);
+    itinerary.ancillaries = [
+      selection('s1', 'seat', {
+        passengerId: 'pax_2',
+        segmentId: 'seg_1',
+        detail: 'Seat 13 A (window)',
+      }),
+      selection('s2', 'seat', { passengerId: 'pax_3', segmentId: 'seg_1', detail: '014c' }),
+    ];
+    const { ancillaries, state, paths } = setup({ itinerary });
+    await ancillaries.seats.map('seg_1');
+    const map = state().seatMapsBySegment.seg_1;
+    expect(seatIn(map, '13A')).toMatchObject({ available: false, selectedBy: 'pax_2' });
+    expect(seatIn(map, '14C')).toMatchObject({ available: false, selectedBy: 'pax_3' });
+    const sent = paths().length;
+    expectIssue(
+      await fails(
+        ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_1', seatNumber: '13A' })
+      ),
+      'seatNumber',
+      'seat_conflict'
+    );
+    expect(paths()).toHaveLength(sent);
+    expect(ancillaries.validate()).toEqual({ valid: true, issues: [] });
+  });
+
   it('gives a seat back', async () => {
     const { ancillaries, t, log, state } = setup();
     await ancillaries.seats.map('seg_1');
@@ -1227,6 +1419,11 @@ describe('ancillaries.seats.autoAssign', () => {
       ['seg_3', '13F'],
       ['seg_3', '14F'],
     ]);
+    // ids are trimmed and sent once; the caller's array is left as it was
+    const segmentIds = [' seg_1 ', 'seg_1', 'seg_2'];
+    await ancillaries.seats.autoAssign({ segmentIds });
+    expect(log.at(-1).body).toEqual({ together: true, segmentIds: ['seg_1', 'seg_2'] });
+    expect(segmentIds).toEqual([' seg_1 ', 'seg_1', 'seg_2']);
     const auto = (options) => fails(ancillaries.seats.autoAssign(options));
     expectIssue(await auto({ preference: 'sunroof' }), 'preference', 'enum');
     expectIssue(await auto({ together: 'yes' }), 'together', 'type');
@@ -1235,7 +1432,7 @@ describe('ancillaries.seats.autoAssign', () => {
     expectIssue(await auto({ segmentIds: ['seg_1', 'seg_9'] }), 'segmentIds[1]', 'unknown_segment');
     expectIssue(await auto({ segmentIds: [5] }), 'segmentIds[0]', 'type');
     expectIssue(await auto('window'), 'options', 'type');
-    expect(paths()).toHaveLength(1);
+    expect(paths()).toHaveLength(2);
   });
 });
 
@@ -1423,6 +1620,81 @@ describe('ancillaries.baggage / meals', () => {
     expect(paths()).toHaveLength(sent);
   });
 
+  it('tells its listeners what is gone when removing a choice fails half way', async () => {
+    const itinerary = clone(itineraryFixture);
+    itinerary.ancillaries = [
+      selection('b1', 'baggage', {
+        serviceId: 'bag_15',
+        passengerId: 'pax_2',
+        sliceId: 'slc_2',
+        price: INR('1200.00'),
+      }),
+      selection('b2', 'baggage', {
+        serviceId: 'bag_25',
+        passengerId: 'pax_2',
+        segmentId: 'seg_3',
+        price: INR('1900.00'),
+      }),
+    ];
+    const { ancillaries, t, db, state, paths } = setup({
+      itinerary,
+      extra: [msw.delete(`${BASE}${ITN}/ancillaries/b2`, () => problemAnswer(500, 'INTERNAL'))],
+    });
+    db.collection('selections').set('itn_demo', clone(itinerary.ancillaries));
+    const error = await fails(
+      ancillaries.baggage.set({ passengerId: 'pax_2', sliceId: 'slc_2', serviceId: null })
+    );
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.status).toBe(500);
+    expect(paths()).toEqual([`DELETE ${ITN}/ancillaries/b1`, `DELETE ${ITN}/ancillaries/b2`]);
+    // the first bag is gone on the server: state, itinerary and listeners say so
+    expect(state().selected.map((s) => s.id)).toEqual(['b2']);
+    expect(state().total).toEqual(INR('1900.00'));
+    expect(t.store.get('itinerary.current.ancillaries').map((s) => s.id)).toEqual(['b2']);
+    expect(t.store.get('itinerary.current.price.total')).toEqual(INR('33300.00'));
+    const events = t.emitted('ancillaries:changed');
+    expect(events).toHaveLength(1);
+    expect(events[0].payload).toMatchObject({
+      action: 'set',
+      partial: true,
+      ancillaryType: 'baggage',
+      passengerId: 'pax_2',
+      sliceId: 'slc_2',
+      serviceId: null,
+      selected: [expect.objectContaining({ id: 'b2' })],
+      total: INR('1900.00'),
+    });
+  });
+
+  it('does not ask again for a choice the server already took off with another', async () => {
+    const itinerary = clone(itineraryFixture);
+    itinerary.ancillaries = [
+      selection('b1', 'baggage', { serviceId: 'bag_15', passengerId: 'pax_2', sliceId: 'slc_2' }),
+      selection('b2', 'baggage', { serviceId: 'bag_25', passengerId: 'pax_2', segmentId: 'seg_3' }),
+    ];
+    const { ancillaries, t, paths, state } = setup({
+      itinerary,
+      extra: [
+        // this backend drops every bag of the traveler on the slice with the first one
+        msw.delete(`${BASE}${ITN}/ancillaries/b1`, () =>
+          HttpResponse.json({ data: { ...clone(itineraryFixture), ancillaries: [] } })
+        ),
+      ],
+    });
+    const cart = await ancillaries.baggage.set({
+      passengerId: 'pax_2',
+      sliceId: 'slc_2',
+      serviceId: null,
+    });
+    expect(paths()).toEqual([`DELETE ${ITN}/ancillaries/b1`]);
+    expect(cart.ancillaries).toEqual([]);
+    expect(state().selected).toEqual([]);
+    const events = t.emitted('ancillaries:changed');
+    expect(events).toHaveLength(1);
+    expect(events[0].payload).toMatchObject({ action: 'set', serviceId: null, selected: [] });
+    expect(events[0].payload.partial).toBeUndefined();
+  });
+
   it('treats a bag the server put on a segment as the choice of its slice', async () => {
     const itinerary = clone(itineraryFixture);
     itinerary.ancillaries = [
@@ -1520,11 +1792,14 @@ describe('ancillaries.insurance', () => {
       decision: 'added',
       quoteId: 'ins_basic',
       passengerIds: null,
+      selected: itinerary.ancillaries,
+      total: INR('796.00'),
     });
     expect(t.emitted('ancillaries:changed')).toEqual([]);
 
     // another quote for some travelers only (ids are canonicalised and de-duplicated)
-    await ancillaries.insurance.add('ins_plus', { passengerIds: ['trv_1', 'pax_2', 'pax_1'] });
+    const insured = Object.freeze({ passengerIds: Object.freeze(['trv_1', 'pax_2', 'pax_1']) });
+    await ancillaries.insurance.add('ins_plus', insured);
     expect(log.at(-1).body).toEqual({ quoteId: 'ins_plus', passengerIds: ['pax_1', 'pax_2'] });
     expect(state().insurance).toMatchObject({
       decision: 'added',
@@ -1586,6 +1861,13 @@ describe('ancillaries.insurance', () => {
     expect(state().insurance.decision).toBe('declined');
     expect(state().selected.map((s) => s.type)).toEqual(['carbon_offset']);
     expect(t.emitted('insurance:changed')).toHaveLength(1);
+    // no cart in the answer: the event still carries the selection as it stands
+    expect(t.emitted('insurance:changed')[0].payload).toMatchObject({
+      action: 'decline',
+      decision: 'declined',
+      selected: state().selected,
+      total: INR('150.00'),
+    });
     expect(paths().at(-1)).toBe(`POST ${ITN}/insurance/decline`);
 
     // with an insurance on the cart, the cart without it is asked for
@@ -1671,6 +1953,8 @@ describe('ancillaries.protections', () => {
       context: { itineraryId: 'itn_demo' },
       id: 'prot_flex',
       protections: [flex],
+      selected: itinerary.ancillaries,
+      total: INR('599.00'),
     });
     expect(t.emitted('ancillaries:changed')).toEqual([]);
 
@@ -2201,6 +2485,73 @@ describe('ancillaries — itinerary events', () => {
     expect(state()).toEqual(INITIAL);
   });
 
+  it('follows itinerary:priceChanged and drops what was loaded for another passenger mix', async () => {
+    const { ancillaries, t, state, setItinerary, paths } = setup();
+    const catalog = await ancillaries.catalog();
+    await ancillaries.seats.map('seg_1');
+    await ancillaries.add({ serviceId: 'svc_carbon' });
+    await ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_3', seatNumber: '13A' });
+    expect(state().insurance.quotes).toBe(catalog.insurance);
+    // a re-price that moved the total (itinerary.reprice): same flights, same travelers
+    const repriced = clone(t.store.get('itinerary.current'));
+    repriced.price.total = INR('33000.00');
+    setItinerary(repriced);
+    t.events.emit('itinerary:priceChanged', { itinerary: repriced });
+    expect(state().catalog).toBe(catalog);
+    expect(state().selected).toHaveLength(2);
+
+    // itinerary.setPassengers(): one adult left, the server dropped the child's seat with the child
+    const solo = clone(repriced);
+    solo.passengers = { adults: 1, children: 0, infants: 0 };
+    solo.slots = [solo.slots[0]];
+    solo.travelers = [solo.travelers[0]];
+    solo.ancillaries = solo.ancillaries.filter((a) => a.type !== 'seat');
+    setItinerary(solo);
+    t.events.emit('itinerary:priceChanged', { itinerary: solo });
+    expect(state().selected.map((a) => a.type)).toEqual(['carbon_offset']);
+    expect(state().total).toEqual(INR('150.00'));
+    // quotes are priced per traveler, eligibility depends on the mix: both must be loaded again
+    expect(state().catalog).toBeNull();
+    expect(state().insurance.quotes).toBeNull();
+    // the flights did not change: the seat map stays, without the seat that was given up
+    expect(Object.keys(state().seatMapsBySegment)).toEqual(['seg_1']);
+    expect(seatIn(state().seatMapsBySegment.seg_1, '13A').available).toBe(true);
+    const sent = paths().length;
+    await ancillaries.insurance.quotes();
+    expect(paths().slice(sent)).toEqual([`GET ${ITN}/insurance`]);
+  });
+
+  it('notices at the next call that the cart changed, even when no event said so', async () => {
+    const { ancillaries, state, setItinerary, paths } = setup();
+    const catalog = await ancillaries.catalog();
+    await ancillaries.seats.map('seg_1');
+    await ancillaries.seats.map('seg_3');
+    // same cart id, other travelers and flights, and nobody told the module
+    const next = clone(itineraryFixture);
+    next.slots = next.slots.slice(0, 2);
+    next.travelers = next.travelers.slice(0, 2);
+    next.offers[0].slices = [next.offers[0].slices[0]];
+    setItinerary(next);
+    const sent = paths().length;
+    const fresh = await ancillaries.catalog();
+    expect(paths().slice(sent)).toEqual([`GET ${ITN}/ancillaries`]);
+    expect(fresh).not.toBe(catalog);
+    expect(state().catalog).toBe(fresh);
+    expect(Object.keys(state().seatMapsBySegment)).toEqual(['seg_1']);
+  });
+
+  it('ignores the event of a cart that is not the current one', async () => {
+    const { ancillaries, t, state } = setup();
+    await ancillaries.catalog();
+    await ancillaries.add({ serviceId: 'svc_carbon' });
+    const before = state();
+    const stranger = { ...clone(itineraryFixture), id: 'itn_old', ancillaries: [] };
+    t.events.emit('itinerary:updated', { itinerary: stranger });
+    t.events.emit('itinerary:priceChanged', { itinerary: stranger });
+    expect(state()).toBe(before);
+    expect(ancillaries.selected()).toHaveLength(1);
+  });
+
   it('leaves a slice that describes a booking alone', async () => {
     const { ancillaries, t, state } = setup();
     await ancillaries.withContext({ bookingId: 'bkg_1' }).catalog();
@@ -2268,6 +2619,47 @@ describe('ancillaries — changes are sent one at a time', () => {
     ]);
   });
 
+  it('never repeats a change the backend failed, whatever the retry budget', async () => {
+    // production default: 2 retries — for idempotent requests only (`real`: a failed connection
+    // must reach the module as fetch reports it)
+    const { ancillaries, t, paths, state } = setup({
+      real: true,
+      config: { retries: 2 },
+      extra: [
+        msw.post(`${BASE}${ITN}/ancillaries`, () => problemAnswer(503, 'UNAVAILABLE')),
+        msw.post(`${BASE}${ITN}/seats`, () => HttpResponse.error()),
+        msw.post(`${BASE}${ITN}/insurance`, () => problemAnswer(503, 'UNAVAILABLE')),
+        msw.post(`${BASE}${ITN}/protections`, () => problemAnswer(503, 'UNAVAILABLE')),
+        msw.delete(`${BASE}${ITN}/ancillaries/sel_9`, () => problemAnswer(503, 'UNAVAILABLE')),
+      ],
+    });
+    const added = await fails(ancillaries.add({ serviceId: 'svc_carbon' }));
+    expect(added).toBeInstanceOf(ApiError);
+    expect(added.status).toBe(503);
+    const seat = await fails(
+      ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_2', seatNumber: '13A' })
+    );
+    expect(seat).toBeInstanceOf(NetworkError);
+    expect((await fails(ancillaries.insurance.add('ins_basic'))).status).toBe(503);
+    expect((await fails(ancillaries.protections.add('prot_flex'))).status).toBe(503);
+    expect((await fails(ancillaries.remove('sel_9'))).status).toBe(503);
+    expect(paths()).toEqual([
+      `POST ${ITN}/ancillaries`,
+      `POST ${ITN}/seats`,
+      `POST ${ITN}/insurance`,
+      `POST ${ITN}/protections`,
+      `DELETE ${ITN}/ancillaries/sel_9`,
+    ]);
+    expect(t.emitted('http:retry')).toEqual([]);
+    // nothing was assumed about the outcome
+    expect(state().selected).toEqual([]);
+    expect(state().insurance.decision).toBe('pending');
+    expect(t.store.get('itinerary.current.price.total')).toEqual(itineraryFixture.price.total);
+    for (const name of ['ancillaries', 'seats', 'insurance', 'protections']) {
+      expect(t.emitted(`${name}:changed`)).toEqual([]);
+    }
+  });
+
   it('does not let a failed change block the next ones', async () => {
     const { ancillaries, state } = setup();
     const failed = fails(ancillaries.add({ serviceId: 'svc_nope' }));
@@ -2300,6 +2692,187 @@ describe('ancillaries — changes are sent one at a time', () => {
     expect(t.emitted('ancillaries:changed')[0].payload.context).toEqual({
       itineraryId: 'itn_demo',
     });
+  });
+});
+
+// ── answers that were overtaken ──────────────────────────────────────────────────────────────────
+
+describe('ancillaries — answers that were overtaken', () => {
+  const oneWay = () => {
+    const itinerary = clone(itineraryFixture);
+    itinerary.offers[0].slices = [itinerary.offers[0].slices[0]];
+    return itinerary;
+  };
+
+  it('does not write an answer that arrives after the cart was cleared', async () => {
+    const g = gate();
+    const { ancillaries, t, state, setItinerary } = setup({
+      extra: [holdRequest('post', `${ITN}/ancillaries`, g)],
+    });
+    const pending = ancillaries.add({ serviceId: 'svc_carbon' });
+    await inFlight(t);
+    // itinerary.clear(): no current cart any more, `ancillaries` reset, itinerary:cleared
+    setItinerary(null);
+    t.store.reset('ancillaries');
+    t.events.emit('itinerary:cleared', {});
+    g.open();
+    // the caller hears what the server did to the old cart; nothing of it reaches the state
+    const answer = await pending;
+    expect(answer.id).toBe('itn_demo');
+    expect(answer.ancillaries).toHaveLength(1);
+    expect(state()).toEqual(INITIAL);
+    expect(t.store.get('itinerary.current')).toBeNull();
+    expect(ancillaries.selected()).toEqual([]);
+    expect(ancillaries.total()).toEqual({ amount: '0.00', currency: 'XXX' });
+    expect(ancillaries.validate()).toEqual({ valid: true, issues: [] });
+  });
+
+  it('shows nothing of a cart that is gone, whatever the slice still holds', async () => {
+    const { ancillaries, state, setItinerary } = setup();
+    await ancillaries.catalog();
+    await ancillaries.add({ serviceId: 'svc_carbon' });
+    // the cart disappears without the slice being reset (no event reached the module)
+    setItinerary(null);
+    expect(state().selected).toHaveLength(1);
+    expect(ancillaries.selected()).toEqual([]);
+    expect(ancillaries.extras.list()).toEqual([]);
+    expect(ancillaries.summary().items).toEqual([]);
+    expectIssue(await fails(ancillaries.add({ serviceId: 'svc_carbon' })), 'itinerary', 'required');
+  });
+
+  it('does not cache a catalogue or quotes that were asked for before the flights changed', async () => {
+    const g = gate();
+    const { ancillaries, t, state, setItinerary, paths } = setup({
+      extra: [
+        holdRequest('get', `${ITN}/ancillaries`, g),
+        holdRequest('get', `${ITN}/insurance`, g),
+      ],
+    });
+    const catalog = ancillaries.catalog();
+    const quotes = ancillaries.insurance.quotes();
+    await inFlight(t, 2);
+    // itinerary.removeOffer(): the return flights leave the cart while both loads are on their way
+    const next = oneWay();
+    setItinerary(next);
+    t.events.emit('itinerary:updated', { itinerary: next, reason: 'offers' });
+    g.open();
+    // the callers get what they asked for ...
+    expect((await catalog).seatMapsAvailable).toEqual(['seg_1', 'seg_2', 'seg_3']);
+    expect(await quotes).toHaveLength(2);
+    // ... but an answer about flights the cart no longer has is not kept
+    expect(state().catalog).toBeNull();
+    expect(state().insurance.quotes).toBeNull();
+    expect(ancillaries.extras.list()).toEqual([]);
+    expect(state().context).toEqual({ type: 'itinerary', id: 'itn_demo' });
+    const sent = paths().length;
+    const fresh = await ancillaries.catalog();
+    expect(paths()).toHaveLength(sent + 1);
+    expect(state().catalog).toBe(fresh);
+    expect(await ancillaries.catalog()).toBe(fresh);
+    expect(paths()).toHaveLength(sent + 1);
+  });
+
+  it('does not keep the seat map of a segment that left the cart meanwhile', async () => {
+    const g = gate();
+    const { ancillaries, t, state, setItinerary } = setup({
+      extra: [holdRequest('get', `${ITN}/seatmaps/seg_3`, g)],
+    });
+    await ancillaries.seats.map('seg_1');
+    const pending = ancillaries.seats.map('seg_3');
+    await inFlight(t);
+    const next = oneWay();
+    setItinerary(next);
+    t.events.emit('itinerary:updated', { itinerary: next, reason: 'offers' });
+    g.open();
+    expect((await pending).segmentId).toBe('seg_3');
+    expect(Object.keys(state().seatMapsBySegment)).toEqual(['seg_1']);
+    expectIssue(await fails(ancillaries.seats.map('seg_3')), 'segmentId', 'unknown_segment');
+  });
+
+  it('does not let a seat map that is older than the selection bring a released seat back', async () => {
+    const g = gate();
+    const drawn = gate();
+    const backend = { db: undefined, hold: false, answer: undefined };
+    const s = setup({
+      extra: [
+        // once armed: the backend answers at once, only the delivery waits for the gate
+        msw.get(`${BASE}${ITN}/seatmaps/seg_1`, async ({ request }) => {
+          if (!backend.hold) return undefined;
+          const answer = await getResponse(createHandlers({ db: backend.db }), request.clone());
+          backend.answer = await answer.clone().json();
+          drawn.open();
+          await g.held;
+          return answer;
+        }),
+      ],
+    });
+    backend.db = s.db;
+    const { ancillaries, state } = s;
+    await ancillaries.seats.map('seg_1');
+    await ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_2', seatNumber: '13A' });
+    await ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_3', seatNumber: '13B' });
+    backend.hold = true;
+    const late = ancillaries.seats.map('seg_1', { fresh: true });
+    await drawn.held;
+    // the map on its way shows 13A as held by pax_2 ...
+    expect(seatIn(backend.answer.data, '13A')).toMatchObject({
+      available: false,
+      selectedBy: 'pax_2',
+    });
+    // ... and meanwhile pax_2 gives the seat back
+    await ancillaries.seats.unselect({ segmentId: 'seg_1', passengerId: 'pax_2' });
+    expect(seatIn(state().seatMapsBySegment.seg_1, '13A').available).toBe(true);
+    g.open();
+    const map = await late;
+    expect(state().seatMapsBySegment.seg_1).toBe(map);
+    expect(seatIn(map, '13A').available).toBe(true);
+    expect(seatIn(map, '13A').selectedBy).toBeUndefined();
+    // what the cart still holds, and what others hold, is shown as the server said
+    expect(seatIn(map, '13B')).toMatchObject({ available: false, selectedBy: 'pax_3' });
+    expect(seatIn(map, '10C').available).toBe(false);
+    expect(ancillaries.seats.canSelect(seatIn(map, '13A'), 'pax_1', 'seg_1')).toEqual({ ok: true });
+  });
+
+  it('takes a seat map at its word while the selection did not move', async () => {
+    const { ancillaries, state, db } = setup();
+    await ancillaries.seats.map('seg_1');
+    // another tab of the same cart took a seat: only the server knows
+    db.collection('selections').set('itn_demo', [
+      selection('x1', 'seat', { passengerId: 'pax_2', segmentId: 'seg_1', detail: '14C' }),
+    ]);
+    const map = await ancillaries.seats.map('seg_1', { fresh: true });
+    expect(seatIn(map, '14C')).toMatchObject({ available: false, selectedBy: 'pax_2' });
+    expect(state().selected).toEqual([]);
+  });
+
+  it('announces no group it cannot tell apart when the slice has moved to another cart', async () => {
+    const g = gate();
+    const { ancillaries, t, state } = setup({
+      extra: [holdRequest('post', `${ITN}/ancillaries`, g)],
+    });
+    await ancillaries.seats.select({ segmentId: 'seg_1', passengerId: 'pax_2', seatNumber: '13A' });
+    await ancillaries.protections.add('prot_flex');
+    const pending = ancillaries.add({ serviceId: 'svc_carbon' });
+    await inFlight(t);
+    // a trip page takes the slice over while the change of the itinerary is still on its way
+    await ancillaries.catalog({ context: { bookingId: 'bkg_1' } });
+    g.open();
+    const itinerary = await pending;
+    expect(state().context).toEqual({ type: 'booking', id: 'bkg_1' });
+    expect(state().selected).toEqual([]);
+    // the itinerary itself took the answer, and it is what the read side shows
+    expect(t.store.get('itinerary.current')).toBe(itinerary);
+    expect(itinerary.ancillaries.map((a) => a.type)).toEqual([
+      'seat',
+      'protection',
+      'carbon_offset',
+    ]);
+    expect(ancillaries.selected()).toEqual(itinerary.ancillaries);
+    // one seat and one protection event from before; the add touched neither group
+    expect(t.emitted('ancillaries:changed')).toHaveLength(1);
+    expect(t.emitted('seats:changed')).toHaveLength(1);
+    expect(t.emitted('protections:changed')).toHaveLength(1);
+    expect(t.emitted('insurance:changed')).toEqual([]);
   });
 });
 
@@ -2456,8 +3029,8 @@ describe('ancillaries.destroy', () => {
     });
     cleanup.push(t);
     const count = () =>
-      ['itinerary:created', 'itinerary:updated', 'itinerary:cleared'].map((e) =>
-        t.events.listenerCount(e)
+      ['itinerary:created', 'itinerary:updated', 'itinerary:priceChanged', 'itinerary:cleared'].map(
+        (e) => t.events.listenerCount(e)
       );
     const baseline = count();
     const ancillaries = createAncillariesModule(t.ctx);

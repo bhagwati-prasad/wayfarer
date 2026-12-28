@@ -1,5 +1,7 @@
 // MSW handlers of the ancillaries backend: every route of the module answers with valid shapes, the
-// backend is stateful (also through a shared db) and the documented error scenarios are produced.
+// backend is stateful (also through a shared db), prices are exact decimals that are never counted
+// twice, and the documented error scenarios are produced. It must not reach a real backend or rely
+// on state another test left behind (every test installs its own handlers).
 import { describe, it, expect } from 'vitest';
 import { getResponse } from 'msw';
 import { server } from '../setup.js';
@@ -210,8 +212,12 @@ describe('mock/handlers/ancillaries — route table', () => {
   it('answers every ancillaries.* endpoint key of the table, for a cart and for a booking', async () => {
     use();
     const endpoints = createEndpoints();
-    const keys = Object.keys(endpoints.all()).filter((k) => k.startsWith('ancillaries.'));
-    expect(keys).toHaveLength(15);
+    // the keys of a cart before purchase (the table may or may not list the post-booking twins)
+    const keys = Object.keys(endpoints.all()).filter(
+      (k) => k.startsWith('ancillaries.') && !k.endsWith('ForBooking')
+    );
+    expect(keys).toHaveLength(14);
+    expect(endpoints.has('ancillaries.catalogForBooking')).toBe(true);
     const bodies = {
       'ancillaries.add': { serviceId: 'svc_carbon' },
       'ancillaries.seats.select': { segmentId: 'seg_1', passengerId: 'pax_1', seatNumber: '13A' },
@@ -548,6 +554,33 @@ describe('mock/handlers/ancillaries — seats', () => {
       ['pax_2', 'seg_2', '12A'],
       ['pax_1', 'seg_1', '13A'],
     ]);
+  });
+
+  it('frees a seat a fellow traveler held as soon as it is given back', async () => {
+    const db = createMockDb();
+    use({ db });
+    const seat = (passengerId, seatNumber) =>
+      call('POST', `${ITN}/seats`, { segmentId: 'seg_1', passengerId, seatNumber });
+    expect((await seat('pax_1', '13A')).status).toBe(201);
+    expectProblem(await seat('pax_2', '13A'), 409, 'SEAT_TAKEN');
+    // refused, but not lost: nobody outside the cart holds it
+    expect(db.collection('ancillaries.carts').get('itn_1').conflicts).toEqual({});
+    let map = (await call('GET', `${ITN}/seatmaps/seg_1`)).body.data;
+    expect(seatOf(map, '13A').seat).toMatchObject({ available: false, selectedBy: 'pax_1' });
+    // pax_1 moves on: the seat is free for pax_2
+    expect((await seat('pax_1', '13B')).status).toBe(201);
+    map = (await call('GET', `${ITN}/seatmaps/seg_1`)).body.data;
+    expect(seatOf(map, '13A').seat.available).toBe(true);
+    expect(seatOf(map, '13A').seat.selectedBy).toBeUndefined();
+    const taken = await seat('pax_2', '13A');
+    expect(taken.status).toBe(201);
+    expect(taken.body.data.ancillaries.map((s) => [s.passengerId, s.detail])).toEqual([
+      ['pax_1', '13B'],
+      ['pax_2', '13A'],
+    ]);
+    // a seat somebody outside the cart took (10C in the fixture) stays lost
+    expectProblem(await seat('pax_2', '10C'), 409, 'SEAT_TAKEN');
+    expect(db.collection('ancillaries.carts').get('itn_1').conflicts).toEqual({ seg_1: ['10C'] });
   });
 
   it('validates a seat request (422 with errors[])', async () => {
@@ -1018,6 +1051,54 @@ describe('mock/handlers/ancillaries — carts, state and scenarios', () => {
     expectProblem(await call('POST', '/v1/bookings/bkg_missing/seats/auto', {}), 404, 'NOT_FOUND');
   });
 
+  it('reads a booked or abandoned cart of the shared db but answers 409 to a change', async () => {
+    const db = createMockDb();
+    for (const status of ['booked', 'abandoned']) {
+      db.collection('itineraries').set(`itn_${status}`, {
+        ...clone(itineraryFixture),
+        id: `itn_${status}`,
+        status,
+      });
+    }
+    db.collection('bookings').set('bkg_done', {
+      id: 'bkg_done',
+      status: 'confirmed',
+      itinerary: { ...clone(itineraryFixture), id: 'itn_booked', status: 'booked' },
+    });
+    use({ db });
+    for (const status of ['booked', 'abandoned']) {
+      const base = `/v1/itineraries/itn_${status}`;
+      for (const path of ['/ancillaries', '/seatmaps/seg_1', '/insurance']) {
+        expect((await call('GET', `${base}${path}`)).status).toBe(200);
+      }
+      const changes = [
+        ['POST', '/ancillaries', { serviceId: 'svc_carbon' }],
+        ['DELETE', '/ancillaries'],
+        ['DELETE', '/ancillaries/sel_1'],
+        ['POST', '/seats', { segmentId: 'seg_1', passengerId: 'pax_2', seatNumber: '13A' }],
+        ['DELETE', '/seats?segmentId=seg_1&passengerId=pax_2'],
+        ['POST', '/seats/auto', {}],
+        ['POST', '/insurance', { quoteId: 'ins_basic' }],
+        ['DELETE', '/insurance'],
+        ['POST', '/insurance/decline'],
+        ['POST', '/protections', { id: 'prot_flex' }],
+        ['DELETE', '/protections?id=prot_flex'],
+      ];
+      for (const [method, path, body] of changes) {
+        const res = await call(method, `${base}${path}`, body);
+        expectProblem(res, 409, 'CONFLICT');
+        expect(res.body).toMatchObject({ itineraryId: `itn_${status}`, itineraryStatus: status });
+      }
+      expect(db.collection('selections').get(`itn_${status}`)).toBeUndefined();
+    }
+    // the booking made from the cart takes what is bought after purchase
+    const after = await call('POST', '/v1/bookings/bkg_done/ancillaries', {
+      serviceId: 'svc_carbon',
+    });
+    expect(after.status).toBe(201);
+    expect(after.body.data.ancillaries).toHaveLength(1);
+  });
+
   it('keeps carts apart: itineraries from each other and from bookings', async () => {
     use();
     await call('POST', `${ITN}/ancillaries`, { serviceId: 'svc_carbon' });
@@ -1152,6 +1233,67 @@ describe('mock/handlers/ancillaries — carts, state and scenarios', () => {
       410,
       'ITINERARY_EXPIRED'
     );
+  });
+
+  it('drops the selections of flights and travelers the cart no longer has', async () => {
+    const db = createMockDb();
+    const itinerary = { ...clone(itineraryFixture), id: 'itn_live' };
+    db.collection('itineraries').set('itn_live', itinerary);
+    use({ db });
+    const post = (path, body) => call('POST', `/v1/itineraries/itn_live${path}`, body);
+    await post('/seats', { segmentId: 'seg_1', passengerId: 'pax_2', seatNumber: '13A' });
+    await post('/seats', { segmentId: 'seg_3', passengerId: 'pax_3', seatNumber: '13B' });
+    await post('/ancillaries', { serviceId: 'bag_15', passengerId: 'pax_3', sliceId: 'slc_1' });
+    await post('/ancillaries', { serviceId: 'bag_15', passengerId: 'pax_1', sliceId: 'slc_2' });
+    const all = await post('/ancillaries', { serviceId: 'svc_carbon' });
+    expect(all.body.data.ancillaries).toHaveLength(5);
+    expect(all.body.data.price.ancillaries).toEqual({ amount: '2550.00', currency: 'INR' });
+
+    // the itinerary routes took the return flights and the child off the cart
+    const changed = clone(itinerary);
+    changed.offers[0].slices = [changed.offers[0].slices[0]];
+    changed.slots = changed.slots.filter((slot) => slot.id !== 'pax_3');
+    changed.travelers = changed.travelers.filter((traveler) => traveler.slotId !== 'pax_3');
+    db.collection('itineraries').set('itn_live', changed);
+
+    // a read already answers the cart as it flies now
+    const map = (await call('GET', '/v1/itineraries/itn_live/seatmaps/seg_1')).body.data;
+    expect(seatOf(map, '13A').seat.selectedBy).toBe('pax_2');
+    const left = await call('DELETE', '/v1/itineraries/itn_live/ancillaries?type=meal');
+    expect(left.body.data.ancillaries.map((s) => [s.type, s.passengerId])).toEqual([
+      ['seat', 'pax_2'],
+      ['carbon_offset', undefined],
+    ]);
+    expect(left.body.data.price.ancillaries).toEqual({ amount: '150.00', currency: 'INR' });
+    expect(db.collection('selections').get('itn_live')).toEqual(left.body.data.ancillaries);
+    expectProblem(await call('GET', '/v1/itineraries/itn_live/seatmaps/seg_3'), 404, 'NOT_FOUND');
+  });
+
+  it('never counts ancillaries twice when the stored cart already prices them', async () => {
+    const db = createMockDb();
+    // an itinerary record whose total already includes 150.00 of ancillaries (carbon offset)
+    const itinerary = clone(itineraryFixture);
+    itinerary.id = 'itn_priced';
+    itinerary.price = {
+      ...itinerary.price,
+      total: { amount: '31550.00', currency: 'INR' },
+      ancillaries: { amount: '150.00', currency: 'INR' },
+    };
+    db.collection('itineraries').set('itn_priced', itinerary);
+    use({ db });
+    const added = await call('POST', '/v1/itineraries/itn_priced/ancillaries', {
+      serviceId: 'svc_carbon',
+    });
+    expect(added.body.data.price.ancillaries).toEqual({ amount: '150.00', currency: 'INR' });
+    expect(added.body.data.price.total).toEqual({ amount: '31550.00', currency: 'INR' });
+    const more = await call('POST', '/v1/itineraries/itn_priced/protections', { id: 'prot_flex' });
+    expect(more.body.data.price.ancillaries).toEqual({ amount: '749.00', currency: 'INR' });
+    expect(more.body.data.price.total).toEqual({ amount: '32149.00', currency: 'INR' });
+    const cleared = await call('DELETE', '/v1/itineraries/itn_priced/ancillaries');
+    expect(cleared.body.data.price.ancillaries).toEqual({ amount: '0.00', currency: 'INR' });
+    expect(cleared.body.data.price.total).toEqual(itineraryFixture.price.total);
+    // the record of the itinerary file is read, never written
+    expect(db.collection('itineraries').get('itn_priced')).toEqual(itinerary);
   });
 
   it('serves custom fixtures: catalogue, seat map, quotes and demo cart', async () => {

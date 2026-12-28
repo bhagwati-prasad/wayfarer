@@ -8,9 +8,13 @@
  * on a booking after purchase (`/v1/bookings/{id}/…`). The `ancillaries` slice holds the data of ONE
  * cart at a time (`context` names it); the server re‑prices the cart on every change and its answer is
  * the source of truth for `selected` and `itinerary.current.price`. Changes are sent one at a time, in
- * call order. It must not import a sibling module, keep module‑level mutable state, start timers,
- * touch the DOM / storage, log through `console`, inspect raw status codes or throw anything but the
- * classes of `src/errors/index.js`; it never decides prices itself and never persists anything.
+ * call order, and never repeated by the module; an answer that was overtaken — the cart was replaced
+ * or cleared, its flights or travelers changed, the selection moved on while a seat map was on its
+ * way, the module was destroyed — is not written to the state. It must not import a sibling module,
+ * keep module‑level mutable state, start timers, touch the DOM / storage, log through `console`,
+ * inspect raw status codes or throw anything but the classes of `src/errors/index.js`; it never
+ * decides prices itself, never persists anything and never copies traveler data (names, dates of
+ * birth, documents) into its slice, an event or a log line.
  */
 
 import {
@@ -232,10 +236,24 @@ const PURE = Object.freeze([
   'bundles.list',
 ]);
 
+/**
+ * Events of the itinerary module after which the cart may hold other selections, flights or
+ * travelers (`setPassengers` and `reprice` announce a moved price instead of `itinerary:updated`).
+ */
+const ITINERARY_EVENTS = Object.freeze([
+  'itinerary:created',
+  'itinerary:updated',
+  'itinerary:priceChanged',
+  'itinerary:cleared',
+]);
+/** Itinerary statuses after which the cart takes no more changes (the itinerary module's rule). */
+const CLOSED_STATUSES = new Set(['booked', 'abandoned']);
 /** Kinds with a dedicated group; everything else in the catalogue is an "extra". */
 const NON_EXTRA_TYPES = new Set(['seat', 'baggage', 'meal', 'insurance', 'protection', 'bundle']);
 /** Wire pattern of a seat number (BACKEND-MAPPING §2.6: `chargeableSeat.number`). */
 const SEAT_NUMBER_RE = /^[1-9][0-9]{0,2}[A-Z]?$/;
+/** A seat number inside a selection's free‑text detail (`'Seat 12 A'`, `'12A (window)'`). */
+const SEAT_IN_TEXT_RE = /(?:^|[^0-9A-Z])0*([1-9][0-9]{0,2})\s?([A-Z])(?![0-9A-Z])/;
 /** Seat characteristic codes that mark an emergency‑exit seat. */
 const EXIT_CODES = new Set(['E', 'EXIT', 'EXIT_ROW']);
 /** Minimum age to sit in an emergency‑exit row. */
@@ -353,6 +371,27 @@ function totalOf(selections) {
   return total;
 }
 
+/**
+ * The calendar date of a timestamp as it is written: the local date at the airport, never moved
+ * into another time zone.
+ * @param {unknown} value  ISO‑8601 timestamp (`2027-03-10T06:45:00+05:30`) or date
+ * @returns {string} `YYYY-MM-DD`, `''` when there is none
+ */
+function localDateOf(value) {
+  const text = str(value);
+  return text && /^\d{4}-\d{2}-\d{2}(?!\d)/.test(text) ? text.slice(0, 10) : '';
+}
+
+/** @param {unknown} passengers @returns {string} the passenger counts of a cart, in a stable order */
+function paxCountsOf(passengers) {
+  if (!isPlainObject(passengers)) return '';
+  return Object.keys(passengers)
+    .filter((key) => typeof passengers[key] === 'number')
+    .sort()
+    .map((key) => `${key}:${passengers[key]}`)
+    .join(',');
+}
+
 /** @param {AncillaryCatalog|null} catalog @param {string|undefined} id @returns {Service|undefined} */
 function serviceOf(catalog, id) {
   if (!catalog || !id) return undefined;
@@ -404,6 +443,23 @@ function seatNumberOf(value) {
   return SEAT_NUMBER_RE.test(number) ? number : undefined;
 }
 
+/**
+ * The seat a seat selection holds, read from its `detail` the way the pricing adapter reads it
+ * (`toAdditionalServices`): the wire spelling as it is, else a seat number found in free text
+ * (`'Seat 12 A'`, `'012a'` → `'12A'`).
+ * @param {{ detail?: unknown }|null|undefined} selection
+ * @returns {string|undefined}
+ */
+function seatOfSelection(selection) {
+  const text = str(selection && selection.detail);
+  if (!text) return undefined;
+  const upper = text.toUpperCase();
+  const compact = upper.replace(/\s+/g, '').replace(/^0+(?=[1-9])/, '');
+  if (SEAT_NUMBER_RE.test(compact)) return compact;
+  const found = SEAT_IN_TEXT_RE.exec(upper);
+  return found ? `${found[1]}${found[2]}` : undefined;
+}
+
 /** @param {Seat} seat @param {SeatRow|undefined} row @returns {boolean} */
 function isExitSeat(seat, row) {
   if (row && row.exitRow === true) return true;
@@ -419,10 +475,73 @@ function heldSeats(selections) {
   const held = new Map();
   for (const selection of selections) {
     if (selection.type !== 'seat' || !selection.segmentId) continue;
-    const number = seatNumberOf(selection.detail);
+    const number = seatOfSelection(selection);
     if (number) held.set(`${selection.segmentId}|${number}`, selection.passengerId);
   }
   return held;
+}
+
+/**
+ * The seats a seat map shows as held by this cart (`selectedBy` names one of its travelers), as seat
+ * selections — what `reconcileSeatMaps` takes as the selection the map was drawn from.
+ * @param {SeatMap} map
+ * @param {(passengerId: string) => boolean} isMine
+ * @returns {SelectedAncillary[]}
+ */
+function seatsHeldIn(map, isMine) {
+  /** @type {SelectedAncillary[]} */
+  const out = [];
+  for (const cabin of list(map.cabins)) {
+    for (const row of list(cabin && cabin.rows)) {
+      for (const seat of list(row && row.seats)) {
+        const holder = str(seat && seat.selectedBy);
+        if (!holder || !isMine(holder)) continue;
+        out.push(
+          /** @type {SelectedAncillary} */ ({
+            id: '',
+            serviceId: '',
+            type: 'seat',
+            segmentId: map.segmentId,
+            passengerId: holder,
+            quantity: 1,
+            detail: seat.number,
+          })
+        );
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * `map` with one seat shown as taken (the server refused it). The seat a traveler of the cart holds
+ * and a seat that is already unavailable are left alone; untouched rows keep their reference.
+ * @param {SeatMap} map @param {string} number
+ * @returns {SeatMap}
+ */
+function withSeatTaken(map, number) {
+  const found = findSeat(map, number);
+  if (!found || found.seat.available === false || found.seat.selectedBy !== undefined) return map;
+  return {
+    ...map,
+    cabins: map.cabins.map((cabin) =>
+      list(cabin.rows).includes(found.row)
+        ? {
+            ...cabin,
+            rows: cabin.rows.map((row) =>
+              row === found.row
+                ? {
+                    ...row,
+                    seats: row.seats.map((seat) =>
+                      seat === found.seat ? { ...seat, available: false } : seat
+                    ),
+                  }
+                : row
+            ),
+          }
+        : cabin
+    ),
+  };
 }
 
 /**
@@ -490,6 +609,9 @@ function reconcileSeatMaps(maps, selections, previous = []) {
  * @property {Map<string, PassengerInfo>} passengers
  * @property {Set<string>} withInfant  Ids of the travelers a lap infant travels with.
  * @property {number} childMax
+ * @property {string} firstDate  Local date of the first departure (`''` when unknown).
+ * @property {string} shape  What a catalogue, quotes and seat maps depend on: the segments, the
+ *   slices and the passenger mix (ids and fare types only, nothing about who travels).
  */
 
 /**
@@ -513,6 +635,8 @@ function describeCart(itinerary) {
     passengers: new Map(),
     withInfant: new Set(),
     childMax: DEFAULT_CHILD_MAX,
+    firstDate: '',
+    shape: '',
   };
   if (!isPlainObject(itinerary)) return info;
   for (const offer of list(itinerary.offers)) {
@@ -525,10 +649,20 @@ function describeCart(itinerary) {
             segment: /** @type {Segment} */ (/** @type {unknown} */ (segment)),
             sliceId: slice.id,
           });
+          const date = localDateOf(segment.departureAt);
+          if (date && (!info.firstDate || date < info.firstDate)) info.firstDate = date;
         }
       }
     }
   }
+  const mix = list(itinerary.slots)
+    .map((slot) => (isPlainObject(slot) && str(slot.type)) || '')
+    .sort();
+  info.shape = [
+    [...info.segments.keys()].join(','),
+    [...info.slices.keys()].join(','),
+    mix.length > 0 ? mix.join(',') : paxCountsOf(itinerary.passengers),
+  ].join('|');
   const travelers = list(itinerary.travelers).filter(isPlainObject);
   const taken = new Set();
   for (const slot of list(itinerary.slots)) {
@@ -572,13 +706,25 @@ function describeCart(itinerary) {
   return info;
 }
 
+/**
+ * The seat maps of the segments that are on the cart (all of them while the cart names none).
+ * @param {Record<string, SeatMap>} maps @param {CartInfo} info
+ * @returns {Record<string, SeatMap>} `maps` itself when nothing left
+ */
+function mapsOnCart(maps, info) {
+  if (info.segments.size === 0 || Object.keys(maps).every((key) => info.segments.has(key))) {
+    return maps;
+  }
+  return Object.fromEntries(Object.entries(maps).filter(([key]) => info.segments.has(key)));
+}
+
 // ── factory ──────────────────────────────────────────────────────────────────────────────────────
 
 /**
  * Create the ancillaries module: registers the `ancillaries` slice, adds the post‑booking endpoint
  * keys that are missing from the table and returns the access‑guarded API (the pure read helpers
  * stay unguarded so they remain synchronous). Effects: state `ancillaries` (initial) · listeners on
- * `itinerary:created|updated|cleared` (removed by `destroy()`).
+ * `itinerary:created|updated|priceChanged|cleared` (removed by `destroy()`).
  * @param {ModuleContext} ctx
  * @returns {AncillariesApi & { destroy: () => void }}
  */
@@ -591,6 +737,13 @@ export function createAncillariesModule(ctx) {
   let destroyed = false;
   /** Tail of the change queue: the next change starts when this settles. @type {Promise<unknown>} */
   let tail = Promise.resolve();
+  /**
+   * The itinerary as the module last saw it: its id and `CartInfo.shape`. The cached catalogue and
+   * quotes were loaded for that shape. @type {{ id: string, shape: string }|null}
+   */
+  let seen = null;
+  /** Moves whenever `seen` does: a catalogue or quotes asked for before are no longer cached. */
+  let epoch = 0;
   /** @type {Array<() => void>} */
   const offs = [];
 
@@ -675,16 +828,53 @@ export function createAncillariesModule(ctx) {
   }
 
   /**
-   * Whether the slice describes `cart`. An untagged slice (fresh, or reset by the itinerary module)
-   * belongs to the current itinerary and to no other cart.
+   * Whether the slice describes `cart`. An itinerary must still be the current one (an answer for
+   * a cart that was replaced or cleared meanwhile belongs nowhere); an untagged slice (fresh, or
+   * reset by the itinerary module) belongs to the current itinerary and to no other cart.
    * @param {AncillariesState} state @param {CartRef} cart
    * @returns {boolean}
    */
   function owns(state, cart) {
-    if (state.context) return state.context.type === cart.type && state.context.id === cart.id;
-    if (cart.type !== 'itinerary') return false;
-    const current = itineraryNow();
-    return !current || current.id === cart.id;
+    if (cart.type === 'itinerary') {
+      const current = itineraryNow();
+      if (!current || current.id !== cart.id) return false;
+      if (!state.context) return true;
+    }
+    return (
+      state.context !== null && state.context.type === cart.type && state.context.id === cart.id
+    );
+  }
+
+  /**
+   * Note the itinerary as it is now. `true` when its flights or its passenger mix are not the ones
+   * the module saw before: what was loaded for the cart (catalogue, quotes, seat maps of segments
+   * that left) is stale then. Whenever the note changes, loads that are still on their way are not
+   * cached (`epoch`).
+   * @param {string} id @param {CartInfo} info
+   * @returns {boolean}
+   */
+  function shapeMoved(id, info) {
+    const moved = seen !== null && seen.id === id && seen.shape !== info.shape;
+    if (seen === null || seen.id !== id || moved) {
+      if (seen !== null) epoch += 1;
+      seen = { id, shape: info.shape };
+    }
+    return moved;
+  }
+
+  /**
+   * `state` without what was loaded for another shape of the cart: the catalogue, the insurance
+   * quotes and the seat maps of segments that are no longer on it.
+   * @param {AncillariesState} state @param {CartInfo} info
+   * @returns {AncillariesState}
+   */
+  function withoutStale(state, info) {
+    const maps = mapsOnCart(state.seatMapsBySegment, info);
+    const insurance =
+      state.insurance.quotes === null ? state.insurance : { ...state.insurance, quotes: null };
+    const clean =
+      state.catalog === null && insurance === state.insurance && maps === state.seatMapsBySegment;
+    return clean ? state : { ...state, catalog: null, insurance, seatMapsBySegment: maps };
   }
 
   /**
@@ -738,23 +928,32 @@ export function createAncillariesModule(ctx) {
   /**
    * Make the slice describe `cart`: an untagged slice (fresh, or reset by the itinerary module) is
    * adopted as it is, the data of another cart is dropped. An itinerary's selections are seeded from
-   * the itinerary itself. Effects: state `ancillaries` (only when the cart changes).
+   * the itinerary itself, and what was loaded for other flights or another passenger mix of it is
+   * dropped (`withoutStale`). Effects: state `ancillaries` (only when the cart, its flights or its
+   * passenger mix changed).
    * @param {CartRef} cart
    * @returns {AncillariesState}
    */
   function adopt(cart) {
     const state = slice();
-    if (state.context && owns(state, cart)) return state;
-    const base = !state.context && cart.type === 'itinerary' ? state : INITIAL;
-    let selected = base.selected;
-    if (cart.type === 'itinerary' && selected.length === 0) {
-      const current = itineraryNow();
-      if (current && current.id === cart.id) {
-        selected = list(current.ancillaries).filter(isSelection);
+    if (!state.context || !owns(state, cart)) {
+      const base = !state.context && cart.type === 'itinerary' ? state : INITIAL;
+      let selected = base.selected;
+      if (cart.type === 'itinerary' && selected.length === 0) {
+        const current = itineraryNow();
+        if (current && current.id === cart.id) {
+          selected = list(current.ancillaries).filter(isSelection);
+        }
+      }
+      const next = derive({ ...base, context: { type: cart.type, id: cart.id }, selected }, base);
+      ctx.store.set(SLICE, () => next, { action: 'ancillaries/context' });
+    }
+    if (cart.type === 'itinerary') {
+      const info = describeCart(itineraryNow());
+      if (shapeMoved(cart.id, info)) {
+        commit(cart, (current) => withoutStale(current, info), 'sync');
       }
     }
-    const next = derive({ ...base, context: { type: cart.type, id: cart.id }, selected }, base);
-    ctx.store.set(SLICE, () => next, { action: 'ancillaries/context' });
     return slice();
   }
 
@@ -787,10 +986,12 @@ export function createAncillariesModule(ctx) {
   function viewOf(bookingId) {
     const state = slice();
     if (bookingId) return owns(state, { type: 'booking', id: bookingId }) ? state : INITIAL;
-    if (state.context && state.context.type === 'booking') return seeded(INITIAL);
+    if (!state.context) return seeded(state);
+    // the slice of a booking, or of an itinerary that is no longer the current one, is not this view
     const current = itineraryNow();
-    if (state.context && current && state.context.id !== current.id) return seeded(INITIAL);
-    return state.context ? state : seeded(state);
+    const mine =
+      state.context.type === 'itinerary' && current !== null && current.id === state.context.id;
+    return mine ? state : seeded(INITIAL);
   }
 
   /** @param {AncillariesState} state @returns {AncillariesState} `state` with the itinerary's selections */
@@ -822,21 +1023,33 @@ export function createAncillariesModule(ctx) {
   }
 
   /**
-   * The cart a network function works on.
+   * The cart a network function works on. An itinerary must exist and not have expired; to be
+   * changed (`change`) it must also not be booked or abandoned — what is bought after that goes
+   * through the booking (`withContext({ bookingId })`). Checked before any request.
    * @param {string|undefined} bookingId
+   * @param {boolean} [change]  the function alters the cart
    * @returns {CartRef}
+   * @throws {ValidationError} without an itinerary, or to change one that is booked / abandoned
+   * @throws {ItineraryExpiredError} for an expired itinerary
    */
-  function requireCart(bookingId) {
+  function requireCart(bookingId, change = false) {
     if (bookingId) return { type: 'booking', id: bookingId };
     const current = itineraryNow();
     const id = current ? str(current.id) : undefined;
-    if (!id) {
+    if (!current || !id) {
       throw invalid('There is no active itinerary', [
         issue('itinerary', 'required', 'Create an itinerary before choosing ancillaries'),
       ]);
     }
-    if (current && current.status === 'expired') {
+    if (current.status === 'expired') {
       throw new ItineraryExpiredError('The itinerary has expired', { itineraryId: id });
+    }
+    if (change && CLOSED_STATUSES.has(current.status)) {
+      throw invalid(`The itinerary is ${current.status}`, [
+        issue('itinerary', 'not_active', `The itinerary is ${current.status}`, {
+          status: current.status,
+        }),
+      ]);
     }
     return { type: 'itinerary', id };
   }
@@ -916,7 +1129,7 @@ export function createAncillariesModule(ctx) {
     const data = res ? res.data : undefined;
     if (!isPlainObject(data) || !Array.isArray(data.ancillaries)) throw malformed('itinerary');
     const after = data.ancillaries.filter(isSelection);
-    const before = owns(slice(), cart) ? slice().selected : [];
+    const before = selectionOf(cart, after);
     /** @type {Itinerary} */
     let itinerary = /** @type {Itinerary} */ (/** @type {unknown} */ (data));
     ctx.store.batch(() => {
@@ -955,18 +1168,35 @@ export function createAncillariesModule(ctx) {
   }
 
   /**
+   * What `cart` holds as far as the module knows: the slice when it describes the cart, else the
+   * itinerary's own record of it. A cart nothing is known about (a booking the slice has left, an
+   * itinerary that was replaced) reads as `fallback`.
+   * @param {CartRef} cart
+   * @param {SelectedAncillary[]} [fallback]
+   * @returns {SelectedAncillary[]}
+   */
+  function selectionOf(cart, fallback = []) {
+    const state = slice();
+    if (owns(state, cart)) return state.selected;
+    if (cart.type !== 'itinerary') return fallback;
+    const current = itineraryNow();
+    return current && current.id === cart.id
+      ? list(current.ancillaries).filter(isSelection)
+      : fallback;
+  }
+
+  /**
    * The cart as it stands, for a change that turned out to need no request.
    * @param {CartRef} cart
    * @returns {Itinerary}
    */
   function currentCart(cart) {
-    const selected = slice().selected;
     const known = cart.type === 'booking' ? bookingItinerary(cart.id) : itineraryNow();
     if (known && cart.type === 'itinerary') return /** @type {Itinerary} */ (known);
     return /** @type {Itinerary} */ (
       /** @type {unknown} */ ({
         ...(known || { id: cart.id, status: cart.type === 'booking' ? 'booked' : 'active' }),
-        ancillaries: selected,
+        ancillaries: selectionOf(cart),
       })
     );
   }
@@ -977,8 +1207,19 @@ export function createAncillariesModule(ctx) {
   }
 
   /**
+   * What every event of the module says about the cart it is about: whose it is, the whole selection
+   * after the change and what that costs — so a listener can mirror the cart from any of them.
+   * @param {CartRef} cart @param {SelectedAncillary[]} selected
+   * @returns {{ context: ReturnType<typeof contextOf>, selected: SelectedAncillary[], total: Money|null }}
+   */
+  function cartFacts(cart, selected) {
+    return { context: contextOf(cart), selected, total: totalOf(selected) };
+  }
+
+  /**
    * Announce a change made through the generic functions: `ancillaries:changed` always, plus the
-   * event of every dedicated group whose selections changed with it.
+   * event of every dedicated group whose selections changed with it (compared with what the module
+   * knew of the cart before; a group is never claimed to have changed on a guess).
    * @param {CartRef} cart
    * @param {string} action
    * @param {{ before: SelectedAncillary[], after: SelectedAncillary[] }} change
@@ -986,14 +1227,8 @@ export function createAncillariesModule(ctx) {
    */
   function announce(cart, action, change, extra = {}) {
     const state = owns(slice(), cart) ? slice() : derive({ ...INITIAL, selected: change.after });
-    const context = contextOf(cart);
-    ctx.events.emit('ancillaries:changed', {
-      action,
-      context,
-      selected: change.after,
-      total: totalOf(change.after),
-      ...extra,
-    });
+    const facts = cartFacts(cart, change.after);
+    ctx.events.emit('ancillaries:changed', { action, ...facts, ...extra });
     const differs = (/** @type {string} */ type) =>
       !deepEqual(
         change.before.filter((s) => s.type === type),
@@ -1002,20 +1237,24 @@ export function createAncillariesModule(ctx) {
     if (differs('seat')) {
       ctx.events.emit('seats:changed', {
         action,
-        context,
+        ...facts,
         selection: change.after.filter((s) => s.type === 'seat'),
       });
     }
     if (differs('insurance')) {
       ctx.events.emit('insurance:changed', {
         action,
-        context,
+        ...facts,
         decision: state.insurance.decision,
         quoteId: state.insurance.quoteId,
       });
     }
     if (differs('protection')) {
-      ctx.events.emit('protections:changed', { action, context, protections: state.protections });
+      ctx.events.emit('protections:changed', {
+        action,
+        ...facts,
+        protections: state.protections,
+      });
     }
   }
 
@@ -1106,6 +1345,8 @@ export function createAncillariesModule(ctx) {
   }
 
   /**
+   * The travel date the age rules of a seat are checked on: the local departure date of the segment
+   * (as the airport's clock shows it, never converted), else of the cart's first flight, else today.
    * @param {unknown} segment  a `Segment` or a segment id
    * @param {CartInfo} info
    * @returns {{ id?: string, date?: string }}
@@ -1113,10 +1354,10 @@ export function createAncillariesModule(ctx) {
   function segmentFacts(segment, info) {
     const id = isPlainObject(segment) ? str(segment.id) : str(segment);
     const known = id ? info.segments.get(id) : undefined;
-    const departure =
-      (isPlainObject(segment) && str(segment.departureAt)) ||
-      (known && str(known.segment.departureAt));
-    const date = departure && /^\d{4}-\d{2}-\d{2}/.test(departure) ? departure.slice(0, 10) : '';
+    const date =
+      (isPlainObject(segment) && localDateOf(segment.departureAt)) ||
+      (known && localDateOf(known.segment.departureAt)) ||
+      info.firstDate;
     return { id, date: date || new Date(ctx.now()).toISOString().slice(0, 10) };
   }
 
@@ -1130,7 +1371,8 @@ export function createAncillariesModule(ctx) {
   function build(boundBookingId) {
     /**
      * Everything purchasable for the cart: services (bags, meals, extras), the segments with a seat
-     * map, insurance quotes, protection products and bundles. Cached per cart; `fresh` reloads.
+     * map, insurance quotes, protection products and bundles. Cached per cart, for its flights and
+     * its passenger mix (a change of either drops it); `fresh` reloads.
      * `context: { bookingId }` reads the catalogue of a booking (as `withContext(context).catalog`).
      * Effects: net `GET /itineraries/{id}/ancillaries` | `GET /bookings/{id}/ancillaries` · state
      * `ancillaries.catalog` (and `ancillaries.insurance.quotes` when the catalogue carries quotes).
@@ -1146,8 +1388,12 @@ export function createAncillariesModule(ctx) {
       const cart = requireCart(bookingId);
       const state = adopt(cart);
       if (o.fresh !== true && state.catalog) return state.catalog;
+      const asked = epoch;
       const res = await answered(ctx.http.get(pathOf(cart, 'catalog'), req(opts)));
       const loaded = asCatalog(res.data);
+      // the flights or the travelers of the cart changed meanwhile: an answer about the cart as
+      // it was is handed to the caller, never cached
+      if (cart.type === 'itinerary' && asked !== epoch) return loaded;
       commit(
         cart,
         (current) => {
@@ -1478,7 +1724,7 @@ export function createAncillariesModule(ctx) {
     function change(action, opts, prepare) {
       return enqueue(async () => {
         assertAlive();
-        const cart = requireCart(boundBookingId);
+        const cart = requireCart(boundBookingId, true);
         const state = adopt(cart);
         const plan = prepare(cart, state, infoOf(boundBookingId));
         if (!plan) return currentCart(cart);
@@ -1527,17 +1773,30 @@ export function createAncillariesModule(ctx) {
      * @returns {Promise<SeatMap>}
      */
     async function loadSeatMap(cart, segmentId, opts) {
+      const asked = owns(slice(), cart) ? slice().selected : null;
       const res = await answered(ctx.http.get(pathOf(cart, 'seats.map', { segmentId }), req(opts)));
       const loaded = asSeatMap(res.data, segmentId);
+      const info = infoOf(boundBookingId);
+      // the segment left the cart while its map was on the way: nothing to keep
+      if (info.segments.size > 0 && !info.segments.has(segmentId)) return loaded;
       commit(
         cart,
-        (state) => ({
-          ...state,
-          seatMapsBySegment: reconcileSeatMaps(
-            { ...state.seatMapsBySegment, [segmentId]: loaded },
-            state.selected
-          ),
-        }),
+        (state) => {
+          // A selection that changed meanwhile is newer than this map: a seat the map still shows
+          // as held by a traveler of the cart, and that the cart gave back since, is released.
+          const drawnFrom =
+            asked !== null && state.selected !== asked
+              ? seatsHeldIn(loaded, (id) => info.passengers.size === 0 || info.passengers.has(id))
+              : [];
+          return {
+            ...state,
+            seatMapsBySegment: reconcileSeatMaps(
+              { ...state.seatMapsBySegment, [segmentId]: loaded },
+              state.selected,
+              drawnFrom
+            ),
+          };
+        },
         'seats/map'
       );
       const stored = owns(slice(), cart) ? own(slice().seatMapsBySegment, segmentId) : undefined;
@@ -1581,16 +1840,17 @@ export function createAncillariesModule(ctx) {
     }
 
     /**
-     * Shared pipeline of the seat changes (see `change`): emits `seats:changed` only.
+     * Shared pipeline of the seat changes (see `change`): emits `seats:changed` only. The request is
+     * sent once; a refused seat is never asked for again by the module.
      * @param {string} action
-     * @param {(cart: CartRef, state: AncillariesState, info: CartInfo) => { send: () => Promise<any>, extra: Record<string, unknown>, segmentId?: string }} prepare
+     * @param {(cart: CartRef, state: AncillariesState, info: CartInfo) => { send: () => Promise<any>, extra: Record<string, unknown>, segmentId?: string, seatNumber?: string }} prepare
      * @param {RequestOpts} [opts]
      * @returns {Promise<Itinerary>}
      */
     function seatChange(action, prepare, opts) {
       return enqueue(async () => {
         assertAlive();
-        const cart = requireCart(boundBookingId);
+        const cart = requireCart(boundBookingId, true);
         const state = adopt(cart);
         const plan = prepare(cart, state, infoOf(boundBookingId));
         let res;
@@ -1599,17 +1859,35 @@ export function createAncillariesModule(ctx) {
         } catch (e) {
           // The seat went to someone else: show the map as it is now, then fail as the server did.
           const code = isSdkError(e) ? e.code : undefined;
-          if (plan.segmentId && (code === 'SEAT_TAKEN' || code === 'SERVICE_UNAVAILABLE')) {
+          const { segmentId, seatNumber } = plan;
+          if (segmentId && (code === 'SEAT_TAKEN' || code === 'SERVICE_UNAVAILABLE')) {
             try {
               await loadSeatMap(
                 cart,
-                plan.segmentId,
+                segmentId,
                 isPlainObject(opts) && opts.signal ? { signal: opts.signal } : undefined
               );
             } catch (refreshError) {
               ctx.logger?.warn?.('ancillaries: seat map refresh after a conflict failed', {
                 error: refreshError,
               });
+              // no fresh map: the one in the state must at least stop offering the refused seat
+              if (seatNumber && !destroyed) {
+                commit(
+                  cart,
+                  (current) => {
+                    const map = own(current.seatMapsBySegment, segmentId);
+                    const marked = map ? withSeatTaken(map, seatNumber) : map;
+                    return marked === map
+                      ? current
+                      : {
+                          ...current,
+                          seatMapsBySegment: { ...current.seatMapsBySegment, [segmentId]: marked },
+                        };
+                  },
+                  'seats/conflict'
+                );
+              }
             }
           }
           throw e;
@@ -1617,7 +1895,7 @@ export function createAncillariesModule(ctx) {
         const result = applyCart(cart, res, action);
         ctx.events.emit('seats:changed', {
           action: action.split('/')[1],
-          context: contextOf(cart),
+          ...cartFacts(cart, result.after),
           ...plan.extra,
           selection: result.after.filter((s) => s.type === 'seat'),
         });
@@ -1630,7 +1908,8 @@ export function createAncillariesModule(ctx) {
      * seat per traveler per segment). Checked locally first: the ids, the seat number, that no other
      * traveler of the cart holds the seat and — when the seat map is loaded — that the seat exists
      * and `canSelect` allows it; a lap infant is refused even without a map. On `SEAT_TAKEN` the seat
-     * map of the segment is reloaded before the error is rethrown.
+     * map of the segment is reloaded before the error is rethrown (when that fails, the loaded map
+     * stops offering the seat); the selection itself is not sent again.
      * Effects: net `POST /itineraries/{id}/seats` · state `ancillaries.selected`,
      * `ancillaries.seatMapsBySegment` (seat marked taken), `itinerary.price` · emit `seats:changed`.
      * @param {{ segmentId: string, passengerId: string, seatNumber: string }} params
@@ -1665,7 +1944,7 @@ export function createAncillariesModule(ctx) {
               (s) =>
                 s.type === 'seat' &&
                 s.segmentId === segmentId &&
-                seatNumberOf(s.detail) === seatNumber &&
+                seatOfSelection(s) === seatNumber &&
                 !samePassenger(s.passengerId, passenger.id, info)
             );
             if (other) {
@@ -1703,6 +1982,7 @@ export function createAncillariesModule(ctx) {
             send: () => ctx.http.post(pathOf(cart, 'seats.select'), body, req(opts)),
             extra: body,
             segmentId,
+            seatNumber,
           };
         },
         opts
@@ -1766,16 +2046,21 @@ export function createAncillariesModule(ctx) {
                 issue('segmentIds', 'type', 'segmentIds must be a non-empty array of segment ids')
               );
             } else {
-              o.segmentIds.forEach((id, i) => {
-                if (!str(id)) {
+              /** @type {string[]} */
+              const segmentIds = [];
+              o.segmentIds.forEach((value, i) => {
+                const id = str(value);
+                if (!id) {
                   issues.push(issue(`segmentIds[${i}]`, 'type', 'segment id must be a string'));
                 } else if (info.segments.size > 0 && !info.segments.has(id)) {
                   issues.push(
                     issue(`segmentIds[${i}]`, 'unknown_segment', `Segment ${id} is not on the cart`)
                   );
+                } else if (!segmentIds.includes(id)) {
+                  segmentIds.push(id);
                 }
               });
-              body.segmentIds = o.segmentIds.slice();
+              body.segmentIds = segmentIds;
             }
           }
           if (o.preference !== undefined && o.preference !== null) {
@@ -1867,7 +2152,7 @@ export function createAncillariesModule(ctx) {
     function setChoice(type, scopeKey, params, opts) {
       return enqueue(async () => {
         assertAlive();
-        const cart = requireCart(boundBookingId);
+        const cart = requireCart(boundBookingId, true);
         const state = adopt(cart);
         const info = infoOf(boundBookingId);
         const p = bag(params, 'params');
@@ -1898,11 +2183,23 @@ export function createAncillariesModule(ctx) {
           const before = state.selected;
           /** @type {ReturnType<typeof applyCart>|undefined} */
           let result;
-          for (const selection of existing) {
-            const res = await answered(
-              ctx.http.delete(pathOf(cart, 'remove', { selectionId: selection.id }), req(opts))
-            );
-            result = applyCart(cart, res, `${type}/set`);
+          try {
+            for (const selection of existing) {
+              // the answer to an earlier removal may show this one gone with it already
+              const latest = result;
+              if (latest && !latest.after.some((s) => s.id === selection.id)) continue;
+              const res = await answered(
+                ctx.http.delete(pathOf(cart, 'remove', { selectionId: selection.id }), req(opts))
+              );
+              result = applyCart(cart, res, `${type}/set`);
+            }
+          } catch (e) {
+            // some of the choices are gone already: listeners hear about the cart as it is now
+            if (result && !destroyed) {
+              const partial = { ...extra, serviceId: null, partial: true };
+              announce(cart, 'set', { before, after: result.after }, partial);
+            }
+            throw e;
           }
           const done = /** @type {ReturnType<typeof applyCart>} */ (result);
           announce(cart, 'set', { before, after: done.after }, { ...extra, serviceId: null });
@@ -1958,8 +2255,9 @@ export function createAncillariesModule(ctx) {
     // ── insurance ──
 
     /**
-     * Insurance quotes for the cart. Cached per cart (the catalogue's quotes count); `fresh`
-     * reloads. Effects: net `GET /itineraries/{id}/insurance` · state `ancillaries.insurance`.
+     * Insurance quotes for the cart. Cached per cart (the catalogue's quotes count) until its
+     * flights or its passenger mix change; `fresh` reloads.
+     * Effects: net `GET /itineraries/{id}/insurance` · state `ancillaries.insurance`.
      * @param {{ fresh?: boolean }} [options]
      * @param {RequestOpts} [opts]
      * @returns {Promise<InsuranceQuote[]>}
@@ -1970,6 +2268,7 @@ export function createAncillariesModule(ctx) {
       const cart = requireCart(boundBookingId);
       const state = adopt(cart);
       if (o.fresh !== true && Array.isArray(state.insurance.quotes)) return state.insurance.quotes;
+      const asked = epoch;
       const res = await answered(ctx.http.get(pathOf(cart, 'insurance.quotes'), req(opts)));
       const data = res.data;
       const loaded = Array.isArray(data)
@@ -1979,6 +2278,8 @@ export function createAncillariesModule(ctx) {
           : null;
       if (!loaded) throw malformed('list of insurance quotes');
       const found = loaded.filter(isPlainObject);
+      // quotes are priced per traveler: an answer for another passenger mix is not cached
+      if (cart.type === 'itinerary' && asked !== epoch) return found;
       commit(
         cart,
         (current) => ({
@@ -2000,7 +2301,7 @@ export function createAncillariesModule(ctx) {
     function insuranceChange(action, prepare) {
       return enqueue(async () => {
         assertAlive();
-        const cart = requireCart(boundBookingId);
+        const cart = requireCart(boundBookingId, true);
         const state = adopt(cart);
         const plan = prepare(cart, state, infoOf(boundBookingId));
         const res = await answered(plan.send());
@@ -2009,14 +2310,12 @@ export function createAncillariesModule(ctx) {
         const carriesCart = isPlainObject(res.data) && Array.isArray(res.data.ancillaries);
         /** @type {Itinerary} */
         let itinerary;
+        let selected = selectionOf(cart, state.selected);
         if (carriesCart || action !== 'decline') {
-          itinerary = applyCart(cart, res, `insurance/${action}`).itinerary;
-        } else if (slice().selected.some((s) => s.type === 'insurance') && plan.cleanUp) {
-          itinerary = applyCart(
-            cart,
-            await answered(plan.cleanUp()),
-            `insurance/${action}`
-          ).itinerary;
+          ({ itinerary, after: selected } = applyCart(cart, res, `insurance/${action}`));
+        } else if (selected.some((s) => s.type === 'insurance') && plan.cleanUp) {
+          const cleaned = await answered(plan.cleanUp());
+          ({ itinerary, after: selected } = applyCart(cart, cleaned, `insurance/${action}`));
         } else {
           itinerary = currentCart(cart);
         }
@@ -2031,7 +2330,7 @@ export function createAncillariesModule(ctx) {
         const settled = owns(slice(), cart) ? slice().insurance : plan.settle(state.insurance);
         ctx.events.emit('insurance:changed', {
           action,
-          context: contextOf(cart),
+          ...cartFacts(cart, selected),
           decision: settled.decision,
           quoteId: settled.quoteId,
           passengerIds: settled.passengerIds,
@@ -2179,7 +2478,7 @@ export function createAncillariesModule(ctx) {
     function protectionChange(action, id, opts) {
       return enqueue(async () => {
         assertAlive();
-        const cart = requireCart(boundBookingId);
+        const cart = requireCart(boundBookingId, true);
         const state = adopt(cart);
         const protectionId = str(id);
         if (!protectionId) {
@@ -2205,9 +2504,11 @@ export function createAncillariesModule(ctx) {
         const result = applyCart(cart, res, `protections/${action}`);
         ctx.events.emit('protections:changed', {
           action,
-          context: contextOf(cart),
+          ...cartFacts(cart, result.after),
           id: protectionId,
-          protections: owns(slice(), cart) ? slice().protections : [],
+          protections: owns(slice(), cart)
+            ? slice().protections
+            : derive({ ...INITIAL, selected: result.after }).protections,
         });
         return result.itinerary;
       });
@@ -2401,7 +2702,7 @@ export function createAncillariesModule(ctx) {
           );
         }
         if (selection.type === 'seat') {
-          const number = seatNumberOf(selection.detail);
+          const number = seatOfSelection(selection);
           if (!once(`seat|${who}|${selection.segmentId}`)) {
             issues.push(
               issue(path, 'duplicate_seat', 'A traveler can hold one seat per segment only')
@@ -2630,50 +2931,53 @@ export function createAncillariesModule(ctx) {
   }
 
   /**
-   * Follow the cart: a new or changed itinerary brings its own selections (seat maps of segments
-   * that left the cart are dropped, and so are a catalogue and quotes that refer to them: the next
-   * `catalog()` loads them again), a cleared one empties the slice. A slice that currently describes
-   * a booking is left alone. Effects: state `ancillaries`.
+   * Follow the cart: a new or changed itinerary brings its own selections; seat maps of segments
+   * that left the cart are dropped, and so are a catalogue and quotes that were loaded for other
+   * flights or another passenger mix (the next `catalog()` loads them again, and a load still on
+   * its way is not cached); a cleared one empties the slice. A slice that currently describes a
+   * booking is left alone. Effects: state `ancillaries`.
    * @param {unknown} payload
    */
   function onItinerary(payload) {
     if (destroyed) return;
     const state = slice();
-    if (state.context && state.context.type === 'booking') return;
+    const elsewhere = state.context !== null && state.context.type === 'booking';
     const type = isPlainObject(payload) ? payload.type : undefined;
     if (type === 'itinerary:cleared') {
-      if (state !== INITIAL && !deepEqual(state, INITIAL)) ctx.store.reset(SLICE);
+      if (seen !== null) {
+        seen = null;
+        epoch += 1;
+      }
+      if (!elsewhere && state !== INITIAL && !deepEqual(state, INITIAL)) ctx.store.reset(SLICE);
       return;
     }
+    if (elsewhere) return;
     const given =
       isPlainObject(payload) && isPlainObject(payload.itinerary) ? payload.itinerary : null;
-    const current = given || itineraryNow();
+    // an event about a cart that is not the current one any more says nothing about this slice
+    const now = itineraryNow();
+    const current = given && (!now || now.id === given.id) ? given : now;
     const id = current ? str(current.id) : undefined;
     if (!current || !id) return;
     const base = state.context && state.context.id !== id ? INITIAL : state;
     const info = describeCart(current);
-    /** @type {Record<string, SeatMap>} */
-    let maps = base.seatMapsBySegment;
-    if (info.segments.size > 0 && Object.keys(maps).some((key) => !info.segments.has(key))) {
-      maps = Object.fromEntries(Object.entries(maps).filter(([key]) => info.segments.has(key)));
+    // other flights or another passenger mix: what was loaded for the cart as it was is stale,
+    // and so is a catalogue that sells for segments / slices the cart no longer has
+    let stale = shapeMoved(id, info);
+    if (!stale && base.catalog && info.segments.size > 0) {
+      const sold = [...list(base.catalog.services), ...list(base.catalog.bundles)];
+      stale =
+        base.catalog.seatMapsAvailable.some((key) => !info.segments.has(key)) ||
+        sold.some((s) => str(s.segmentId) && !info.segments.has(s.segmentId)) ||
+        sold.some((s) => str(s.sliceId) && !info.slices.has(s.sliceId));
     }
+    const { catalog, insurance } = stale ? withoutStale(base, info) : base;
+    // seat maps of segments that left the cart go in any case
+    const maps = mapsOnCart(base.seatMapsBySegment, info);
     let selected = base.selected;
     if (Array.isArray(current.ancillaries)) {
       const theirs = current.ancillaries.filter(isSelection);
       if (!deepEqual(theirs, selected)) selected = theirs;
-    }
-    // a catalogue that sells for segments / slices the cart no longer has must be loaded again
-    let { catalog, insurance } = base;
-    if (catalog && info.segments.size > 0) {
-      const sold = [...list(catalog.services), ...list(catalog.bundles)];
-      const stale =
-        catalog.seatMapsAvailable.some((key) => !info.segments.has(key)) ||
-        sold.some((s) => str(s.segmentId) && !info.segments.has(s.segmentId)) ||
-        sold.some((s) => str(s.sliceId) && !info.slices.has(s.sliceId));
-      if (stale) {
-        catalog = null;
-        if (insurance.quotes !== null) insurance = { ...insurance, quotes: null };
-      }
     }
     const context =
       base.context && base.context.id === id ? base.context : { type: 'itinerary', id };
@@ -2716,9 +3020,7 @@ export function createAncillariesModule(ctx) {
     }
   }
 
-  for (const event of ['itinerary:created', 'itinerary:updated', 'itinerary:cleared']) {
-    offs.push(ctx.events.on(event, onItinerary));
-  }
+  for (const event of ITINERARY_EVENTS) offs.push(ctx.events.on(event, onItinerary));
 
   const itineraryApi = /** @type {AncillariesApi & { destroy: () => void }} */ (
     guard({ ...build(undefined), destroy })

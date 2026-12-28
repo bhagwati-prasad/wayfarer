@@ -8,29 +8,31 @@
  * taken by others), seat selection / release / auto‑assignment, generic selections with scope,
  * eligibility and `maxQuantity` checks and `replace` semantics, insurance quotes / add / remove /
  * decline with the decision kept per cart, and protections. Every change answers the cart
- * (`Itinerary`) with its selections and a re‑priced total (`price.ancillaries`, `price.total`).
- *
- * State: the selections of a cart live in `db.collection('selections')` (key = itinerary id or
- * booking id, value = `SelectedAncillary[]`), the insurance decision and the seats lost to a
+ * (`Itinerary`) with its selections and a re‑priced total (`price.ancillaries`, and `price.total` =
+ * flights + selections in exact decimals; ancillaries a stored cart already prices are not counted
+ * twice). State: the selections of a cart live in `db.collection('selections')` (key = itinerary id
+ * or booking id, value = `SelectedAncillary[]`), the insurance decision and the seats lost to a
  * conflict in `db.collection('ancillaries.carts')`. The cart itself is read from the `itineraries` /
  * `bookings` collections of a shared db (never written); an id unknown there is served from the
- * built‑in demo cart (three segments, two adults, a child and a lap infant), and all prices are
- * expressed in the cart's currency.
- *
+ * built‑in demo cart (three segments, two adults, a child and a lap infant), all prices are
+ * expressed in the cart's currency, and selections for flights or travelers the cart no longer has
+ * are dropped.
  * Error scenarios (RFC 9457 `application/problem+json`): seat `12A` (`options.takenSeats`) always
- * answers `409 SEAT_TAKEN` and shows as taken afterwards, as does a seat held by someone else;
+ * answers `409 SEAT_TAKEN` and shows as taken afterwards, as does a seat somebody outside the cart
+ * holds (a seat of a fellow traveler is refused the same way but free again once it is given back);
  * service `svc_lounge_sold_out` (`options.unavailableServices`) answers `400 SERVICE_UNAVAILABLE`
  * with the Amadeus issue 38034 in `errors[]`; itinerary `itn_missing` / booking `bkg_missing` answer
- * `404 NOT_FOUND`, itinerary `itn_expired` `410 ITINERARY_EXPIRED`; an unknown service, selection,
- * quote or protection is `404`; a bad scope, quantity, passenger or segment is `422
- * VALIDATION_FAILED` with `errors[]`; without `Authorization` / `X-Guest-Token` every route answers
- * `401 UNAUTHENTICATED` (`options.requireAuth`). Dev / test only: it never talks to a real backend,
- * keeps no module‑level mutable state and must never be imported by `src/index.js`.
+ * `404 NOT_FOUND`, itinerary `itn_expired` (or one whose record says `expired`) `410
+ * ITINERARY_EXPIRED`, a change to a booked or abandoned itinerary `409 CONFLICT`; an unknown
+ * service, selection, quote or protection is `404`; a bad scope, quantity, passenger or segment is
+ * `422 VALIDATION_FAILED` with `errors[]`; without `Authorization` / `X-Guest-Token` every route
+ * answers `401 UNAUTHENTICATED` (`options.requireAuth`). Dev / test only: it never talks to a real
+ * backend, keeps no module‑level mutable state and must never be imported by `src/index.js`.
  */
 
 import { http, HttpResponse, delay } from 'msw';
 import { createEndpoints } from '../../core/endpoints.js';
-import { add, money, multiply } from '../../utils/money.js';
+import { add, money, multiply, subtract } from '../../utils/money.js';
 import { createMockDb, isMockDb } from '../db.js';
 import catalogFixture from '../fixtures/ancillaries/catalog.json';
 import seatMapFixture from '../fixtures/ancillaries/seatmap.json';
@@ -76,6 +78,8 @@ const SELECTIONS = 'selections';
 const CARTS = 'ancillaries.carts';
 const MISSING = Object.freeze({ itinerary: 'itn_missing', booking: 'bkg_missing' });
 const EXPIRED_ITINERARY = 'itn_expired';
+/** Itinerary statuses that take no more changes (`409 CONFLICT`, as the itinerary routes answer). */
+const CLOSED_STATUSES = Object.freeze(['booked', 'abandoned']);
 const SEAT_PREFERENCES = Object.freeze(['window', 'aisle', 'front']);
 const SCOPE_NEEDS = Object.freeze({
   per_passenger: ['passengerId'],
@@ -112,6 +116,7 @@ const TITLES = Object.freeze({
   SEAT_TAKEN: 'Seat no longer available',
   SERVICE_UNAVAILABLE: 'Service not available',
   ITINERARY_EXPIRED: 'Itinerary expired',
+  CONFLICT: 'Conflict',
 });
 
 /** Deep copy of JSON data (fixtures are shared module values and must never be mutated). */
@@ -315,8 +320,9 @@ export function createHandlers(options = {}) {
    * holds one under `id`, else the demo cart under that id.
    * @param {'itinerary'|'booking'} kind
    * @param {string} id
+   * @param {boolean} [change]  the request alters the cart
    */
-  function cartOf(kind, id) {
+  function cartOf(kind, id, change = false) {
     if (id === MISSING[kind]) {
       throw new Reply(
         404,
@@ -334,6 +340,13 @@ export function createHandlers(options = {}) {
     };
     if (kind === 'itinerary' && (id === EXPIRED_ITINERARY || base.status === 'expired')) {
       throw new Reply(410, 'ITINERARY_EXPIRED', `Itinerary ${id} has expired`, { itineraryId: id });
+    }
+    // as the itinerary routes: a booked or abandoned cart is read, never changed
+    if (kind === 'itinerary' && change && CLOSED_STATUSES.includes(String(base.status))) {
+      throw new Reply(409, 'CONFLICT', `Itinerary ${id} is ${base.status}`, {
+        itineraryId: id,
+        itineraryStatus: base.status,
+      });
     }
     /** @type {Map<string, { id: string, sliceId: string, cabin?: string, aircraft?: object }>} */
     const segments = new Map();
@@ -406,6 +419,28 @@ export function createHandlers(options = {}) {
   }
 
   /**
+   * Drop the selections a cart can no longer carry: those for a segment or a slice the itinerary
+   * routes took off it, and those of a traveler who left (docs/api/06 §1: "ancillaries for removed
+   * segments are dropped"), so every route answers the cart as it flies now. A cart that names no
+   * segments or no travelers is not judged. Effects: state `selections` (when something left).
+   * @param {Cart} cart
+   * @returns {Cart} the same cart
+   */
+  function pruned(cart) {
+    const stored = selectionsOf(cart.id);
+    const on = (/** @type {Map<string, unknown>} */ known, /** @type {unknown} */ id) =>
+      !str(id) || known.size === 0 || known.has(/** @type {string} */ (id));
+    const kept = stored.filter(
+      (s) =>
+        on(cart.segments, s.segmentId) &&
+        on(cart.slices, s.sliceId) &&
+        on(cart.passengers, s.passengerId)
+    );
+    if (kept.length !== stored.length) saveSelections(cart.id, kept);
+    return cart;
+  }
+
+  /**
    * Insurance decision and conflict seats of a cart.
    * @param {string} id
    * @returns {{ insurance: { decision: 'pending'|'added'|'declined', quoteId: string|null, passengerIds: string[]|null }, conflicts: Record<string, string[]> }}
@@ -434,6 +469,21 @@ export function createHandlers(options = {}) {
   }
 
   /**
+   * What the flights of a cart cost: its total without the ancillaries a record of the shared db
+   * may already have folded into it (`price.ancillaries`), so they are never counted twice.
+   * @param {Cart} cart
+   * @returns {Money}
+   */
+  function flightsOf(cart) {
+    const price = cart.base.price;
+    if (!isObject(price) || !isMoney(price.total)) return zero(cart);
+    const total = money(price.total.amount, cart.currency);
+    return isMoney(price.ancillaries)
+      ? subtract(total, money(price.ancillaries.amount, cart.currency))
+      : total;
+  }
+
+  /**
    * The cart as the API answers it: the itinerary with its selections and a re‑priced total.
    * @param {Cart} cart
    * @returns {Itinerary}
@@ -441,10 +491,7 @@ export function createHandlers(options = {}) {
   function viewOf(cart) {
     const selections = copy(selectionsOf(cart.id));
     const extras = totalOf(cart, selections);
-    const flights =
-      isObject(cart.base.price) && isMoney(cart.base.price.total)
-        ? money(cart.base.price.total.amount, cart.currency)
-        : zero(cart);
+    const flights = flightsOf(cart);
     const price = {
       base: flights,
       taxes: zero(cart),
@@ -626,10 +673,14 @@ export function createHandlers(options = {}) {
     if (refusal) throw invalid('seatNumber', 'restricted', refusal);
     const mine = entry.seat.selectedBy === passenger.id;
     if (alwaysTaken.has(number) || (!entry.seat.available && !mine)) {
-      const state = stateOf(cart.id);
-      const lost = new Set(state.conflicts[segmentId] || []);
-      lost.add(number);
-      state.conflicts[segmentId] = [...lost];
+      // A seat lost to another cart stays lost; one a fellow traveler of this cart holds is only
+      // refused, so it is free again as soon as that traveler gives it back.
+      if (entry.seat.selectedBy === undefined) {
+        const state = stateOf(cart.id);
+        const lost = new Set(state.conflicts[segmentId] || []);
+        lost.add(number);
+        state.conflicts[segmentId] = [...lost];
+      }
       throw new Reply(409, 'SEAT_TAKEN', `Seat ${number} has just been taken`, {
         segmentId,
         seatNumber: number,
@@ -865,7 +916,9 @@ export function createHandlers(options = {}) {
   function routes(kind) {
     const key = (/** @type {string} */ name) =>
       `ancillaries.${name}${kind === 'booking' ? 'ForBooking' : ''}`;
-    const cartIn = (/** @type {Record<string, any>} */ params) => cartOf(kind, String(params.id));
+    /** The cart of a request (`change`: the request alters it). */
+    const cartIn = (/** @type {Record<string, any>} */ params, change = false) =>
+      pruned(cartOf(kind, String(params.id), change));
     return [
       [
         'GET',
@@ -879,7 +932,7 @@ export function createHandlers(options = {}) {
         'POST',
         key('add'),
         async ({ request, params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           addSelection(cart, await bodyOf(request));
           return answer(cart, 201);
         },
@@ -888,7 +941,7 @@ export function createHandlers(options = {}) {
         'DELETE',
         key('remove'),
         ({ params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           const selectionId = String(params.selectionId);
           const selections = selectionsOf(cart.id);
           if (!selections.some((s) => s.id === selectionId)) {
@@ -906,7 +959,7 @@ export function createHandlers(options = {}) {
         'DELETE',
         key('clear'),
         ({ request, params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           const query = new URL(request.url).searchParams;
           const type = str(query.get('type'));
           const passengerId = str(query.get('passengerId'))
@@ -946,7 +999,7 @@ export function createHandlers(options = {}) {
         'POST',
         key('seats.select'),
         async ({ request, params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           selectSeat(cart, await bodyOf(request));
           return answer(cart, 201);
         },
@@ -955,7 +1008,7 @@ export function createHandlers(options = {}) {
         'DELETE',
         key('seats.unselect'),
         ({ request, params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           const query = new URL(request.url).searchParams;
           const segmentId = segmentOf(cart, query.get('segmentId'), 'parameter');
           const passenger = passengerOf(cart, query.get('passengerId'), 'passengerId', 'parameter');
@@ -973,7 +1026,7 @@ export function createHandlers(options = {}) {
         'POST',
         key('seats.autoAssign'),
         async ({ request, params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           autoAssign(cart, await bodyOf(request));
           return answer(cart);
         },
@@ -990,7 +1043,7 @@ export function createHandlers(options = {}) {
         'POST',
         key('insurance.add'),
         async ({ request, params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           const body = await bodyOf(request);
           const quoteId = str(body.quoteId);
           if (!quoteId) throw invalid('quoteId', 'required', 'quoteId is required');
@@ -1028,7 +1081,7 @@ export function createHandlers(options = {}) {
         'DELETE',
         key('insurance.remove'),
         ({ params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           saveSelections(
             cart.id,
             selectionsOf(cart.id).filter((s) => s.type !== 'insurance')
@@ -1041,7 +1094,7 @@ export function createHandlers(options = {}) {
         'POST',
         key('insurance.decline'),
         ({ params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           saveSelections(
             cart.id,
             selectionsOf(cart.id).filter((s) => s.type !== 'insurance')
@@ -1054,7 +1107,7 @@ export function createHandlers(options = {}) {
         'POST',
         key('protections.add'),
         async ({ request, params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           const id = str((await bodyOf(request)).id);
           if (!id) throw invalid('id', 'required', 'id is required');
           const protection = catalogOf(cart).protections.find((p) => p.id === id);
@@ -1080,7 +1133,7 @@ export function createHandlers(options = {}) {
         'DELETE',
         key('protections.remove'),
         ({ request, params }) => {
-          const cart = cartIn(params);
+          const cart = cartIn(params, true);
           const id = str(new URL(request.url).searchParams.get('id'));
           if (!id) throw invalid('id', 'required', 'id is required', 'parameter');
           saveSelections(
