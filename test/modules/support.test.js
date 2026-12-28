@@ -1,8 +1,10 @@
 // Tests for src/modules/support.js: every documented function of `client.support` against the MSW
 // handlers of src/mock/handlers/support.js — happy paths (JSON and multipart), local validation
 // (fields and attachment limits), problem documents mapped to SdkError subclasses, the
-// `support:ticketUpdated` event, slice transitions, access gating, session changes and destroy().
+// `support:ticketUpdated` event, slice transitions, access gating, session changes, answers that
+// overtake each other, what must never be cached or shared between users, and destroy().
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
 import { http, HttpResponse, delay } from 'msw';
 import { server } from '../setup.js';
 import { createTestClient, createTestContext, TEST_USER } from '../helpers/ctx.js';
@@ -127,6 +129,40 @@ function gated(method, path, data) {
 }
 
 /**
+ * A handler that holds `METHOD path` until `release()` is called. With `respond` the answer is
+ * built when the request arrives (so it shows the backend as it was then) and sent on release;
+ * without it the request is handed on to the mock backend on release. `arrived()` resolves once
+ * `count` requests have reached the handler.
+ */
+function held(method, path, respond) {
+  let release;
+  let hits = 0;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  server.use(
+    http[method](`${BASE}${path}`, async (info) => {
+      hits += 1;
+      const response = respond ? respond(info) : undefined;
+      await gate;
+      return response;
+    })
+  );
+  return { release, arrived: (count = 1) => until(() => hits >= count) };
+}
+
+/** Deep copy of a record of the mock db. */
+const snapshot = (record) => JSON.parse(JSON.stringify(record));
+
+/** A problem document response. */
+function problem(status, code) {
+  return HttpResponse.json(
+    { type: `${BASE}/problems/${code.toLowerCase()}`, title: code, status, detail: code, code },
+    { status, headers: { 'Content-Type': 'application/problem+json' } }
+  );
+}
+
+/**
  * Timers for a test context that count what is still armed (the SDK's own timers only: the ones
  * of the HTTP mock underneath are not its business).
  */
@@ -168,6 +204,9 @@ function limitAttachments(t, attachments) {
 }
 
 const paths = (error) => error.issues.map((i) => `${i.path}:${i.code}`);
+/** The text fields of a multipart body. */
+const fields = (form) =>
+  Object.fromEntries([...form.entries()].filter(([, value]) => typeof value === 'string'));
 const file = (name, size, type) => new File([new Uint8Array(size)], name, { type });
 
 const NEW_TICKET = Object.freeze({
@@ -386,7 +425,7 @@ describe('contactOptions', () => {
 // ── tickets.create ───────────────────────────────────────────────────────────────────────────────
 
 describe('tickets.create', () => {
-  it('posts JSON, stores the ticket and emits support:ticketUpdated', async () => {
+  it('posts multipart form data, stores the ticket and emits support:ticketUpdated', async () => {
     const t = setup();
     const { seen, settled } = wire();
     const ticket = await t.support.tickets.create({ ...NEW_TICKET, bookingId: 'bkg_sample' });
@@ -405,16 +444,18 @@ describe('tickets.create', () => {
       { id: 'msg_8', from: 'user', text: NEW_TICKET.message, at: '2026-12-14T10:00:00Z' },
     ]);
 
+    // the spec makes this endpoint multipart, with or without attachments
     expect(seen).toHaveLength(1);
     expect(seen[0]).toMatchObject({
       method: 'POST',
       path: '/v1/support/tickets',
-      multipart: false,
+      multipart: true,
     });
-    expect(seen[0].headers['content-type']).toContain('application/json');
+    expect(seen[0].headers['content-type']).toMatch(/^multipart\/form-data; boundary=/);
     expect(seen[0].headers.authorization).toBe('Bearer acc_test');
     expect(seen[0].headers['idempotency-key']).toMatch(/^support-[0-9a-f-]{36}$/);
-    expect(seen[0].body).toEqual({ ...NEW_TICKET, bookingId: 'bkg_sample' });
+    expect(fields(seen[0].body)).toEqual({ ...NEW_TICKET, bookingId: 'bkg_sample' });
+    expect(seen[0].body.getAll('attachments')).toEqual([]);
 
     // seen, but no list was loaded yet
     expect(t.state().tickets).toEqual({ ...EMPTY_LIST, byId: { tkt_4: ticket } });
@@ -442,12 +483,14 @@ describe('tickets.create', () => {
     await t.support.tickets.create({ ...NEW_TICKET });
     await t.support.tickets.create({ ...NEW_TICKET }, { idempotencyKey: 'mine-1' });
     await settled();
-    expect(seen[0].body).toEqual({
+    expect(fields(seen[0].body)).toEqual({
       category: 'refund',
       subject: 'Where is my refund?',
-      message: 'Line one\nline two',
+      // a multipart encoder writes line breaks as CR LF; the backend stores them as typed
+      message: 'Line one\r\nline two',
       bookingId: '4711',
     });
+    expect(t.db.collection('tickets').get('tkt_4').messages[0].text).toBe('Line one\nline two');
     const keys = seen.map((s) => s.headers['idempotency-key']);
     expect(keys[2]).toBe('mine-1');
     expect(new Set(keys).size).toBe(3);
@@ -455,6 +498,31 @@ describe('tickets.create', () => {
     const again = await t.support.tickets.create({ ...NEW_TICKET }, { idempotencyKey: 'mine-1' });
     expect(again.id).toBe('tkt_6');
     expect(t.db.collection('tickets').size).toBe(6);
+  });
+
+  it('derives the key from the fields and the files when asked to (idempotencyKey: true)', async () => {
+    const t = setup();
+    const { seen, settled } = wire();
+    const derived = { idempotencyKey: true };
+    const withPhoto = (size) => ({
+      ...NEW_TICKET,
+      attachments: [file('wheel.jpg', size, 'image/jpeg')],
+    });
+    // http cannot tell one form from another: left to it, every upload would share one key
+    const first = await t.support.tickets.create(withPhoto(64), derived);
+    const same = await t.support.tickets.create(withPhoto(64), derived);
+    const otherFile = await t.support.tickets.create(withPhoto(65), derived);
+    const otherText = await t.support.tickets.create({ ...NEW_TICKET, subject: 'Other' }, derived);
+    const plain = await t.support.tickets.create({ ...NEW_TICKET }, derived);
+    await settled();
+    const keys = seen.map((x) => x.headers['idempotency-key']);
+    expect(keys[1]).toBe(keys[0]);
+    expect(new Set(keys).size).toBe(4);
+    for (const key of keys) expect(key).toMatch(/^support:\/v1\/support\/tickets-/);
+    // the repeat was recognised by the backend; the others are tickets of their own
+    expect(same.id).toBe(first.id);
+    expect(new Set([first.id, otherFile.id, otherText.id, plain.id]).size).toBe(4);
+    expect(t.db.collection('tickets').size).toBe(7);
   });
 
   it('is repeated by the retry policy under the same idempotency key', async () => {
@@ -706,13 +774,19 @@ describe('tickets.create', () => {
     expect(error).toBeInstanceOf(UnsupportedError);
     expect(error.feature).toBe('FormData');
     expect(calls(t)).toEqual([]);
-    vi.unstubAllGlobals();
+    // nothing attached: the ticket goes as JSON where form data cannot be built
+    const { seen, settled } = wire();
     const ticket = await t.support.tickets.create({ ...NEW_TICKET, attachments: [] });
+    vi.unstubAllGlobals();
+    await settled();
     expect(ticket.id).toBe('tkt_4');
+    expect(seen[0]).toMatchObject({ multipart: false, body: { ...NEW_TICKET } });
+    expect(seen[0].headers['content-type']).toContain('application/json');
   });
 
   it('rejects an answer that is not a ticket', async () => {
     const t = setup();
+    await t.support.tickets.list();
     server.use(
       http.post(`${BASE}/v1/support/tickets`, () =>
         HttpResponse.json({ data: { subject: 'no id' } }, { status: 201 })
@@ -721,7 +795,54 @@ describe('tickets.create', () => {
     const error = await rejection(() => t.support.tickets.create({ ...NEW_TICKET }));
     expect(error).toBeInstanceOf(ApiError);
     expect(error.code).toBe('INVALID_RESPONSE');
+    expect(error.retryable).toBe(false);
     expect(t.emitted('support:ticketUpdated')).toEqual([]);
+    // the backend took the ticket: the cached list is behind, and says so
+    expect(t.state().tickets).toMatchObject({ loaded: false, ids: SEEDED });
+  });
+
+  it('leaves what it is given untouched', async () => {
+    const t = setup();
+    const deepFreeze = (o) => {
+      for (const v of Object.values(o)) {
+        if (v && typeof v === 'object' && !(v instanceof Blob)) deepFreeze(v);
+      }
+      return Object.freeze(o);
+    };
+    const opts = deepFreeze({ query: { source: 'app' }, headers: { 'X-Trace': 'abc' } });
+    const params = deepFreeze({
+      category: ' baggage ',
+      subject: ' Damaged suitcase ',
+      message: ' Broken wheel. ',
+      bookingId: 4711,
+      attachments: [file('wheel.jpg', 64, 'image/jpeg')],
+    });
+    const ticket = await t.support.tickets.create(params, opts);
+    await t.support.tickets.reply(
+      ticket.id,
+      deepFreeze({ message: ' Hello? ', attachments: [] }),
+      opts
+    );
+    await t.support.tickets.list(deepFreeze({ status: 'open' }), opts);
+    await t.support.tickets.close(ticket.id, opts);
+    await t.support.callback.request(
+      deepFreeze({ phone: { countryCode: ' 91 ', number: '98110 12345' }, topic: ' refund ' }),
+      opts
+    );
+    await t.support.chat.token(deepFreeze({ bookingId: 4711 }), opts);
+    await t.support.contactOptions(deepFreeze({ market: 'IN' }), opts);
+    expect(params.category).toBe(' baggage ');
+    expect(params.bookingId).toBe(4711);
+    expect(opts).toEqual({ query: { source: 'app' }, headers: { 'X-Trace': 'abc' } });
+    expect(calls(t)).toEqual([
+      'POST /v1/support/tickets?source=app',
+      `POST /v1/support/tickets/${ticket.id}/messages?source=app`,
+      'GET /v1/support/tickets?source=app&status=open',
+      `POST /v1/support/tickets/${ticket.id}/close?source=app`,
+      'POST /v1/support/callbacks?source=app',
+      'POST /v1/support/chat/token?source=app',
+      'GET /v1/support/contact-options?source=app&market=IN',
+    ]);
   });
 
   it('normalises what the backend sends', async () => {
@@ -872,6 +993,95 @@ describe('tickets.list', () => {
     expect(error).toBeInstanceOf(ApiError);
     expect(error.code).toBe('INVALID_RESPONSE');
     expect(t.state().tickets.ids).toEqual(['a']);
+  });
+
+  it('never reports more pages without a cursor to ask for them', async () => {
+    const t = setup();
+    server.use(
+      http.get(`${BASE}/v1/support/tickets`, () =>
+        HttpResponse.json({ data: [{ id: 'a' }, { id: 'a' }], meta: { hasMore: true, total: 40 } })
+      )
+    );
+    // "load more" with no cursor would fetch the first page again, forever
+    const page = await t.support.tickets.list();
+    expect(page).toMatchObject({ hasMore: false, total: 40 });
+    expect(page).not.toHaveProperty('cursor');
+    // and a ticket the backend lists twice is one ticket
+    expect(page.items.map((x) => x.id)).toEqual(['a']);
+    expect(t.state().tickets).toMatchObject({ ids: ['a'], hasMore: false, cursor: null });
+
+    server.use(
+      http.get(`${BASE}/v1/support/tickets`, () =>
+        HttpResponse.json({ data: [{ id: 'b' }], meta: { cursor: 'c9', hasMore: false } })
+      )
+    );
+    expect(await t.support.tickets.list()).toMatchObject({ hasMore: false, cursor: 'c9' });
+  });
+
+  it('stores a ticket under any id as an own entry', async () => {
+    const t = setup();
+    server.use(
+      http.get(`${BASE}/v1/support/tickets`, () =>
+        HttpResponse.json({
+          data: [
+            { id: '__proto__', subject: 'Odd id', status: 'pending' },
+            { id: 'constructor', subject: 'Another' },
+          ],
+        })
+      ),
+      http.get(`${BASE}/v1/support/tickets/:id`, ({ params }) =>
+        HttpResponse.json({ data: { id: params.id, subject: 'Read', status: 'pending' } })
+      )
+    );
+    await t.support.tickets.list();
+    let { byId, ids } = t.state().tickets;
+    expect(ids).toEqual(['__proto__', 'constructor']);
+    expect(Object.keys(byId)).toEqual(['__proto__', 'constructor']);
+    expect(Object.getPrototypeOf(byId)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(byId, '__proto__').value.subject).toBe('Odd id');
+    expect({}.subject).toBeUndefined();
+
+    // an id that names something every object inherits is not mistaken for a stored ticket
+    await t.support.tickets.get('toString');
+    await t.support.tickets.get('__proto__');
+    ({ byId, ids } = t.state().tickets);
+    expect(Object.keys(byId)).toEqual(['__proto__', 'constructor', 'toString']);
+    expect(Object.getOwnPropertyDescriptor(byId, '__proto__').value.subject).toBe('Read');
+    expect(Object.getPrototypeOf(byId)).toBe(Object.prototype);
+    expect(ids).toEqual(['__proto__', 'constructor']);
+  });
+
+  it('appends a page only to the list it continues', async () => {
+    const t = setup({ backend: { pageSize: 2 } });
+    const first = await t.support.tickets.list();
+    expect(t.state().tickets).toMatchObject({ ids: ['tkt_1', 'tkt_2'], cursor: 'tkt_2' });
+    // "load more" twice (a double click): both are answered, the page is appended once
+    const [a, b] = await Promise.all([
+      t.support.tickets.list({ cursor: first.cursor }),
+      t.support.tickets.list({ cursor: first.cursor }),
+    ]);
+    expect(a.items.map((x) => x.id)).toEqual(['tkt_3']);
+    expect(b.items.map((x) => x.id)).toEqual(['tkt_3']);
+    expect(t.state().tickets).toMatchObject({
+      ids: SEEDED,
+      cursor: null,
+      hasMore: false,
+      total: 3,
+    });
+
+    // a page of another list leaves the cached one alone (it used to replace it)
+    await t.support.tickets.list({ status: 'closed' });
+    const before = t.state().tickets;
+    await t.support.tickets.list({ cursor: 'tkt_2' });
+    expect(t.state().tickets).toMatchObject({ ids: ['tkt_3'], status: 'closed', total: 1 });
+    expect(t.state().tickets.ids).toBe(before.ids);
+
+    // and a page asked for before any list was loaded does not pass for the list
+    const u = setup({ backend: { pageSize: 2 } });
+    const page = await u.support.tickets.list({ cursor: 'tkt_2' });
+    expect(page.items.map((x) => x.id)).toEqual(['tkt_3']);
+    expect(u.state().tickets).toMatchObject({ ids: [], loaded: false, total: null });
+    expect(Object.keys(u.state().tickets.byId)).toEqual(['tkt_3']);
   });
 
   it('answers an empty page and maps backend failures', async () => {
@@ -1092,6 +1302,103 @@ describe('tickets.reply', () => {
   });
 });
 
+describe('reading the ticket back after a write', () => {
+  it('passes a failed read on and marks the cached list not loaded', async () => {
+    const t = setup({ config: { retries: 0 } });
+    await t.support.tickets.list();
+    server.use(
+      http.post(`${BASE}/v1/support/tickets/tkt_1/messages`, () => {
+        t.db.collection('tickets').get('tkt_1').messages.push({
+          id: 'msg_new',
+          from: 'user',
+          text: 'Hi',
+          at: '2026-12-14T10:00:00Z',
+        });
+        return new HttpResponse(null, { status: 204 });
+      }),
+      http.get(`${BASE}/v1/support/tickets/tkt_1`, () => problem(503, 'SERVER_UNAVAILABLE'))
+    );
+    const error = await rejection(() => t.support.tickets.reply('tkt_1', { message: 'Hi' }));
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.status).toBe(503);
+    // the reply was applied, the store could not be told: it says so, and announces nothing
+    expect(t.state().tickets).toMatchObject({ loaded: false, ids: SEEDED });
+    expect(t.state().tickets.byId.tkt_1.messages).toHaveLength(2);
+    expect(t.emitted('support:ticketUpdated')).toEqual([]);
+
+    // the next list fetches what the store is missing
+    server.use(...createHandlers({ db: t.db, now: () => NOW }));
+    await t.support.tickets.list();
+    expect(t.state().tickets.loaded).toBe(true);
+    expect(t.state().tickets.byId.tkt_1.messages).toHaveLength(3);
+  });
+
+  it('is never cached and never asks with the key or the query of the write', async () => {
+    const t = setup();
+    const { seen, settled } = wire();
+    server.use(
+      http.post(`${BASE}/v1/support/tickets/tkt_1/close`, () => {
+        t.db.collection('tickets').get('tkt_1').status = 'closed';
+        return new HttpResponse(null, { status: 204 });
+      })
+    );
+    await t.support.tickets.list();
+    await t.support.tickets.close('tkt_1', {
+      idempotencyKey: 'close-1',
+      query: { notify: false },
+      cache: { ttlMs: 60 * MINUTE_MS },
+      headers: { 'X-Trace': 'abc' },
+    });
+    await settled();
+    const [write, read] = seen.slice(-2);
+    expect(write.path).toBe('/v1/support/tickets/tkt_1/close?notify=false');
+    expect(write.headers['idempotency-key']).toBe('close-1');
+    expect(read.path).toBe('/v1/support/tickets/tkt_1');
+    expect(read.headers).not.toHaveProperty('idempotency-key');
+    expect(read.headers['x-trace']).toBe('abc');
+    expect(t.storage.keys().filter((k) => k.startsWith('cache:'))).toEqual([]);
+  });
+
+  it('does not happen for a user who signed out meanwhile', async () => {
+    const t = setup();
+    const hold = held(
+      'post',
+      '/v1/support/tickets/tkt_1/messages',
+      () => new HttpResponse(null, { status: 204 })
+    );
+    // a tag of the caller's own keeps the request out of the module's abort
+    const reply = rejection(() =>
+      t.support.tickets.reply('tkt_1', { message: 'Hi' }, { tag: 'mine' })
+    );
+    await hold.arrived();
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    hold.release();
+    const error = await reply;
+    expect(error).toBeInstanceOf(AbortError);
+    expect(error.reason).toBe('session_changed');
+    // the ticket of the previous user is not asked for with the credentials of the next one
+    expect(calls(t)).toEqual(['POST /v1/support/tickets/tkt_1/messages']);
+    expect(t.state()).toEqual({ tickets: EMPTY_LIST });
+  });
+
+  it('does not happen once the module is destroyed', async () => {
+    const t = setup();
+    const hold = held(
+      'post',
+      '/v1/support/tickets/tkt_1/close',
+      () => new HttpResponse(null, { status: 204 })
+    );
+    const close = rejection(() => t.support.tickets.close('tkt_1', { tag: 'mine' }));
+    await hold.arrived();
+    t.support.destroy();
+    hold.release();
+    const error = await close;
+    expect(error).toBeInstanceOf(AbortError);
+    expect(error.reason).toBe('destroyed');
+    expect(calls(t)).toEqual(['POST /v1/support/tickets/tkt_1/close']);
+  });
+});
+
 // ── tickets.close ────────────────────────────────────────────────────────────────────────────────
 
 describe('tickets.close', () => {
@@ -1115,12 +1422,15 @@ describe('tickets.close', () => {
     expect(t.state().tickets.byId.tkt_1.status).toBe('closed');
     expect(t.emitted('support:ticketUpdated').map((e) => e.payload.reason)).toEqual(['closed']);
 
-    // closing again is not an error, and both calls carry the same derived idempotency key
+    // closing again is not an error. Every call carries a key of its own: a key derived from the
+    // path would make a backend that remembers keys answer a later close (after an agent re-opened
+    // the ticket) with the stored result of this one, without closing anything
     const again = await t.support.tickets.close('tkt_1');
     expect(again.status).toBe('closed');
     await settled();
-    expect(seen[1].headers['idempotency-key']).toBe(seen[0].headers['idempotency-key']);
-    expect(seen[0].headers['idempotency-key']).toBeTruthy();
+    expect(seen[0].headers['idempotency-key']).toMatch(/^support-[0-9a-f-]{36}$/);
+    expect(seen[1].headers['idempotency-key']).toMatch(/^support-[0-9a-f-]{36}$/);
+    expect(seen[1].headers['idempotency-key']).not.toBe(seen[0].headers['idempotency-key']);
     expect(t.emitted('support:ticketUpdated')).toHaveLength(2);
   });
 
@@ -1210,11 +1520,39 @@ describe('callback.request', () => {
     });
     expect(second).toEqual({ id: 'cb_2', eta: '2026-12-14T11:00:00Z' });
     await settled();
+    // the timestamp travels as written: the offset the customer meant is not converted away
     expect(seen[0].body).toEqual({ phone: PHONE, preferredTime: '2026-12-15T09:30:00+05:30' });
     expect(seen[1].body).toEqual({
       phone: { countryCode: '44', number: '2055500142' },
       preferredTime: '2026-12-14T11:00:00.000Z',
     });
+  });
+
+  it('accepts a leap day and a Date of another realm', async () => {
+    const t = setup({ backend: { callback: { maxDaysAhead: 800 } } });
+    const leap = await t.support.callback.request({
+      phone: PHONE,
+      preferredTime: '2028-02-29T23:59:59.5-08:00',
+    });
+    expect(leap.eta).toBe('2028-03-01T07:59:59Z');
+    const foreign = runInNewContext(`new Date(${NOW + 60 * MINUTE_MS})`);
+    expect(foreign instanceof Date).toBe(false);
+    const other = await t.support.callback.request({
+      phone: { countryCode: '44', number: '2055500142' },
+      preferredTime: foreign,
+    });
+    expect(other.eta).toBe('2026-12-14T11:00:00Z');
+  });
+
+  it('is never cached, also when the caller asks for it', async () => {
+    const t = setup();
+    const cache = { ttlMs: 60 * MINUTE_MS };
+    const first = await t.support.callback.request({ phone: PHONE }, { cache });
+    // the same request again reaches the backend (which refuses a second callback for the number)
+    const again = await rejection(() => t.support.callback.request({ phone: PHONE }, { cache }));
+    expect(again).toBeInstanceOf(ConflictError);
+    expect(again.details.callbackId).toBe(first.id);
+    expect(t.storage.keys().filter((k) => k.startsWith('cache:'))).toEqual([]);
   });
 
   it('validates before any request', async () => {
@@ -1229,6 +1567,11 @@ describe('callback.request', () => {
       [{ phone: PHONE, preferredTime: '2026-12-15T09:30:00' }, ['preferredTime:date']],
       [{ phone: PHONE, preferredTime: new Date(NaN) }, ['preferredTime:date']],
       [{ phone: PHONE, preferredTime: 1765792800000 }, ['preferredTime:date']],
+      // Date.parse would roll these over into a real instant: they never reach the backend
+      [{ phone: PHONE, preferredTime: '2027-02-30T10:00:00Z' }, ['preferredTime:date']],
+      [{ phone: PHONE, preferredTime: '2026-12-15T24:00:00Z' }, ['preferredTime:date']],
+      [{ phone: PHONE, preferredTime: '2026-12-15T10:00:00+24:00' }, ['preferredTime:date']],
+      [{ phone: PHONE, preferredTime: '2026-13-01T10:00:00Z' }, ['preferredTime:date']],
       [{ phone: PHONE, preferredTime: '2026-12-14T10:00:00Z' }, ['preferredTime:future']],
       [{ phone: PHONE, preferredTime: new Date(NOW - 1) }, ['preferredTime:future']],
       [
@@ -1489,6 +1832,73 @@ describe('session changes', () => {
     expect(t.state()).toEqual({ tickets: EMPTY_LIST });
   });
 
+  it('serves a call made by a listener that hears of the login before the module does', async () => {
+    const db = createMockDb({ now: () => NOW });
+    server.use(...createHandlers({ db, now: () => NOW }));
+    const t = createTestContext({ now: NOW, authenticated: true });
+    open.push(t);
+    const holder = {};
+    // registered first, so it runs before the module's own listener
+    t.events.on('auth:login', () => {
+      holder.pending = holder.support.tickets.list({ status: 'closed' });
+    });
+    holder.support = createSupportModule(t.ctx);
+    await holder.support.tickets.list();
+    expect(t.store.get('support').tickets.ids).toEqual(SEEDED);
+
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    // the call is made for the new user: neither aborted as the previous user's, nor dropped
+    const page = await holder.pending;
+    expect(page.items.map((x) => x.id)).toEqual(['tkt_3']);
+    expect(t.emitted('http:abort')).toEqual([]);
+    const { tickets } = t.store.get('support');
+    expect(tickets).toMatchObject({ ids: ['tkt_3'], status: 'closed', loaded: true });
+    expect(Object.keys(tickets.byId)).toEqual(['tkt_3']);
+    holder.support.destroy();
+  });
+
+  it('treats a sign-in whose user is unknown as another user', async () => {
+    const t = setup();
+    await t.support.tickets.list();
+    expect(t.state().tickets.loaded).toBe(true);
+    // the host hands over tokens without saying whose they are
+    t.auth.setTokens({ accessToken: 'acc_2', refreshToken: 'ref_2', user: null });
+    expect(t.auth.getUser()).toBe(null);
+    expect(t.state()).toEqual({ tickets: EMPTY_LIST });
+    await t.support.tickets.list();
+    expect(t.state().tickets.loaded).toBe(true);
+    // and again: it cannot be told from the previous one
+    t.auth.setTokens({ accessToken: 'acc_3', refreshToken: 'ref_3' });
+    expect(t.state()).toEqual({ tickets: EMPTY_LIST });
+  });
+
+  it('keeps the tickets of a restored session whose user becomes known later', async () => {
+    const db = createMockDb({ now: () => NOW });
+    server.use(...createHandlers({ db, now: () => NOW }));
+    const t = createTestContext({ now: NOW, authenticated: true });
+    open.push(t);
+    // tokens restored, the profile not yet read: somebody is signed in, the SDK does not know who
+    let user = null;
+    const auth = { ...t.ctx.auth, getUser: () => user };
+    const support = createSupportModule({ ...t.ctx, auth });
+    const releaseList = gated('get', '/v1/support/tickets', [{ id: 'tkt_1', messages: [] }]);
+    const listing = support.tickets.list();
+    await until(() => t.http.inflight('support.tickets') === 1);
+    // the profile arrives (no login happened): the next call is the same customer's
+    user = { ...TEST_USER };
+    await support.tickets.get('tkt_2');
+    releaseList();
+    expect((await listing).items.map((x) => x.id)).toEqual(['tkt_1']);
+    expect(t.emitted('http:abort')).toEqual([]);
+    expect(t.store.get('support').tickets).toMatchObject({ ids: ['tkt_1'], loaded: true });
+    expect(Object.keys(t.store.get('support').tickets.byId).sort()).toEqual(['tkt_1', 'tkt_2']);
+
+    // a login is announced: from an unknown user to a known one, it counts as another customer
+    t.events.emit('auth:login', { user, method: 'password' });
+    expect(t.store.get('support')).toEqual({ tickets: EMPTY_LIST });
+    support.destroy();
+  });
+
   it('aborts the ticket requests in flight, not the open ones', async () => {
     const t = setup();
     const releaseList = gated('get', '/v1/support/tickets', []);
@@ -1530,6 +1940,311 @@ describe('session changes', () => {
     expect((await listed).items).toHaveLength(1);
     expect(t.state()).toEqual({ tickets: EMPTY_LIST });
     expect(t.emitted('support:ticketUpdated')).toEqual([]);
+  });
+});
+
+// ── answers that overtake each other ─────────────────────────────────────────────────────────────
+
+describe('answers that overtake each other', () => {
+  it('keeps the list of the latest tickets.list when an older one answers last', async () => {
+    const t = setup();
+    const hold = held('get', '/v1/support/tickets', ({ request }) =>
+      // only the list of pending tickets is slow
+      request.url.includes('status=pending')
+        ? HttpResponse.json({
+            data: [{ id: 'tkt_1', subject: 'Slow', status: 'pending', messages: [] }],
+            meta: { hasMore: false, total: 1 },
+          })
+        : undefined
+    );
+    const slow = t.support.tickets.list({ status: 'pending' });
+    await hold.arrived();
+    const fastHandlers = createHandlers({ db: t.db, now: () => NOW });
+    server.use(...fastHandlers);
+    await t.support.tickets.list({ status: 'closed' });
+    expect(t.state().tickets).toMatchObject({ ids: ['tkt_3'], status: 'closed', total: 1 });
+
+    hold.release();
+    // the caller of the older list still gets its page …
+    expect((await slow).items.map((x) => x.id)).toEqual(['tkt_1']);
+    // … but the cached list is the one asked for last; the tickets are remembered
+    expect(t.state().tickets).toMatchObject({
+      ids: ['tkt_3'],
+      status: 'closed',
+      total: 1,
+      loaded: true,
+    });
+    expect(Object.keys(t.state().tickets.byId).sort()).toEqual(['tkt_1', 'tkt_3']);
+  });
+
+  it('does not let a slow read replace what a reply stored meanwhile', async () => {
+    const t = setup();
+    await t.support.tickets.list();
+    const hold = held('get', '/v1/support/tickets/tkt_1', () =>
+      HttpResponse.json({ data: snapshot(t.db.collection('tickets').get('tkt_1')) })
+    );
+    const read = t.support.tickets.get('tkt_1');
+    await hold.arrived();
+    const replied = await t.support.tickets.reply('tkt_1', { message: 'Card ending 4242.' });
+    expect(replied.messages).toHaveLength(3);
+    expect(t.state().tickets.byId.tkt_1.messages).toHaveLength(3);
+
+    hold.release();
+    // the read shows the ticket as it was before the reply: its caller gets that …
+    expect((await read).messages).toHaveLength(2);
+    // … the store keeps the later copy, and the list its order
+    expect(t.state().tickets.byId.tkt_1).toEqual(replied);
+    expect(t.state().tickets.ids).toEqual(['tkt_1', 'tkt_2', 'tkt_3']);
+
+    // a read that was not overtaken is stored as ever, also when it shows less
+    t.db.collection('tickets').get('tkt_1').messages.length = 1;
+    server.use(...createHandlers({ db: t.db, now: () => NOW }));
+    await t.support.tickets.get('tkt_1');
+    expect(t.state().tickets.byId.tkt_1.messages).toHaveLength(1);
+  });
+
+  it('does not let a slow list replace what a reply stored meanwhile', async () => {
+    const t = setup();
+    await t.support.tickets.list();
+    const hold = held('get', '/v1/support/tickets', () =>
+      HttpResponse.json({
+        data: snapshot([...t.db.collection('tickets').values()]),
+        meta: { hasMore: false, total: 3 },
+      })
+    );
+    const listing = t.support.tickets.list();
+    await hold.arrived();
+    const replied = await t.support.tickets.reply('tkt_2', { message: 'One more thing.' });
+    hold.release();
+    const page = await listing;
+    expect(page.items.find((x) => x.id === 'tkt_2').messages).toHaveLength(2);
+    expect(t.state().tickets.byId.tkt_2).toEqual(replied);
+    // the others were not touched meanwhile: the list's copies are stored
+    expect(t.state().tickets.byId.tkt_1).toEqual(page.items.find((x) => x.id === 'tkt_1'));
+    expect(t.state().tickets.ids).toEqual(SEEDED);
+  });
+
+  it('stores the answer of a slow reply over a read that overtook it', async () => {
+    const t = setup();
+    await t.support.tickets.list();
+    // the backend applies the reply on release, after the read below
+    const hold = held('post', '/v1/support/tickets/tkt_1/messages');
+    const reply = t.support.tickets.reply('tkt_1', { message: 'Card ending 4242.' });
+    await hold.arrived();
+    await t.support.tickets.get('tkt_1');
+    expect(t.state().tickets.byId.tkt_1.messages).toHaveLength(2);
+    hold.release();
+    const replied = await reply;
+    expect(replied.messages).toHaveLength(3);
+    expect(t.state().tickets.byId.tkt_1).toEqual(replied);
+    expect(t.emitted('support:ticketUpdated')[0].payload.ticket).toEqual(replied);
+  });
+
+  it('keeps a later copy when the answer of a reply arrives after it', async () => {
+    const t = setup();
+    await t.support.tickets.list();
+    const record = t.db.collection('tickets').get('tkt_1');
+    // the backend applies the reply at once, its answer is slow
+    const hold = held('post', '/v1/support/tickets/tkt_1/messages', () => {
+      record.messages.push({
+        id: 'msg_u',
+        from: 'user',
+        text: 'Hello?',
+        at: '2026-12-14T10:00:00Z',
+      });
+      record.status = 'open';
+      record.updatedAt = '2026-12-14T10:00:00Z';
+      return HttpResponse.json({ data: snapshot(record) }, { status: 201 });
+    });
+    const reply = t.support.tickets.reply('tkt_1', { message: 'Hello?' });
+    await hold.arrived();
+    // an agent answers, and a read shows it before the answer of the reply is in
+    record.messages.push({ id: 'msg_a', from: 'agent', text: 'Hi!', at: '2026-12-14T10:05:00Z' });
+    record.status = 'pending';
+    record.updatedAt = '2026-12-14T10:05:00Z';
+    const latest = await t.support.tickets.get('tkt_1');
+    expect(latest.messages).toHaveLength(4);
+
+    hold.release();
+    expect((await reply).messages).toHaveLength(3);
+    expect(t.state().tickets.byId.tkt_1).toEqual(latest);
+    // the reply is announced with what the store holds, not with the copy that was overtaken
+    const events = t.emitted('support:ticketUpdated');
+    expect(events.map((e) => e.payload.reason)).toEqual(['replied']);
+    expect(events[0].payload.ticket).toEqual(latest);
+  });
+});
+
+// ── the list after a write ───────────────────────────────────────────────────────────────────────
+
+describe('a write and the count of a cached list', () => {
+  const ticket = (id, status, at) => ({
+    id,
+    subject: `Ticket ${id}`,
+    category: 'other',
+    status,
+    messages: [{ id: `m_${id}`, from: 'user', text: 'Hello', at }],
+    updatedAt: at,
+  });
+  const SEEDS = [
+    ticket('p1', 'pending', '2026-12-10T10:00:00Z'),
+    ticket('p2', 'pending', '2026-12-09T10:00:00Z'),
+    ticket('p3', 'pending', '2026-12-08T10:00:00Z'),
+    ticket('r1', 'resolved', '2026-12-07T10:00:00Z'),
+  ];
+
+  it('does not count a ticket twice that sits on a page still to come', async () => {
+    const t = setup({ backend: { pageSize: 2, tickets: SEEDS } });
+    await t.support.tickets.list();
+    expect(t.state().tickets).toMatchObject({ ids: ['p1', 'p2'], total: 4, hasMore: true });
+    // p3 is one of the four already (it used to make five)
+    await t.support.tickets.reply('p3', { message: 'Any news?' });
+    expect(t.state().tickets).toMatchObject({ ids: ['p3', 'p1', 'p2'], total: 4 });
+    await t.support.tickets.close('r1');
+    expect(t.state().tickets).toMatchObject({ ids: ['r1', 'p3', 'p1', 'p2'], total: 4 });
+    // a new ticket is one more
+    const created = await t.support.tickets.create({ ...NEW_TICKET });
+    expect(t.state().tickets).toMatchObject({
+      ids: [created.id, 'r1', 'p3', 'p1', 'p2'],
+      total: 5,
+    });
+    // the next page adds nothing twice
+    await t.support.tickets.list({ cursor: 'p2' });
+    expect(t.state().tickets.ids).toEqual([created.id, 'r1', 'p3', 'p1', 'p2']);
+  });
+
+  it('follows a filtered list with pages still to come by the status the ticket had', async () => {
+    const t = setup({ backend: { pageSize: 2, tickets: SEEDS, autoReply: true } });
+    await t.support.tickets.list({ status: 'pending' });
+    expect(t.state().tickets).toMatchObject({ ids: ['p1', 'p2'], total: 3, hasMore: true });
+    // p3 was read as pending (so it was one of the three) and is closed now: two remain
+    await t.support.tickets.get('p3');
+    expect(t.state().tickets).toMatchObject({ ids: ['p1', 'p2'], total: 3 });
+    await t.support.tickets.close('p3');
+    expect(t.state().tickets).toMatchObject({ ids: ['p1', 'p2'], total: 2 });
+    // r1 was resolved; the reply (answered by an agent at once) makes it pending: one more, on top
+    await t.support.tickets.get('r1');
+    await t.support.tickets.reply('r1', { message: 'It happened again.' });
+    expect(t.state().tickets).toMatchObject({ ids: ['r1', 'p1', 'p2'], total: 3 });
+    // p1 stays pending after a reply: counted as before, moved to the top
+    await t.support.tickets.reply('p1', { message: 'Hello?' });
+    expect(t.state().tickets).toMatchObject({ ids: ['p1', 'r1', 'p2'], total: 3 });
+  });
+
+  it('counts a ticket that enters a complete filtered list, and one that leaves it', async () => {
+    const t = setup({ backend: { tickets: SEEDS } });
+    await t.support.tickets.list({ status: 'closed' });
+    expect(t.state().tickets).toMatchObject({ ids: [], total: 0, hasMore: false });
+    await t.support.tickets.close('p2');
+    expect(t.state().tickets).toMatchObject({ ids: ['p2'], total: 1 });
+    await t.support.tickets.list({ status: 'pending' });
+    expect(t.state().tickets).toMatchObject({ ids: ['p1', 'p3'], total: 2 });
+    await t.support.tickets.close('p1');
+    expect(t.state().tickets).toMatchObject({ ids: ['p3'], total: 1 });
+  });
+
+  it('is not reordered by a write that changed nothing', async () => {
+    const t = setup();
+    await t.support.tickets.list();
+    // tkt_3 is closed already: the backend leaves it where it is, and so does the cached list
+    const closed = await t.support.tickets.close('tkt_3');
+    expect(closed.updatedAt).toBe('2026-10-03T05:10:00Z');
+    expect(t.state().tickets).toMatchObject({ ids: SEEDED, total: 3 });
+    expect(t.emitted('support:ticketUpdated').map((e) => e.payload.reason)).toEqual(['closed']);
+    expect((await t.support.tickets.list()).items.map((x) => x.id)).toEqual(SEEDED);
+  });
+});
+
+// ── what belongs to one customer ─────────────────────────────────────────────────────────────────
+
+describe('what belongs to one customer', () => {
+  it('never reaches the response cache, whatever the caller asks for', async () => {
+    const t = setup();
+    const cache = { ttlMs: 60 * MINUTE_MS };
+    await t.support.tickets.list({}, { cache });
+    await t.support.tickets.get('tkt_1', { cache });
+    // a cached create would answer the second call with the first ticket and send nothing
+    const first = await t.support.tickets.create({ ...NEW_TICKET }, { cache });
+    const second = await t.support.tickets.create({ ...NEW_TICKET }, { cache });
+    expect(second.id).not.toBe(first.id);
+    expect(t.db.collection('tickets').size).toBe(5);
+    await t.support.tickets.reply(first.id, { message: 'One more thing.' }, { cache });
+    await t.support.tickets.reply(first.id, { message: 'One more thing.' }, { cache });
+    expect(t.db.collection('tickets').get(first.id).messages).toHaveLength(3);
+    await t.support.tickets.close(first.id, { cache });
+    const tokens = [
+      await t.support.chat.token({}, { cache }),
+      await t.support.chat.token({}, { cache }),
+    ];
+    expect(tokens[1].token).not.toBe(tokens[0].token);
+
+    expect(t.storage.keys().filter((k) => k.startsWith('cache:'))).toEqual([]);
+    const stored = JSON.stringify(t.storage.keys().map((k) => t.storage.get(k)));
+    expect(stored).not.toContain('Damaged suitcase');
+    expect(stored).not.toContain('mock-chat');
+    expect(t.emitted('http:response').map((e) => e.payload.fromCache)).not.toContain(true);
+
+    // another user signs in: the same calls are answered by the backend, not by a cache
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    const before = calls(t).length;
+    await t.support.tickets.list({}, { cache });
+    await t.support.tickets.get('tkt_1', { cache });
+    expect(calls(t).slice(before)).toEqual([
+      'GET /v1/support/tickets',
+      'GET /v1/support/tickets/tkt_1',
+    ]);
+  });
+
+  it('lets the caller cache the contact options, which are the same for everyone', async () => {
+    const t = setup();
+    const cache = { ttlMs: 60 * MINUTE_MS };
+    const first = await t.support.contactOptions({ market: 'IN' }, { cache });
+    expect(await t.support.contactOptions({ market: 'IN' }, { cache })).toEqual(first);
+    expect(calls(t)).toEqual(['GET /v1/support/contact-options?market=IN']);
+  });
+
+  it('is never answered by a request of the previous user that is still in flight', async () => {
+    const t = setup();
+    let hits = 0;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get(`${BASE}/v1/support/tickets`, async () => {
+        hits += 1;
+        const mine = hits;
+        if (mine === 1) await gate;
+        return HttpResponse.json({ data: [{ id: `tkt_of_request_${mine}`, messages: [] }] });
+      })
+    );
+    // a tag of the caller's own keeps the first request out of the module's abort
+    const previous = t.support.tickets.list({}, { tag: 'mine' });
+    await until(() => hits === 1);
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    // an identical GET: http would hand it the answer of the one in flight
+    const current = await t.support.tickets.list({}, { dedupe: true });
+    expect(hits).toBe(2);
+    expect(current.items.map((x) => x.id)).toEqual(['tkt_of_request_2']);
+    release();
+    expect((await previous).items.map((x) => x.id)).toEqual(['tkt_of_request_1']);
+    expect(t.state().tickets.ids).toEqual(['tkt_of_request_2']);
+    expect(Object.keys(t.state().tickets.byId)).toEqual(['tkt_of_request_2']);
+  });
+
+  it('sends two identical reads as two requests', async () => {
+    const t = setup();
+    const { seen } = wire();
+    const [a, b] = await Promise.all([
+      t.support.tickets.get('tkt_1'),
+      t.support.tickets.get('tkt_1', { dedupe: true }),
+    ]);
+    expect(a).toEqual(b);
+    // what reached the backend, not what the client was asked for
+    expect(seen.map((x) => `${x.method} ${x.path}`)).toEqual([
+      'GET /v1/support/tickets/tkt_1',
+      'GET /v1/support/tickets/tkt_1',
+    ]);
   });
 });
 

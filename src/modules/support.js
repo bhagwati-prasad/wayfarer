@@ -5,20 +5,26 @@
  * optional file attachments, list by status with cursor paging, read, reply, close), callback
  * requests, the short‑lived token that boots a third‑party chat widget, and `faq`, which delegates
  * to `content.faq`. Every call goes through `ctx.http` with the path of `ctx.endpoints` (tags
- * `support` and `support.tickets`); a ticket or reply with attachments travels as multipart form
- * data through `http.upload`, anything else as JSON, and the attachment limits (count, size per
- * file, total size, media types; defaults below, overridable through `bootstrap.limits.attachments`)
- * are checked before anything is sent. Tickets seen in any answer are kept in the `support` slice
- * (`{ tickets: { byId, ids, cursor, hasMore, total, loaded, status } }`, memory only, flagged
- * `secret`, dropped when another user signs in) and `support:ticketUpdated` is emitted after a
- * create, a reply and a close. It must not keep module‑level mutable state, start timers, touch
- * `window` / `document` / storage, call `fetch` itself, cache or log the chat token, persist
- * anything, log through `console`, or throw anything but the classes of `src/errors/index.js`;
- * its one listener (session changes) is released by `destroy()`.
+ * `support` and `support.tickets`); a new ticket travels as multipart form data through
+ * `http.upload` (as the spec asks; JSON only where `FormData` does not exist and nothing is
+ * attached), a reply as multipart when files are attached and as JSON otherwise, and the attachment
+ * limits (count, size per file, total size, media types; defaults below, overridable through
+ * `bootstrap.limits.attachments`) are checked before anything is sent. Whatever belongs to one
+ * customer (tickets, callbacks, chat tokens) is requested with `cache: false` and `dedupe: false`,
+ * so it never reaches the response cache and is never answered by another user's request in
+ * flight; every write carries an `Idempotency-Key` of its own. Tickets seen in any answer are kept
+ * in the `support` slice (`{ tickets: { byId, ids, cursor, hasMore, total, loaded, status } }`,
+ * memory only, flagged `secret`, dropped when another user signs in): an answer that was overtaken
+ * by a newer one (a slow read behind a reply, an older list behind the latest) does not replace
+ * what is stored, and `support:ticketUpdated` is emitted after a create, a reply and a close. It
+ * must not keep module‑level mutable state, start timers, touch `window` / `document` / storage,
+ * call `fetch` itself, cache or log the chat token, persist anything, log through `console`, or
+ * throw anything but the classes of `src/errors/index.js`; its one listener (session changes) is
+ * released by `destroy()`.
  */
 
 import { AbortError, ApiError, UnsupportedError, ValidationError } from '../errors/index.js';
-import { uuid } from '../utils/id.js';
+import { idempotencyKey as derivedKey, uuid } from '../utils/id.js';
 import { clone, deepFreeze, isPlainObject } from '../utils/object.js';
 import { isPhone } from '../utils/validation.js';
 
@@ -172,7 +178,8 @@ const EXTENSION_TYPES = Object.freeze({
 const MARKET_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/;
 const MEDIA_TYPE_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/(\*|[a-z0-9][a-z0-9!#$&^_.+-]*)$/;
 /** ISO‑8601 timestamp with a UTC offset (seconds and fraction optional). */
-const DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
+const DATE_TIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
 /** What `isPhone` ignores inside a national number. */
 const PHONE_SEPARATORS_RE = /[\s().-]/g;
 // eslint-disable-next-line no-control-regex
@@ -217,6 +224,91 @@ function hasOwn(o, key) {
 /** @param {unknown} v @returns {v is Attachment} whether `v` is a `Blob` / `File` (feature‑detected) */
 function isBlob(v) {
   return typeof Blob !== 'undefined' && v instanceof Blob;
+}
+
+/** @param {unknown} v @returns {v is Date} whether `v` is a `Date`, of this realm or another */
+function isDate(v) {
+  return Object.prototype.toString.call(v) === '[object Date]';
+}
+
+/**
+ * Whether `text` is an ISO‑8601 timestamp with a UTC offset that names a real instant: a day its
+ * month has (`Date.parse` alone rolls 30 February over into March), an hour up to 23, minutes and
+ * seconds up to 59, an offset within a day.
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isDateTime(text) {
+  const m = DATE_TIME_RE.exec(text);
+  if (!m) return false;
+  const [year, month, day, hour, minute] = [m[1], m[2], m[3], m[4], m[5]].map(Number);
+  const second = m[6] === undefined ? 0 : Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return false;
+  // day 0 of the next month is the last day of this one
+  if (day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return false;
+  if (m[7] !== undefined && (Number(m[7]) > 23 || Number(m[8]) > 59)) return false;
+  return Number.isFinite(Date.parse(text));
+}
+
+/**
+ * Set `key` on `target` as an own data property; a plain assignment of the key `__proto__` would
+ * swap the prototype of `target` instead.
+ * @param {object} target @param {string} key @param {unknown} value
+ */
+function setOwn(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * @param {Readonly<Record<string, Readonly<Ticket>>>} byId @param {string} id
+ * @returns {Readonly<Ticket>|undefined} the stored ticket `id` (own entries only)
+ */
+function ownTicket(byId, id) {
+  return hasOwn(byId, id) ? byId[id] : undefined;
+}
+
+/**
+ * `byId` with `tickets` put in (a new frozen map; whatever the id, it becomes an own entry).
+ * @param {Readonly<Record<string, Readonly<Ticket>>>} byId @param {Readonly<Ticket>[]} tickets
+ * @returns {Readonly<Record<string, Readonly<Ticket>>>}
+ */
+function withTickets(byId, tickets) {
+  /** @type {Record<string, Readonly<Ticket>>} */
+  const out = {};
+  for (const key of Object.keys(byId)) setOwn(out, key, byId[key]);
+  for (const ticket of tickets) setOwn(out, ticket.id, ticket);
+  return Object.freeze(out);
+}
+
+/**
+ * Which of two copies of one ticket is the later one: by `updatedAt`, then by the length of the
+ * conversation (it only grows).
+ * @param {Readonly<Ticket>} a @param {Readonly<Ticket>} b
+ * @returns {number} positive when `a` is later, negative when `b` is, `0` when they cannot be told apart
+ */
+function compareAge(a, b) {
+  const at = Date.parse(a.updatedAt);
+  const bt = Date.parse(b.updatedAt);
+  if (Number.isFinite(at) && Number.isFinite(bt) && at !== bt) return at - bt;
+  return a.messages.length - b.messages.length;
+}
+
+/**
+ * @param {Readonly<Ticket>|undefined} a @param {Readonly<Ticket>} b
+ * @returns {boolean} whether `a` shows the ticket as `b` does (same update, status and conversation length)
+ */
+function sameVersion(a, b) {
+  return (
+    !!a &&
+    a.updatedAt === b.updatedAt &&
+    a.status === b.status &&
+    a.messages.length === b.messages.length
+  );
 }
 
 /**
@@ -561,8 +653,9 @@ function asTicket(raw) {
 }
 
 /**
- * One page of tickets out of a response: the rows are `data` (an array) or `data.items`; cursor,
- * `hasMore` and `total` come from the payload, else from the envelope `meta`.
+ * One page of tickets out of a response: the rows are `data` (an array) or `data.items` (a ticket
+ * listed twice counts once); cursor, `hasMore` and `total` come from the payload, else from the
+ * envelope `meta`, and `hasMore` is only ever `true` next to a cursor.
  * @param {{ data?: unknown, meta?: Record<string, unknown> }} res
  * @returns {{ items: Readonly<Ticket>[], cursor: string|null, hasMore: boolean, total: number|null }}
  * @throws {ApiError}
@@ -571,7 +664,15 @@ function asTicketPage(res) {
   const data = res.data;
   const rows = Array.isArray(data) ? data : isPlainObject(data) ? data.items : undefined;
   if (!Array.isArray(rows)) throw malformed('ticket list');
-  const items = /** @type {Readonly<Ticket>[]} */ (rows.map(toTicket).filter(Boolean));
+  /** @type {Readonly<Ticket>[]} */
+  const items = [];
+  const seen = new Set();
+  for (const row of rows) {
+    const ticket = toTicket(row);
+    if (!ticket || seen.has(ticket.id)) continue;
+    seen.add(ticket.id);
+    items.push(ticket);
+  }
   const meta = isPlainObject(res.meta) ? res.meta : {};
   const own = isPlainObject(data) ? data : {};
   const pick = (/** @type {string} */ key) => (own[key] !== undefined ? own[key] : meta[key]);
@@ -581,7 +682,8 @@ function asTicketPage(res) {
   return {
     items,
     cursor,
-    hasMore: typeof more === 'boolean' ? more : cursor !== null,
+    // without a cursor there is no way to ask for more, whatever the backend claims
+    hasMore: cursor !== null && more !== false,
     total:
       typeof total === 'number' && Number.isFinite(total) && total >= 0 ? Math.floor(total) : null,
   };
@@ -624,8 +726,10 @@ function asChatToken(data) {
  * Create the `support` module (`client.support`). Registers the `support` slice (memory only,
  * flagged `secret`: a ticket carries what the customer wrote, so it stays out of
  * `store.snapshot()` and devtools payloads) and listens to `auth:login|logout|expired` to drop the
- * tickets of a previous user. Every function is guarded under `support.<fn>`: `support.tickets.*`
- * is `'auth'` in the default policy, the rest `'open'` (docs/api/01-core.md §1.1).
+ * tickets of a previous user and abort their requests (the ticket functions check the session
+ * again when they are called). Every function is guarded under `support.<fn>`:
+ * `support.tickets.*` is `'auth'` in the default policy, the rest `'open'`
+ * (docs/api/01-core.md §1.1).
  * Effects: state `support` (initial) · listener on `ctx.events` until `destroy()`.
  * @param {ModuleContext} ctx
  * @returns {SupportApi}
@@ -636,6 +740,13 @@ export function createSupportModule(ctx) {
   let destroyed = false;
   /** Bumped when the signed‑in user changes: an answer of an older generation never reaches the store. */
   let generation = 0;
+  /** Counts the writes to the ticket store; a request notes it when it starts. */
+  let tick = 0;
+  /** Ticket id → `tick` of the write its stored copy came from (to spot an answer that was overtaken). */
+  const stamps = new Map();
+  /** `tickets.list` calls started, and the one whose first page the cached list came from. */
+  let listSeq = 0;
+  let listApplied = 0;
 
   // ── session ──
 
@@ -649,12 +760,28 @@ export function createSupportModule(ctx) {
 
   let owner = sessionKey();
 
-  /** Another user (or nobody) is signed in now: forget the tickets of the previous one. */
-  function onSessionChange() {
+  /**
+   * Another user (or nobody) may be signed in now: forget the tickets of the previous one and stop
+   * their requests. Runs on `auth:login|logout|expired` and at the start of every ticket function,
+   * so a call made from a listener that hears of the login before this module does is already made
+   * for the new user. On an event, a sign‑out always counts, and so does a login whose user is
+   * unknown: it cannot be told from another user's. Without one, a user who merely became known
+   * (the session was restored first, the profile arrived later) is the same customer; were it a
+   * login after all, its event resets the tickets.
+   * @param {{ type?: string }} [event]
+   */
+  function syncSession(event) {
+    if (destroyed) return;
+    const type = isPlainObject(event) ? event.type : undefined;
     const next = sessionKey();
-    if (next === owner) return;
+    const replaced = type
+      ? type === 'auth:logout' || next !== owner || (next === '' && type === 'auth:login')
+      : next !== owner && !(owner === '' && next);
+    if (!replaced) return;
     owner = next;
     generation += 1;
+    stamps.clear();
+    listApplied = listSeq;
     try {
       ctx.http.abort(TICKETS_TAG, 'session_changed');
     } catch {
@@ -665,7 +792,7 @@ export function createSupportModule(ctx) {
     });
   }
 
-  const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
+  const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], syncSession);
 
   // ── state ──
 
@@ -712,27 +839,62 @@ export function createSupportModule(ctx) {
   }
 
   /**
-   * Store one ticket. In a loaded list it is dropped once its status no longer matches the filter;
-   * `front` (a ticket that was just created, answered or closed) moves it to the top, since the
-   * list is ordered by last update.
-   * @param {Readonly<Ticket>} ticket @param {string} action @param {boolean} front
+   * Whether an answer may replace the stored copy of its ticket. It always may, unless another
+   * answer about the same ticket was stored while its request was on its way (`began` is the
+   * `tick` the request started at): then the two are told apart by what they carry — a read gives
+   * way unless it is strictly later (it may have been taken before the write that overtook it),
+   * the answer of a write gives way only to a strictly later copy.
+   * @param {Readonly<Ticket>|undefined} stored @param {Readonly<Ticket>} ticket
+   * @param {number} began @param {boolean} write
+   * @returns {boolean}
    */
-  function putTicket(ticket, action, front) {
+  function admits(stored, ticket, began, write) {
+    if (!stored || (stamps.get(ticket.id) || 0) <= began) return true;
+    const order = compareAge(ticket, stored);
+    return write ? order >= 0 : order > 0;
+  }
+
+  /**
+   * Store one ticket, unless a later copy overtook it (see `admits`), and keep a loaded list in
+   * step: the ticket leaves the list once its status no longer matches the filter; one that was
+   * just created, or that a reply or a close changed (`how: 'changed'`; closing a closed ticket
+   * changes nothing), moves to the top, since the list is ordered by last update, and `total`
+   * follows when the ticket is new to the list or left it. Whether a ticket that is not among the
+   * loaded pages was counted already is known for a complete list (it was not) and for an
+   * unfiltered one (every existing ticket is); for a filtered list with pages still to come, the
+   * status of the stored copy decides.
+   * @param {Readonly<Ticket>} ticket @param {string} action
+   * @param {'read'|'created'|'changed'} how @param {number} began
+   */
+  function putTicket(ticket, action, how, began) {
+    if (destroyed) return;
+    const prev = ownTicket(slice().tickets.byId, ticket.id);
+    if (!admits(prev, ticket, began, how !== 'read')) return;
+    tick += 1;
+    stamps.set(ticket.id, tick);
     commit(
       (s) => {
         const t = s.tickets;
-        const byId = Object.freeze({ ...t.byId, [ticket.id]: ticket });
+        const byId = withTickets(t.byId, [ticket]);
         let ids = t.ids;
         let total = t.total;
         if (t.loaded) {
           const listed = ids.includes(ticket.id);
           const matches = t.status === null || t.status === ticket.status;
-          if (!matches && listed) {
+          if (listed && !matches) {
             ids = Object.freeze(ids.filter((id) => id !== ticket.id));
             if (total !== null) total = Math.max(0, total - 1);
-          } else if (matches && front && ids[0] !== ticket.id) {
-            ids = Object.freeze([ticket.id, ...ids.filter((id) => id !== ticket.id)]);
-            if (!listed && total !== null) total += 1;
+          } else if (how === 'created' || (how === 'changed' && !sameVersion(prev, ticket))) {
+            let counted = listed;
+            if (!listed && how !== 'created' && t.hasMore) {
+              counted = t.status === null || (!!prev && prev.status === t.status);
+            }
+            if (total !== null && counted !== matches) {
+              total = Math.max(0, total + (matches ? 1 : -1));
+            }
+            if (matches && ids[0] !== ticket.id) {
+              ids = Object.freeze([ticket.id, ...ids.filter((id) => id !== ticket.id)]);
+            }
           }
         }
         return { ...s, tickets: Object.freeze({ ...t, byId, ids, total }) };
@@ -742,14 +904,37 @@ export function createSupportModule(ctx) {
   }
 
   /**
-   * Store a ticket that changed and announce it; skipped when the user changed meanwhile.
-   * @param {Readonly<Ticket>} ticket @param {number} gen @param {TicketUpdate['reason']} reason
+   * A write was applied that the store could not be told about (its answer was unusable, the
+   * ticket could not be read back): the cached list is marked not loaded, so the next
+   * `tickets.list` fetches what is missing. Skipped when the user changed meanwhile.
+   * @param {number} gen
    */
-  function settle(ticket, gen, reason) {
+  function markUnread(gen) {
     if (!isCurrent(gen)) return;
-    putTicket(ticket, `support/tickets/${reason}`, true);
+    commit(
+      (s) =>
+        s.tickets.loaded ? { ...s, tickets: Object.freeze({ ...s.tickets, loaded: false }) } : s,
+      { action: 'support/tickets/unread' }
+    );
+  }
+
+  /**
+   * Store a ticket that changed and announce it (with the stored copy, should a later one have
+   * overtaken this answer); skipped when the user changed meanwhile.
+   * @param {Readonly<Ticket>} ticket @param {number} gen @param {number} began
+   * @param {TicketUpdate['reason']} reason
+   */
+  function settle(ticket, gen, began, reason) {
+    if (!isCurrent(gen)) return;
+    putTicket(
+      ticket,
+      `support/tickets/${reason}`,
+      reason === 'created' ? 'created' : 'changed',
+      began
+    );
+    const stored = ownTicket(slice().tickets.byId, ticket.id) || ticket;
     /** @type {TicketUpdate} */
-    const payload = { reason, id: ticket.id, ticket: clone(ticket) };
+    const payload = { reason, id: ticket.id, ticket: clone(stored) };
     ctx.events.emit(EVENT, payload);
   }
 
@@ -772,14 +957,28 @@ export function createSupportModule(ctx) {
   }
 
   /**
-   * Options of a `POST` that creates something: an `Idempotency-Key` of its own for this call
-   * (unless the caller brought one), so the retry policy of `http` may repeat it after a network
-   * failure without the backend applying it twice (CONTRIBUTING §4).
+   * Options of a request about one customer (tickets, callbacks, chat tokens), whatever the caller
+   * asked for: never written to or answered from the response cache of `http` — it is keyed by
+   * method and URL, not by user, and backed by storage — and never joined to an identical request
+   * in flight, which may be another user's.
+   * @param {string} tag @param {RequestOpts} opts @param {Record<string, unknown>} [extra]
+   * @returns {Record<string, unknown>}
+   */
+  function privateOpts(tag, opts, extra) {
+    return requestOpts(tag, opts, { ...(extra || {}), cache: false, dedupe: false });
+  }
+
+  /**
+   * Options of a `POST` that changes something: private (see `privateOpts`), with an
+   * `Idempotency-Key` of its own for this call (unless the caller brought one), so the retry
+   * policy of `http` may repeat it after a network failure without the backend applying it twice
+   * (CONTRIBUTING §4). The key is never derived from the request: two calls are two intents, and a
+   * backend that remembers keys would answer the second with the stored result of the first.
    * @param {string} tag @param {RequestOpts} opts @param {Record<string, unknown>} [extra]
    * @returns {Record<string, unknown>}
    */
   function onceOpts(tag, opts, extra) {
-    return requestOpts(tag, opts, {
+    return privateOpts(tag, opts, {
       idempotencyKey: isNil(opts.idempotencyKey) ? `support-${uuid()}` : opts.idempotencyKey,
       ...(extra || {}),
     });
@@ -802,39 +1001,69 @@ export function createSupportModule(ctx) {
   }
 
   /**
-   * Send a ticket message: multipart through `http.upload` when files are attached, JSON otherwise.
+   * Send a ticket message. Multipart through `http.upload` when files are attached or `multipart`
+   * is asked for (and `FormData` exists), JSON otherwise. `http` cannot derive an idempotency key
+   * from form data, so `opts.idempotencyKey: true` is resolved here, from the fields and the
+   * name, size and type of every file.
    * @param {string} path @param {Record<string, string|undefined>} fields
-   * @param {Attachment[]} files @param {RequestOpts} opts
+   * @param {Attachment[]} files @param {RequestOpts} opts @param {boolean} multipart
    */
-  function send(path, fields, files, opts) {
-    if (files.length > 0) {
-      return ctx.http.upload(path, toForm(fields, files), onceOpts(TICKETS_TAG, opts));
-    }
+  function send(path, fields, files, opts, multipart) {
     /** @type {Record<string, string>} */
     const body = {};
     for (const key of Object.keys(fields)) {
       const value = fields[key];
       if (value !== undefined) body[key] = value;
     }
-    return ctx.http.post(path, body, onceOpts(TICKETS_TAG, opts));
+    if (files.length === 0 && !(multipart && typeof FormData !== 'undefined')) {
+      return ctx.http.post(path, body, onceOpts(TICKETS_TAG, opts));
+    }
+    const form = toForm(body, files);
+    const key =
+      opts.idempotencyKey === true
+        ? derivedKey(`support:${path}`, {
+            ...body,
+            attachments: files.map((f) => [str(f.name) || '', f.size, mediaTypeOf(f)]),
+          })
+        : undefined;
+    return ctx.http.upload(
+      path,
+      form,
+      onceOpts(TICKETS_TAG, opts, key ? { idempotencyKey: key } : undefined)
+    );
   }
 
   /**
-   * The ticket out of an answer about ticket `id`; read back (same signal, timeout, headers and
-   * tag) when the backend answered with something else (the new message, nothing).
-   * @param {unknown} data @param {string} id @param {RequestOpts} opts
+   * The ticket out of the answer to a write about ticket `id`; read back (same signal, timeout,
+   * headers and tag) when the backend answered with something else (the new message, nothing).
+   * The write was applied by then: should the ticket not be readable, the cached list is marked
+   * not loaded (the next `tickets.list` fetches what the store could not be given) and the
+   * failure is passed on. Nothing is read back once the module is destroyed or the user changed.
+   * @param {unknown} data @param {string} id @param {RequestOpts} opts @param {number} gen
    * @returns {Promise<Readonly<Ticket>>}
+   * @throws {AbortError} when the module was destroyed or the session changed meanwhile
    */
-  async function ticketFrom(data, id, opts) {
+  async function ticketFrom(data, id, opts, gen) {
     const ticket = toTicket(data);
     if (ticket && ticket.id === id) return ticket;
+    alive();
+    if (!isCurrent(gen)) {
+      throw new AbortError('The session changed before the ticket was read back', {
+        reason: 'session_changed',
+      });
+    }
     // what the caller meant for the write does not belong on the read
     const { idempotencyKey: _key, query: _query, ...rest } = opts;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('support.tickets.get', { id }),
-      requestOpts(TICKETS_TAG, rest, { cache: false })
-    );
-    return asTicket(res.data);
+    try {
+      const res = await ctx.http.get(
+        ctx.endpoints.get('support.tickets.get', { id }),
+        privateOpts(TICKETS_TAG, rest)
+      );
+      return asTicket(res.data);
+    } catch (e) {
+      markUnread(gen);
+      throw e;
+    }
   }
 
   // ── contact options ──
@@ -873,18 +1102,20 @@ export function createSupportModule(ctx) {
   // ── tickets ──
 
   /**
-   * Open a support ticket. With `attachments` the request is multipart form data (fields
-   * `category`, `subject`, `message`, `bookingId`, files under `attachments`), else JSON. The
-   * attachment limits are checked first. Effects: net `POST /v1/support/tickets` · state
-   * `support.tickets` · emit `support:ticketUpdated`.
+   * Open a support ticket. The request is multipart form data (fields `category`, `subject`,
+   * `message`, `bookingId`, files under `attachments`); only where `FormData` does not exist is a
+   * ticket without attachments sent as JSON. The attachment limits are checked first. Effects: net
+   * `POST /v1/support/tickets` (multipart) · state `support.tickets` · emit `support:ticketUpdated`.
    * @param {{ bookingId?: string, category: string, subject: string, message: string, attachments?: Attachment[] }} params
    * @param {RequestOpts} [opts]
    * @returns {Promise<Ticket>}
    * @throws {ValidationError} for a missing / over‑long field or attachments beyond the limits
    * @throws {UnsupportedError} for attachments where `FormData` does not exist
+   * @throws {ApiError} `INVALID_RESPONSE` when the backend accepted the ticket without answering it
    */
   async function createTicket(params, opts = {}) {
     alive();
+    syncSession();
     const p = requireObject(params, 'params');
     /** @type {ValidationIssue[]} */
     const issues = [];
@@ -896,21 +1127,30 @@ export function createSupportModule(ctx) {
     if (issues.length > 0) throw invalid(issues);
     const r = optsOf(opts);
     const gen = generation;
+    const began = tick;
     const res = await send(
       ctx.endpoints.get('support.tickets.create'),
       { category, subject, message, bookingId },
       files,
-      r
+      r,
+      true
     );
-    const ticket = asTicket(res.data);
-    settle(ticket, gen, 'created');
+    const ticket = toTicket(res.data);
+    if (!ticket) {
+      // the backend took the ticket (2xx) without showing it: the cached list is behind
+      markUnread(gen);
+      throw malformed('ticket');
+    }
+    settle(ticket, gen, began, 'created');
     return clone(ticket);
   }
 
   /**
    * One page of the customer's tickets, most recently updated first. Without `cursor` the page
-   * replaces the cached list; with the cursor of the previous page (same `status`) it is appended.
-   * Effects: net `GET /v1/support/tickets` · state `support.tickets`.
+   * replaces the cached list — unless a `tickets.list` that was started later has been answered
+   * already, in which case only the tickets are remembered; with the cursor the cached list
+   * stopped at (same `status`) the page is appended, with any other cursor the cached list is
+   * left alone. Effects: net `GET /v1/support/tickets` · state `support.tickets`.
    * @param {{ status?: TicketStatus, cursor?: string }} [options]
    * @param {RequestOpts} [opts]
    * @returns {Promise<TicketPage>}
@@ -918,6 +1158,7 @@ export function createSupportModule(ctx) {
    */
   async function listTickets(options = {}, opts = {}) {
     alive();
+    syncSession();
     const o = optionalObject(options, 'options');
     /** @type {ValidationIssue[]} */
     const issues = [];
@@ -942,32 +1183,53 @@ export function createSupportModule(ctx) {
     if (issues.length > 0) throw invalid(issues);
     const r = optsOf(opts);
     const gen = generation;
+    const began = tick;
+    listSeq += 1;
+    const seq = listSeq;
     const res = await ctx.http.get(
       ctx.endpoints.get('support.tickets.list'),
-      requestOpts(TICKETS_TAG, r, { query: queryOf(r, { status: status ?? undefined, cursor }) })
+      privateOpts(TICKETS_TAG, r, { query: queryOf(r, { status: status ?? undefined, cursor }) })
     );
     const page = asTicketPage(res);
     if (isCurrent(gen)) {
+      const known = slice().tickets;
+      // a copy that was stored while this page was on its way stays, unless the page has a later one
+      const admitted = page.items.filter((t) =>
+        admits(ownTicket(known.byId, t.id), t, began, false)
+      );
+      if (admitted.length > 0) tick += 1;
+      for (const t of admitted) stamps.set(t.id, tick);
+      const replaces = !cursor && seq >= listApplied;
+      if (replaces) listApplied = seq;
       commit(
         (s) => {
           const before = s.tickets;
-          const append = Boolean(cursor) && before.loaded && before.status === status;
-          let ids = page.items.map((t) => t.id);
-          if (append) {
-            const seen = new Set(before.ids);
-            ids = [...before.ids, ...ids.filter((id) => !seen.has(id))];
+          const byId = withTickets(before.byId, admitted);
+          const appends =
+            Boolean(cursor) &&
+            before.loaded &&
+            before.status === status &&
+            before.cursor === cursor;
+          if (!replaces && !appends) {
+            return admitted.length > 0 ? { ...s, tickets: Object.freeze({ ...before, byId }) } : s;
           }
-          /** @type {Record<string, Readonly<Ticket>>} */
-          const byId = { ...before.byId };
-          for (const ticket of page.items) byId[ticket.id] = ticket;
+          // a ticket whose stored copy has left the filter since is not listed
+          const fits = (/** @type {string} */ id) => status === null || byId[id].status === status;
+          const listed = new Set(appends ? before.ids : []);
+          const ids = appends ? [...before.ids] : [];
+          for (const t of page.items) {
+            if (listed.has(t.id) || !fits(t.id)) continue;
+            listed.add(t.id);
+            ids.push(t.id);
+          }
           return {
             ...s,
             tickets: Object.freeze({
-              byId: Object.freeze(byId),
+              byId,
               ids: Object.freeze(ids),
               cursor: page.cursor,
               hasMore: page.hasMore,
-              total: page.total,
+              total: page.total === null && appends ? before.total : page.total,
               loaded: true,
               status,
             }),
@@ -993,15 +1255,17 @@ export function createSupportModule(ctx) {
    */
   async function getTicket(id, opts = {}) {
     alive();
+    syncSession();
     const key = requireId(id, 'id');
     const r = optsOf(opts);
     const gen = generation;
+    const began = tick;
     const res = await ctx.http.get(
       ctx.endpoints.get('support.tickets.get', { id: key }),
-      requestOpts(TICKETS_TAG, r)
+      privateOpts(TICKETS_TAG, r)
     );
     const ticket = asTicket(res.data);
-    if (isCurrent(gen)) putTicket(ticket, 'support/tickets/get', false);
+    if (isCurrent(gen)) putTicket(ticket, 'support/tickets/get', 'read', began);
     return clone(ticket);
   }
 
@@ -1018,6 +1282,7 @@ export function createSupportModule(ctx) {
    */
   async function replyTicket(id, params, opts = {}) {
     alive();
+    syncSession();
     const key = requireId(id, 'id');
     const p = requireObject(params, 'params');
     /** @type {ValidationIssue[]} */
@@ -1027,14 +1292,16 @@ export function createSupportModule(ctx) {
     if (issues.length > 0) throw invalid(issues);
     const r = optsOf(opts);
     const gen = generation;
+    const began = tick;
     const res = await send(
       ctx.endpoints.get('support.tickets.reply', { id: key }),
       { message },
       files,
-      r
+      r,
+      false
     );
-    const ticket = await ticketFrom(res.data, key, r);
-    settle(ticket, gen, 'replied');
+    const ticket = await ticketFrom(res.data, key, r, gen);
+    settle(ticket, gen, began, 'replied');
     return clone(ticket);
   }
 
@@ -1048,28 +1315,27 @@ export function createSupportModule(ctx) {
    */
   async function closeTicket(id, opts = {}) {
     alive();
+    syncSession();
     const key = requireId(id, 'id');
     const r = optsOf(opts);
     const gen = generation;
-    // closing is idempotent by nature: the key is derived from the path, so a repeat is recognised
+    const began = tick;
     const res = await ctx.http.post(
       ctx.endpoints.get('support.tickets.close', { id: key }),
       undefined,
-      requestOpts(TICKETS_TAG, r, {
-        idempotencyKey: isNil(r.idempotencyKey) ? true : r.idempotencyKey,
-      })
+      onceOpts(TICKETS_TAG, r)
     );
-    const ticket = await ticketFrom(res.data, key, r);
-    settle(ticket, gen, 'closed');
+    const ticket = await ticketFrom(res.data, key, r, gen);
+    settle(ticket, gen, began, 'closed');
     return clone(ticket);
   }
 
   // ── callback ──
 
   /**
-   * Ask an agent to call back. `preferredTime` is an ISO‑8601 timestamp with a UTC offset (or a
-   * `Date`) in the future; without it the backend picks the next free slot. Effects: net
-   * `POST /v1/support/callbacks`.
+   * Ask an agent to call back. `preferredTime` is an ISO‑8601 timestamp with a UTC offset (sent as
+   * written, so the offset the customer meant survives) or a `Date`, in the future; without it the
+   * backend picks the next free slot. Effects: net `POST /v1/support/callbacks`.
    * @param {{ phone: Phone, preferredTime?: DateTime|Date, bookingId?: string, topic?: string }} params
    * @param {RequestOpts} [opts]
    * @returns {Promise<CallbackTicket>}
@@ -1112,10 +1378,10 @@ export function createSupportModule(ctx) {
       const given = p.preferredTime;
       /** @type {string|undefined} */
       let at;
-      if (given instanceof Date) {
+      if (isDate(given)) {
         if (Number.isFinite(given.getTime())) at = given.toISOString();
-      } else if (typeof given === 'string' && DATE_TIME_RE.test(given.trim())) {
-        if (Number.isFinite(Date.parse(given.trim()))) at = given.trim();
+      } else if (typeof given === 'string' && isDateTime(given.trim())) {
+        at = given.trim();
       }
       if (!at) {
         issues.push(
@@ -1169,7 +1435,7 @@ export function createSupportModule(ctx) {
     const res = await ctx.http.post(
       ctx.endpoints.get('support.chat.token'),
       bookingId ? { bookingId } : {},
-      onceOpts(TAG, r, { cache: false })
+      onceOpts(TAG, r)
     );
     return asChatToken(res.data);
   }
@@ -1211,6 +1477,7 @@ export function createSupportModule(ctx) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    stamps.clear();
     if (typeof offSession === 'function') offSession();
     for (const tag of [TAG, TICKETS_TAG]) {
       try {

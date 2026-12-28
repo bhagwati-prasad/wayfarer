@@ -482,6 +482,29 @@ describe('POST /v1/support/tickets', () => {
     expect(JSON.stringify(db.collection('tickets').get('tkt_4')).length).toBeLessThan(1000);
   });
 
+  it('stores the text of a multipart field as it was typed', async () => {
+    backend();
+    // a multipart encoder writes every line break as CR LF, whatever the customer typed
+    const typed = 'Line one\nline two\n\nline four';
+    const viaForm = await call('POST', '/v1/support/tickets', {
+      body: form({ ...NEW_TICKET, message: typed }),
+    });
+    const viaJson = await call('POST', '/v1/support/tickets', {
+      body: { ...NEW_TICKET, message: typed },
+    });
+    expect(viaForm.status).toBe(201);
+    expect(viaForm.json.data.messages[0].text).toBe(typed);
+    expect(viaJson.json.data.messages[0].text).toBe(typed);
+    // and the limit counts what was typed: 5000 characters with line breaks still fit
+    const long = `${'m'.repeat(2499)}\n${'m'.repeat(2498)}\nm`;
+    expect(long).toHaveLength(5000);
+    const atLimit = await call('POST', '/v1/support/tickets/tkt_1/messages', {
+      body: form({ message: long }),
+    });
+    expect(atLimit.status).toBe(201);
+    expect(atLimit.json.data.messages.at(-1).text).toBe(long);
+  });
+
   it('keeps the attachment references of a JSON body', async () => {
     backend();
     const refs = ['https://cdn.ota.com/support/attachments/att_9/photo.png'];
@@ -530,7 +553,19 @@ describe('POST /v1/support/tickets', () => {
       body: { ...NEW_TICKET, bookingId: 'bkg_missing' },
     });
     expectProblem(missing, 404, 'NOT_FOUND');
+    // a booking id is a string (a number is read as one); anything else is not dropped silently
+    for (const bookingId of [{ id: 'bkg_sample' }, ['bkg_sample'], true]) {
+      const res = await call('POST', '/v1/support/tickets', {
+        body: { ...NEW_TICKET, bookingId },
+      });
+      expectProblem(res, 422, 'VALIDATION_FAILED');
+      expect(pointers(res)).toEqual(['/bookingId:type']);
+    }
     expect((await call('GET', '/v1/support/tickets')).json.meta.total).toBe(3);
+    const numbered = await call('POST', '/v1/support/tickets', {
+      body: { ...NEW_TICKET, bookingId: 4711 },
+    });
+    expect(numbered.json.data.bookingId).toBe('4711');
   });
 
   it('enforces the attachment limits', async () => {
@@ -869,6 +904,10 @@ describe('POST /v1/support/callbacks', () => {
       ['tomorrow', 'format'],
       ['2026-12-15T09:30:00', 'format'],
       [1765792800000, 'format'],
+      // no real instant: Date.parse would roll these over (31 November into 1 December, a past day)
+      ['2026-11-31T10:00:00Z', 'format'],
+      ['2026-12-15T24:00:00Z', 'format'],
+      ['2026-12-15T10:00:00+24:00', 'format'],
       ['2026-12-14T10:00:00Z', 'past'],
       [new Date(NOW + 2 * DAY_MS + MINUTE_MS).toISOString(), 'too_far'],
     ];
@@ -888,7 +927,10 @@ describe('POST /v1/support/callbacks', () => {
       [{ phone: '+919811012345' }, ['/phone:format']],
       [{ phone: { countryCode: '0', number: '9811012345' } }, ['/phone:format']],
       [{ phone: { countryCode: '91', number: '12' } }, ['/phone:format']],
+      // E.164: 15 digits at most, dial code included (what the SDK's isPhone accepts)
+      [{ phone: { countryCode: '999', number: '12345678901234' } }, ['/phone:format']],
       [{ phone: { ...PHONE, type: 'pager' } }, ['/phone/type:enum']],
+      [{ phone: PHONE, bookingId: { id: 'bkg_sample' } }, ['/bookingId:type']],
       [{ phone: PHONE, topic: 't'.repeat(201) }, ['/topic:max_length']],
     ];
     for (const [body, expected] of cases) {
@@ -904,6 +946,13 @@ describe('POST /v1/support/callbacks', () => {
     });
     expectProblem(missing, 404, 'NOT_FOUND');
     expect(db.collection('support.callbacks').size).toBe(0);
+    // the longest number the SDK lets through is accepted
+    const longest = { countryCode: '999', number: '123456789012' };
+    expect(isPhone(longest)).toBe(true);
+    expect(isPhone({ countryCode: '999', number: '12345678901234' })).toBe(false);
+    expect((await call('POST', '/v1/support/callbacks', { body: { phone: longest } })).status).toBe(
+      201
+    );
   });
 
   it('answers 409 while a callback is scheduled for the same number', async () => {

@@ -4,8 +4,9 @@
  * `createHandlers(options)` returns the handlers of one stateful, in‑memory backend: the contact
  * options of a market (`market` query parameter, else `X-Market`, else the `default` entry) or of
  * a booking (`bookingId`: the priority line overlay of the fixture), the support tickets of the
- * signed‑in customer (create from JSON or multipart form data with files under `attachments`,
- * list by status with cursor paging — most recently updated first —, read, reply, close),
+ * signed‑in customer (create from JSON or multipart form data with files under `attachments` —
+ * the line breaks of a multipart text field, which travel as CR LF, are stored as typed —, list by
+ * status with cursor paging — most recently updated first —, read, reply, close),
  * callback requests and chat tokens. Tickets live in the `tickets` collection of the mock db
  * (`options.db`, else a private one), seeded once per db with three tickets (pending, resolved,
  * closed) unless records are there already; callbacks and the bookkeeping of this file live in
@@ -21,19 +22,20 @@
  * UNAUTHENTICATED` (unless `requireAuth: false`); an unknown ticket, or the booking id
  * `bkg_missing` on any route that takes one, answers `404 NOT_FOUND`; an invalid body or parameter
  * answers `422 VALIDATION_FAILED` with `errors[]` (`source.pointer` / `source.parameter` names the
- * field — a missing subject, an unknown status or cursor, a malformed phone, a `preferredTime` in
- * the past or more than `maxDaysAhead` days ahead, more than `limits.maxFiles` attachments, a file
- * that is empty, larger than `limits.maxFileBytes` or of a type outside `limits.types` — a part
- * without a media type of its own is judged by the extension of its name —, files larger than
- * `limits.maxTotalBytes` together); a reply to a closed ticket (`reason:
- * 'ticket_closed'`), a callback where the market offers none (`callback_unavailable`) or while one
- * is still scheduled for the same number (`callback_pending`, with `callbackId`) and a chat token
- * where the market has no chat (`chat_unavailable`) answer `409 CONFLICT`; `options.scenarios`
- * (endpoint key or `'*'` → scenario) or the request header `X-Mock-Scenario` select `server-error`
- * (500), `unavailable` (503 + `Retry-After`), `rate-limited` (429 + `Retry-After`) or `empty` (an
- * empty ticket list; ignored by the other routes). Dev / test only: no module‑level mutable state
- * (everything lives in the db of one `createHandlers()` call), it never stores the uploaded bytes
- * and is never imported by `src/index.js`.
+ * field — a missing subject, an unknown status or cursor, a booking id that is neither a string
+ * nor a number, a malformed phone (E.164: 7 to 15 digits in all), a `preferredTime` that names no
+ * real instant (31 November), lies in the past or more than `maxDaysAhead` days ahead, more than
+ * `limits.maxFiles` attachments, a file that is empty, larger than `limits.maxFileBytes` or of a
+ * type outside `limits.types` — a part without a media type of its own is judged by the extension
+ * of its name —, files larger than `limits.maxTotalBytes` together); a reply to a closed ticket
+ * (`reason: 'ticket_closed'`), a callback where the market offers none (`callback_unavailable`)
+ * or while one is still scheduled for the same number (`callback_pending`, with `callbackId`) and
+ * a chat token where the market has no chat (`chat_unavailable`) answer `409 CONFLICT`;
+ * `options.scenarios` (endpoint key or `'*'` → scenario) or the request header `X-Mock-Scenario`
+ * select `server-error` (500), `unavailable` (503 + `Retry-After`), `rate-limited` (429 +
+ * `Retry-After`) or `empty` (an empty ticket list; ignored by the other routes). Dev / test only:
+ * no module‑level mutable state (everything lives in the db of one `createHandlers()` call), it
+ * never stores the uploaded bytes and is never imported by `src/index.js`.
  */
 
 import { http, HttpResponse, delay } from 'msw';
@@ -143,7 +145,10 @@ const AUTO_REPLY_TEXT = 'Thanks for getting in touch. An agent will reply here s
 const MARKET_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/;
 const DIAL_CODE_RE = /^\+?[1-9]\d{0,2}$/;
 const NATIONAL_NUMBER_RE = /^\d{4,14}$/;
-const DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
+const DATE_TIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
+const MIN_PHONE_DIGITS = 7;
+const MAX_PHONE_DIGITS = 15;
 const ATTACHMENT_ID_RE = /\/attachments\/(att_\d+)\//;
 
 const TITLES = Object.freeze({
@@ -185,6 +190,24 @@ function iso(ms) {
 function time(v) {
   const ms = typeof v === 'string' ? Date.parse(v) : NaN;
   return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Epoch ms of an ISO‑8601 timestamp with a UTC offset that names a real instant (a day its month
+ * has, an hour up to 23, an offset within a day); `NaN` for anything else — `Date.parse` alone
+ * would roll 31 November over into December.
+ * @param {unknown} v
+ * @returns {number}
+ */
+function instant(v) {
+  const m = typeof v === 'string' ? DATE_TIME_RE.exec(v.trim()) : null;
+  if (!m) return NaN;
+  const [year, month, day, hour, minute] = [m[1], m[2], m[3], m[4], m[5]].map(Number);
+  const second = m[6] === undefined ? 0 : Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return NaN;
+  if (day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return NaN;
+  if (m[7] !== undefined && (Number(m[7]) > 23 || Number(m[8]) > 59)) return NaN;
+  return Date.parse(String(v).trim());
 }
 
 /**
@@ -498,8 +521,20 @@ export function createHandlers(options = {}) {
     }
   }
 
-  /** @param {unknown} value @returns {string|undefined} the booking id @throws {Reply} 404 for `bkg_missing` */
+  /**
+   * @param {unknown} value
+   * @returns {string|undefined} the booking id (`undefined` when absent or blank)
+   * @throws {Reply} 422 for anything but a string or a number, 404 for `bkg_missing`
+   */
   function bookingOf(value) {
+    if (
+      value !== undefined &&
+      value !== null &&
+      typeof value !== 'string' &&
+      !(typeof value === 'number' && Number.isFinite(value))
+    ) {
+      throw invalid([fieldError('/bookingId', 'type', 'bookingId must be a string')]);
+    }
     const id = typeof value === 'number' ? String(value) : str(value);
     if (id === MISSING_BOOKING) {
       throw new Reply(404, 'NOT_FOUND', `Booking ${MISSING_BOOKING} was not found`);
@@ -601,7 +636,8 @@ export function createHandlers(options = {}) {
     /** @type {{ name: string, size: number, type: string }[]} */
     const files = [];
     for (const [key, value] of form.entries()) {
-      if (typeof value === 'string') fields[key] = value;
+      // a multipart encoder writes every line break of a field as CR LF: read it back as typed
+      if (typeof value === 'string') fields[key] = value.replace(/\r\n?/g, '\n');
       else if (key === 'attachments') {
         const name = str(value.name) || `attachment-${files.length + 1}`;
         files.push({ name, size: value.size, type: mediaTypeOf(name, value.type) });
@@ -859,11 +895,22 @@ export function createHandlers(options = {}) {
     const phone = isObject(body.phone) ? body.phone : null;
     const countryCode = phone ? String(phone.countryCode ?? '').trim() : '';
     const number = phone ? String(phone.number ?? '').replace(/[\s().-]/g, '') : '';
+    const digits = countryCode.replace(/^\+/, '').length + number.length;
     if (body.phone === undefined || body.phone === null) {
       errors.push(fieldError('/phone', 'required', 'phone is required'));
-    } else if (!phone || !DIAL_CODE_RE.test(countryCode) || !NATIONAL_NUMBER_RE.test(number)) {
+    } else if (
+      !phone ||
+      !DIAL_CODE_RE.test(countryCode) ||
+      !NATIONAL_NUMBER_RE.test(number) ||
+      digits < MIN_PHONE_DIGITS ||
+      digits > MAX_PHONE_DIGITS
+    ) {
       errors.push(
-        fieldError('/phone', 'format', 'phone must be { countryCode, number } with digits only')
+        fieldError(
+          '/phone',
+          'format',
+          `phone must be { countryCode, number } with ${MIN_PHONE_DIGITS} to ${MAX_PHONE_DIGITS} digits in all`
+        )
       );
     } else if (
       phone.type !== undefined &&
@@ -877,8 +924,7 @@ export function createHandlers(options = {}) {
     /** @type {number|undefined} */
     let preferred;
     if (body.preferredTime !== undefined && body.preferredTime !== null) {
-      const text = str(body.preferredTime);
-      const at = text && DATE_TIME_RE.test(text) ? Date.parse(text) : NaN;
+      const at = instant(body.preferredTime);
       if (!Number.isFinite(at)) {
         errors.push(
           fieldError(
