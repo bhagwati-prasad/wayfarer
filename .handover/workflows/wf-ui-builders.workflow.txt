@@ -1,0 +1,151 @@
+export const meta = {
+  name: 'ui-builders',
+  description: 'Implement one group of Wayfarer SDK UI builder scripts (headless controller + default DOM renderer + stylesheet partial + jsdom tests), review each adversarially, checkpoint as they land',
+  phases: [
+    { title: 'Implement', detail: 'builder script + CSS partial + tests per item' },
+    { title: 'Review', detail: 'adversarial review + fix per item' },
+  ],
+}
+
+const SCRATCH = '/tmp/claude-0/s/189576942897/scratchpad'
+const CKPT = `bash ${SCRATCH}/checkpoint.sh`
+const GROUP = (typeof args !== 'undefined' && args && args.group) || 'shop'
+
+const RESULT = {
+  type: 'object',
+  required: ['files', 'testsPassed', 'lintPassed', 'deviations', 'notes'],
+  properties: {
+    files: { type: 'array', items: { type: 'string' } },
+    testsPassed: { type: 'boolean' },
+    lintPassed: { type: 'boolean' },
+    deviations: { type: 'array', items: { type: 'string' }, description: 'every place the implementation differs from or adds to docs/api/10-ui.md, and every place a domain module API differs from what its doc says, with the reason' },
+    notes: { type: 'string' },
+  },
+}
+const REVIEW = {
+  type: 'object',
+  required: ['file', 'issuesFound', 'issuesFixed', 'remaining', 'testsPassed'],
+  properties: {
+    file: { type: 'string' },
+    issuesFound: { type: 'array', items: { type: 'string' } },
+    issuesFixed: { type: 'array', items: { type: 'string' } },
+    remaining: { type: 'array', items: { type: 'string' } },
+    testsPassed: { type: 'boolean' },
+  },
+}
+
+const SHARED_RULES = `- Other agents are editing other files in this same checkout right now. Never run a git command that changes the index or working tree (add, commit, stash, checkout, switch, restore, reset, clean, rebase, merge, pull). Never delete or move files that are not yours. Put scratch files only in a uniquely named subdirectory of your own under ${SCRATCH}/, never in the repository or the filesystem root.
+- The machine has 4 CPUs shared with other agents: run only your own test files (npx vitest run <files>), never the whole suite. A test that only fails with a timeout while the machine is busy is not fixed by raising the timeout: re-run it alone first.
+- Plain JavaScript ESM, named exports only, JSDoc on every export, zero runtime dependencies, no console.*, only the error classes of src/errors/index.js, no TODO/FIXME left behind. UI files may use the DOM, but only inside functions: importing a UI file in Node without a DOM must not throw. Every file starts with a one-paragraph header comment: what it does and what it must not do.
+- Never set innerHTML from data. Text goes through text nodes or the escaping html tag; URLs in href/src go through the core helpers' allow-list; no inline event-handler attributes, no eval, no new Function; no presentational inline styles except computed geometry.`
+
+const PREAMBLE = `You are implementing one script of the optional UI layer of the Wayfarer flights SDK in /home/user/wayfarer: a plain-JS ESM SDK that an online travel agency uses to build its flights frontend (search, results, filters, offer details, itinerary, travelers, extras, payment, confirmation, trips, account). The core SDK, the domain modules (src/modules/*.js), the payments package (src/payments) and the UI foundations (src/ui/core.js, src/ui/primitives.js, test/helpers/ui.js) exist.
+
+Resumability: an earlier run of this task may have been interrupted. FIRST check whether your files already exist. If they do, read them, finish what is missing and make the tests pass; do not rewrite working code from scratch.
+
+Read first, in this order: docs/CONTRIBUTING.md section 5 (the binding builder contract: file layout, createBuilder, class naming, i18n keys, accessibility checklist, safety rules), the JSDoc of src/ui/core.js and the export list of src/ui/primitives.js (reuse the primitives; do not re-implement dialogs, tabs, sliders, form atoms, countdowns, skeletons or states), docs/api/10-ui.md (common contract plus the section of your script), the docs of the domain modules your builders call (named in your task; they are the contract) and the real module source for exact return shapes (src/modules/<name>.js JSDoc; typedefs in src/types.js, mirrored in docs/api/00-types.md), and test/helpers/ui.js.
+
+Product decisions (binding):
+- The UI layer calls only the public client API (client.<module>.<fn>, client.store, client.events, client.i18n, client.auth, client.payments). It tolerates a missing optional module or the null payments port by rendering an "unavailable" state instead of throwing.
+- Headless-first: all state and behaviour of a builder live in its controller (createBuilder setup) and work with container null; the default DOM view is replaceable through options.render and options.templates; the Handle exposes getState / subscribe / actions so React, Vue and Angular wrappers can be added later without touching this file.
+- Styling is optional: stable BEM classes through ui.cls, every colour / spacing / radius / font from the --wf-* tokens of src/ui/styles/core.css, your rules in your own partial, mobile-first and responsive (works from 320 px), RTL-safe logical properties, dark theme through tokens only.
+- Accessibility is required: keyboard operation of everything, visible focus, correct roles / names / states, live regions for async results and errors, labels on every input, error text tied with aria-describedby, reduced motion respected.
+- Domain rules stay in the SDK core: a builder never recomputes prices, filters, eligibility or validation that a module function provides; it displays module output and calls module functions. Money is shown through ui.fmt.money, airport-local times through ui.fmt.time / date (never converted to the browser zone).
+- Cross-script reuse goes through the ui object at call time (ui.modal, ui.buildResultsList, ...), never through an import of another builder script; in tests register a stub with ui.registerComponent when the sibling is not what you are testing.
+
+Hard rules:
+- Create or modify ONLY the files listed under "Your files". Never edit package.json, configs, src/ui/index.js, src/ui/core.js, src/ui/primitives.js, src/ui/styles.css, src/utils/messages/*, any module or any doc; a later integration step wires the scripts together. If the core or a module lacks something you need, work around it locally and report it under deviations.
+${SHARED_RULES}
+- Export every builder and renderer documented for your script as a named function taking ui first, plus the components map and the messages map of default English strings, with the key naming, return types (builders return a Handle, pure renderers a VNode, wrapped with toElement in the components map only where the doc says HTMLElement) and registration call exactly as docs/CONTRIBUTING.md section 5 prescribes. Where this prompt and that section differ, the section wins.
+- Tests: Vitest with jsdom (// @vitest-environment jsdom on the first line), using test/helpers/ui.js with stubbed module APIs shaped like the real ones. Cover for every builder: initial render from state, each user interaction through real DOM events and keyboard, the core calls made with their exact arguments, loading / empty / error states (an SdkError from a stub shows its user message and emits 'error'), live update on store change, headless mode (container null), options.render override, destroy leaving no timers / listeners / DOM, and basic accessibility assertions. Before finishing: npx prettier --write <your files>; npx eslint <your files>; npx vitest run <your test files>; iterate until green.
+- Checkpoint early and at the end: as soon as your main source file is substantially complete and lint-clean, run the command given under "Checkpoint" (a work-in-progress commit is fine); run it again as your final step, mandatory even if something still fails (then say exactly what in notes). Report its last output line in notes.
+Return the structured result (files, testsPassed, lintPassed, deviations, notes).`
+
+const ui = (script, section, modules, notes) => ({
+  label: `ui/${script}`,
+  script,
+  files: `src/ui/${script}.js src/ui/styles/${script}.css test/ui/${script}.test.js`,
+  doc: `docs/api/10-ui.md section ${section}`,
+  subject: `Add UI ${script} builders with styles and tests`,
+  spec: `Normative: docs/api/10-ui.md section ${section} (every builder and renderer named there, with every documented option, extra handle method and effect). Module contracts to read: ${modules}.
+Notes: ${notes}
+Your files: src/ui/${script}.js, src/ui/styles/${script}.css, test/ui/${script}.test.js.`,
+})
+
+const GROUPS = {
+  shop: [
+    ui('search-form', '3', 'docs/api/05-search.md section 1 (search.defaults, validate, create, calendar, toUrl / fromUrl), docs/api/04-reference-data.md section 1 (places.*), utils/validation paxCountsValid',
+      `buildSearchForm composes the sub-builders of the same file (trip type toggle, location inputs with swap, date picker in single / range / per-leg mode, passenger and cabin selector, fare type chips, direct-only / nearby / flexible toggles) and keeps its value as SearchParams in state ui.forms.search; it seeds from search.defaults(), validates with search.validate (issues shown next to the right field and summarised in a live region) and calls search.create unless onSubmit returns false. buildLocationInput is an ARIA combobox with listbox (arrow keys, Home / End, Enter, ESC, type-ahead), debounced places search with stale-response protection (each input instance passes its own opts.tag to places.searchDebounced, because inputs sharing a tag supersede each other), city groups expanding to airports, recent and popular sections, "use my location". buildDatePicker is an ARIA grid calendar (arrow keys, PageUp / PageDown for months, Home / End), range selection with hover preview, min / max, optional lowest-fare overlay from search.calendar with month prefetch, plus-minus days chips, locale-aware first day of week and month names through Intl. buildPassengerSelector enforces the rules live (infants not more than adults, seated and total limits from bootstrap limits, child ages when asked) and explains why a stepper is disabled. Multi-city: add / remove legs up to maxLegs, each next origin prefilled from the previous destination.`),
+    ui('results', '4', 'docs/api/05-search.md sections 1 and 3 (search.visibleOffers, summary, setSort, selectSliceOffer, refresh, compare.*, activeFilterChips, resetFilters, insights, nearbyAlternatives; offers.select, offers.details)',
+      `buildResultsList renders search.visibleOffers() with paging or windowed virtualisation (keyboard and screen-reader friendly: role list / listitem or feed with aria-setsize), skeletons while pending, a "N new results" banner while results stream in (the list never jumps under the pointer), empty and error states, an expiry banner offering search.refresh, and in per_slice mode the outbound then inbound selection driven by search.selectSliceOffer with a chosen-slice header; per_slice is the default result mode of this SDK, 'auto' follows state search.resultMode. renderOfferCard is a pure renderer: airline logos, times with +1 day marker, duration (a duration of 0 means unknown and is shown as unknown, never as zero), stops with layover airports, self-transfer / airport-change / overnight warnings, refundable and baggage icons with text alternatives, tags (cheapest / fastest / best), seats left, price per traveler or total by pricePer, select and details actions. buildSortBar: Best / Cheapest / Fastest summary tabs with prices plus the remaining sort keys. buildResultsSummary: count, active filter chips with remove and reset, price insight banner. buildSliceStepper, buildCompareTray (max 4, side-by-side table with row headers), buildStreamingIndicator (progress with accessible status), buildNoResults (suggestions from search.nearbyAlternatives, date change, filter reset).`),
+    ui('filters', '5', 'docs/api/05-search.md sections 1 and 2 (search.facets, search.filters state, setFilters, resetFilters; filters.activeChips, defaultFilters, isDefault and the Filters / Facets types)',
+      `buildFiltersPanel renders the documented sections in the documented default order, each bound to search.facets() and state search.filters, with counts and "from" prices per bucket, disabled look for zero-count buckets (still focusable, explained), "only this" and select-all for airlines, a price histogram with the dual range slider primitive, per-slice departure and arrival time buckets and ranges, duration and layover sliders, toggles, "Reset all" and per-section reset; applyMode 'instant' calls search.setFilters on change (debounced for sliders), 'button' stages changes until Apply; mobile 'sheet' opens the panel in the sheet primitive with a results count on the apply button. The individual section builders and buildQuickFilters share the same controller logic. Never compute facets or filter offers in the UI: display module output only.`),
+    ui('offer-details', '6', 'docs/api/05-search.md section 3 (offers.details, fareRules, brandedFares, selectFareFamily, select), docs/api/06-itinerary.md section 1 (itinerary.acceptPriceChange), docs/api/04-reference-data.md section 2 (content.travelRequirements)',
+      `buildOfferDetails works inline or inside the modal primitive, with tabs itinerary / baggage / fare rules / amenities / price loaded lazily (fare rules and fare families only when their tab opens), a segment timeline with layovers and warnings (overnight, airport change, self-transfer, technical stops, operated-by), baggage per traveler type, structured fare rules with the raw text expandable, per-traveler price breakdown with taxes and fees, emissions. buildFareFamilySelector compares families as cards or as a table with proper row / column headers and swaps the offer through offers.selectFareFamily. The pure renderers renderSegmentTimeline, renderBaggageTable, renderFareRules, renderPriceBreakdown and renderAmenities take ui first and follow the renderer rule of CONTRIBUTING section 5. buildPriceChangeDialog shows old and new totals with the difference and wires accept to itinerary.acceptPriceChange. buildTravelRequirementsNotice shows visa / transit / health notes.`),
+    ui('itinerary-summary', '7', 'docs/api/06-itinerary.md sections 1 and 3 (itinerary.summary, current, applyPromo, removePromo, eligiblePromos, extend, lockOptions, lock, priceBreakdown; ancillaries.summary), docs/api/09-account.md section 2 (wallet.loyalty.earnPreview), docs/api/05-search.md (search.refresh)',
+      `buildItinerarySummary is the order summary bound to itinerary.summary() and the itinerary slice: flights, travelers, ancillaries, protections, promo input (apply / remove with inline errors such as an invalid code), fees, total with a per-traveler / total toggle, loyalty earn preview when enabled, an expiry countdown (countdown primitive) and, on itinerary:expired, a refresh dialog. buildCheckoutStepper follows the ARIA step pattern (aria-current step, completed steps navigable). buildExpiryBanner is generic over getExpiry (search, itinerary, hold, UPI collect), warns at warnAtMs, announces politely once at the warning and assertively at expiry. buildPromoInput and buildPriceLockCard (lock options with fee and duration; lock action).`),
+    ui('price-insights', '14', 'docs/api/05-search.md section 1 (search.calendar, flexibleDates, priceGraph, insights, explore, nearbyAlternatives), docs/api/09-account.md section 3 (alerts.create, forSearch, remove), docs/api/04-reference-data.md section 2 (content.deals)',
+      `buildFareCalendar: month grid with the lowest fare per day and low / typical / high levels conveyed by text or pattern as well as colour. buildDateGrid: plus-minus N days matrix (outbound by return) as a real table with headers, the cheapest cell marked. buildPriceGraph: dependency-free inline SVG line or bar chart with an accessible data table alternative and keyboard navigation between points. buildPriceInsightBanner: typical range, trend, advice and a track-prices button wired to alerts. buildExploreList and buildExploreMap (map rendering fully delegated to the host-supplied mapAdapter; without an adapter render the list fallback). buildNearbyAlternatives, buildPriceAlertButton (toggle reflecting alerts.forSearch; guests go through the guest alert flow when the module offers it), buildDealsCarousel (scroll-snap list with previous / next buttons, no autoplay).`),
+  ],
+  book: [
+    ui('traveler-form', '8', 'docs/api/06-itinerary.md sections 1 and 2 (itinerary.requirements, setTravelers; travelers.list, suggestFor, toTraveler, validate, validateAll, create, drafts.*, option lists, paxTypeFor, ageAt), docs/api/04-reference-data.md (places.countries)',
+      `buildTravelerForms renders one form per passenger slot from the requirements (fields shown and required exactly as the requirements say: title, names as on the travel document, gender, date of birth with an age-type hint, nationality, documents when required, loyalty, meal and seat preferences, assistance), saved-traveler chips filtered by age fit, a contact block (email, phone, emergency contact, GST details when showGst resolves true), inline validation from travelers.validate on blur and travelers.validateAll on submit (first invalid field focused, error summary announced), drafts through travelers.drafts when autosaveDrafts is on (never document numbers), save-to-profile through travelers.create for signed-in users, submit() calling itinerary.setTravelers. Autocomplete attributes on personal fields; document numbers are never written to state ui.forms or any storage. The part builders (buildTravelerForm, buildContactForm, buildDocumentFields, buildLoyaltyFields, buildAssistanceSelector, buildSavedTravelerPicker) share the same field logic.`),
+    ui('ancillaries', '9', 'docs/api/06-itinerary.md section 3 (ancillaries.catalog, seats.map / select / unselect / canSelect / selection / autoAssign, baggage.*, meals.*, extras.*, bundles.*, protections.*, insurance.*, summary, validate, total)',
+      `buildSeatMap renders decks and cabins as an ARIA grid (row and column headers, arrow-key navigation, seat state and price in each accessible name, exit rows, wings, aisles, characteristics), per-passenger tabs, a legend, restrictions enforced by asking ancillaries.seats.canSelect (the reason is shown, never recomputed), optimistic selection rolled back on failure, and a map refresh with a notice on SEAT_TAKEN. buildSeatSelectionFlow: segment tabs, per-passenger summary, skip and auto-assign. buildBaggageSelector, buildMealSelector, buildExtrasList and buildBundles: per traveler and per slice option cards with prices and replace semantics as the module defines them. buildProtectionCards (terms links, requireDecision gating) and buildInsuranceCard (coverage table, explicit add or decline; never pre-selected). buildAncillariesSummary and buildExtrasStep (sections with ancillaries.validate before onContinue). With context bookingId the same builders serve post-booking purchases.`),
+    ui('payment-form', '10', 'docs/api/07-booking.md sections 1 and 2 (payments.methods, quote, credits.*, emiPlans, createIntent, mount, tokenize, confirm, handleAction, waitForResult, pay, resumeAfterRedirect, cancel, retry, savedMethods.*, validateCard, cardBrand; booking.waitForTicketing, failureInfo, holdOptions), docs/api/09-account.md section 1 (account.addresses.list), docs/api/04-reference-data.md section 2 (content.policy); read src/payments/index.js and src/payments/port.js for the real port',
+      `buildPaymentForm: method tabs built from payments.methods (order by methodsOrder), the gateway hosted element mounted through payments.mount for cards (card data never touches SDK state, the DOM of this builder or any log), UPI (VPA entry, intent, QR with countdown), net-banking bank list, wallets, wallet-button methods when the gateway reports them, EMI plans, pay-later / hold when offered; a credits section (wallet balance, points, gift card, voucher) with a live payments.quote; billing address by the billingAddress option; consent checkboxes that must be ticked by the user (never pre-ticked); a pay button showing the payable total from the quote; the payments.pay pipeline with double-submit protection, requires_action hosting through buildActionHost (3-D Secure iframe with title and sandbox, QR / UPI countdown, OTP, redirect notice honouring onRedirect), error mapping to user messages with retry (after a failed or cancelled intent the try-again path calls payments.retry, because pay replays the dead intent), success leading to the booking step the port runs. When client.payments is the null port render an unavailable state. buildSavedMethods, buildCreditsSection, buildEmiPlans, buildUpiPanel, buildBankList, buildActionHost, buildPaymentStatus (processing then success or failure with booking.failureInfo guidance) and buildHoldOptions (the backend decides per flight whether a hold is free or paid, its duration and what happens on expiry: show exactly that).`),
+    ui('confirmation', '11', 'docs/api/07-booking.md section 1 (booking.get, current, waitForTicketing, documents, download, resendConfirmation, calendar, share, failureInfo, status), docs/api/08-trips.md section 1 (trips.payNow), docs/api/06-itinerary.md section 2 (travelers.importFromBooking)',
+      `buildBookingConfirmation: reference (PNR), airline locators and e-ticket numbers per passenger, a status tracker from processing to ticketed that switches to a "we will email you" message after the wait times out, itinerary recap, payment summary, document downloads, add-to-calendar (booking.calendar), share, save travelers to profile for signed-in users, guest note explaining how to access the account that was created for a guest booking (claim by email or SMS link), links to create a price alert and manage the trip. buildBookingStatusTracker, buildHoldConfirmation (hold expiry countdown, pay-now), buildPriceLockConfirmation, buildBookingFailure (failureInfo guidance, retry and search-again actions).`),
+    ui('trips', '12', 'docs/api/08-trips.md section 1 (trips.list, get, canDo, summary, flightStatus, checkIn, boardingPasses, documents, download, invoice.request, changes.*, cancellation.*, refunds, refundStatus, disruptions, respond, ancillaries, requests.*, payNow, byReference) and docs/api/07-booking.md (booking.retrieve)',
+      `buildTripsList: tabs upcoming / past / cancelled with cursor paging, status chips, countdown to departure, quick actions. renderTripCard is a pure renderer. buildTripDetails renders only the actions the trip allows (availableActions / trips.canDo) and wires them to the flows. buildCancelFlow: scope picker (travelers / slices when partial cancellation is allowed), quote with refund breakdown and refund method choice, explicit confirmation, refund tracker; an expired quote is re-quoted, not silently confirmed. buildChangeFlow: pick slices and new dates, results through ui.buildResultsList in change mode, quote (fare difference plus penalty), payment through ui.buildPaymentForm when something is due, done state. buildRefundTracker, buildDisruptionNotice (options offered by the airline, respond), buildCheckInPanel, buildFlightStatusPanel (auto refresh timer that stops when hidden or destroyed), buildPostBookingAncillaries (ui.buildExtrasStep with the booking context), buildServiceRequestForm (name correction, special assistance, contact / document update, other), buildRetrieveBookingForm (reference plus last name for guests), buildTripDocuments, buildInvoiceRequest.`),
+    ui('account', '13', 'docs/api/01-core.md auth section (auth.login, register, logout, otp.*, providers, mfa.*, claimAccount, completeClaim, state session), docs/api/09-account.md sections 1 to 3 (account.*, wallet.*, alerts.*), docs/api/06-itinerary.md section 2 (travelers.*), docs/api/07-booking.md section 2 (payments.savedMethods.*), docs/api/08-trips.md section 2 (support.tickets.*)',
+      `buildAuthPanel: login, register, forgot password, OTP and MFA steps with resend timers, provider buttons, continue-as-guest when allowGuest, and the claim-account step for a guest who booked (set a password from the emailed or texted link); password fields with show / hide, proper autocomplete tokens, no password or code ever kept in store state. buildProfileForm, buildPreferencesForm (locale, currency, market, home airport, price display; applies immediately through account.preferences.set), buildSecuritySettings (password, MFA, sessions, linked providers), buildNotificationSettings, buildConsentSettings, buildDangerZone (export, delete with typed confirmation). buildTravelersManager (list plus editor reusing ui.buildTravelerForm). buildSavedPaymentMethods, buildAddressBook, buildBillingProfiles. buildAlertsManager, buildSavedSearches, buildFavorites. buildWalletPanel, buildLoyaltyPanel, buildVouchersList, buildReferralCard, buildGiftCardRedeem. buildNotificationsInbox, buildSupportTickets, buildAccountNav. Sections that need a signed-in user render a sign-in prompt for anonymous and guest sessions instead of calling the module.`),
+  ],
+}
+
+const ITEMS = GROUPS[GROUP]
+if (!ITEMS) throw new Error(`unknown group ${GROUP}`)
+
+const implement = (item) => agent(`${PREAMBLE}
+
+Task: ${item.label}
+${item.spec}
+
+Checkpoint: ${CKPT} "${item.subject}" ${item.files}`, { label: item.label, phase: 'Implement', schema: RESULT })
+
+const review = (item) => agent(`Adversarial review-and-fix of ${item.label} in /home/user/wayfarer (the optional UI layer of the Wayfarer flights SDK, a plain-JS ESM SDK for an online travel agency's flights frontend). Files under review: ${item.files}. Normative spec: ${item.doc} and its common contract, docs/CONTRIBUTING.md section 5 (builder contract), the docs of the domain modules it calls (docs/api/04 to 09) and their real source under src/modules and src/payments.
+
+Product decisions that bind it: calls only the public client API; headless-first (works with container null, replaceable view, getState / subscribe / actions for future React / Vue / Angular wrappers); styling optional (BEM classes via ui.cls, --wf-* tokens only, own partial); accessibility required; domain rules never recomputed in the UI; money and airport-local times only through ui.fmt.
+
+Method: read the spec fully; read the implementation, its stylesheet partial and its tests fully. Then try to break it:
+1. Completeness: every builder and renderer documented for this script exists, takes ui first, is in the components map, supports every documented option, extra handle method and effect, and calls the documented core functions with arguments that match the REAL module signatures (open the module source and check each call and each field read from a result; a stub in the tests that does not look like the real module hides bugs: fix the stub and then the code).
+2. Behaviour: stale async responses overwriting newer state, double submit, actions after destroy, timers / listeners / observers / child handles left after destroy, state stuck in busy after an error, unhandled rejections, optimistic updates not rolled back, store subscription churn (re-render storms), virtualised or paged lists losing focus, missing unavailable state when a module or the payments port is absent.
+3. Safety and privacy: innerHTML or unsafe URLs from data, secrets or PII (card data, document numbers, passwords, OTPs) reaching store state, storage, logs, events or DOM attributes.
+4. Accessibility: keyboard paths for every interaction, focus order and restore, roles / names / states, labels and described-by on inputs, live regions for async results and errors, colour not the only signal, RTL.
+5. Stylesheet partial: only --wf-* tokens, logical properties, no selectors leaking outside the UI root, usable at 320 px width, reduced motion.
+6. Tests assert concrete behaviour through real DOM events; add tests for the real risks you found.
+Fix everything directly, in these files only: ${item.files}. Keep exported names stable.
+
+Rules:
+${SHARED_RULES}
+Tests are Vitest with the // @vitest-environment jsdom pragma. Run npx prettier --write, npx eslint and npx vitest run on those files until green. Cross-file problems you cannot fix in your own files (in a module, the core, the primitives or a doc) go under remaining, with precise detail (file, function, what is wrong, suggested fix).
+Final step, mandatory: ${CKPT} "Harden ${item.label} after review" ${item.files}
+Return the structured result.`, { label: `review:${item.label}`, phase: 'Review', schema: REVIEW })
+
+const results = await pipeline(
+  ITEMS,
+  async (item) => ({ impl: await implement(item) }),
+  async (prev, item) => ({ label: item.label, impl: prev.impl, review: prev.impl ? await review(item) : null }),
+)
+
+const done = results.filter(Boolean)
+log(`${GROUP}: ${done.filter(r => r.impl).length}/${ITEMS.length} implemented, ${done.filter(r => r.review).length} reviewed`)
+return {
+  group: GROUP,
+  implemented: done.filter(r => r.impl).map(r => r.label),
+  reviewed: done.filter(r => r.review).map(r => r.label),
+  failed: ITEMS.filter(i => !done.find(r => r.label === i.label && r.impl && r.review)).map(i => i.label),
+  notGreen: done.filter(r => (r.impl && (!r.impl.testsPassed || !r.impl.lintPassed)) || (r.review && !r.review.testsPassed)).map(r => r.label),
+  deviations: done.flatMap(r => (r.impl ? r.impl.deviations : []).map(d => `${r.label}: ${d}`)),
+  remaining: done.flatMap(r => (r.review ? r.review.remaining : []).map(d => `${r.label}: ${d}`)),
+}

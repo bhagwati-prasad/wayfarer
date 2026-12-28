@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Serialised checkpoint for concurrent agents sharing one checkout:
+# stage the given paths (or everything with --all), commit, push with retries.
+# usage: checkpoint.sh "<commit subject>" (--all | path...)
+set -u
+REPO=/home/user/wayfarer
+BRANCH=claude/sleepy-mayer-j30kjo
+LOCK=/tmp/claude-0/s/189576942897/scratchpad/checkpoint.lock
+subject="${1:?commit subject required}"; shift
+cd "$REPO" || exit 1
+exec 9>"$LOCK"
+flock -w 900 9 || { echo "checkpoint: could not get lock"; exit 3; }
+git reset -q                      # index must hold only what this call stages
+if [ "${1:-}" = "--all" ]; then
+  git add -A
+else
+  for p in "$@"; do
+    case "$p" in
+      "$REPO"/*) rel="${p#"$REPO"/}" ;;
+      /*) echo "checkpoint: skipping path outside repo: $p"; continue ;;
+      *) rel="$p" ;;
+    esac
+    for f in $rel; do
+      if [ -e "$f" ] || git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
+        git add -A -- "$f" || echo "checkpoint: could not add $f"
+      fi
+    done
+  done
+fi
+if git diff --cached --quiet; then
+  echo "checkpoint: nothing new to commit"
+else
+  git -c user.name="Claude" -c user.email="noreply@anthropic.com" commit -q -m "$subject" \
+    -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Q9RReLN8R7fmJHgyEUmSka" || { echo "checkpoint: commit failed"; exit 2; }
+fi
+out=""
+for d in 0 2 4 8 16; do
+  sleep "$d"
+  if out=$(git push -u origin "$BRANCH" 2>&1); then
+    echo "checkpoint: pushed $(git rev-parse --short HEAD) ($(git log -1 --format=%s))"
+    exit 0
+  fi
+done
+echo "checkpoint: push failed after retries: $(printf '%s' "$out" | tail -2)"
+exit 4

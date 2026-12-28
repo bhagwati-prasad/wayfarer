@@ -1,0 +1,207 @@
+export const meta = {
+  name: 'domain-modules',
+  description: 'Implement one group of Wayfarer SDK domain modules with their mock handlers and tests, review each adversarially, checkpoint as they land',
+  phases: [
+    { title: 'Implement', detail: 'module + mock handlers + fixtures + tests per item' },
+    { title: 'Review', detail: 'adversarial review + fix per item' },
+  ],
+}
+
+const SCRATCH = '/tmp/claude-0/s/189576942897/scratchpad'
+const CKPT = `bash ${SCRATCH}/checkpoint.sh`
+const GROUP = (typeof args !== 'undefined' && args && args.group) || 'shopping'
+
+const RESULT = {
+  type: 'object',
+  required: ['files', 'testsPassed', 'lintPassed', 'deviations', 'notes'],
+  properties: {
+    files: { type: 'array', items: { type: 'string' } },
+    testsPassed: { type: 'boolean' },
+    lintPassed: { type: 'boolean' },
+    deviations: { type: 'array', items: { type: 'string' }, description: 'every place the implementation differs from or adds to the docs, with the reason; also endpoint keys you had to add' },
+    notes: { type: 'string' },
+  },
+}
+const REVIEW = {
+  type: 'object',
+  required: ['file', 'issuesFound', 'issuesFixed', 'remaining', 'testsPassed'],
+  properties: {
+    file: { type: 'string' },
+    issuesFound: { type: 'array', items: { type: 'string' } },
+    issuesFixed: { type: 'array', items: { type: 'string' } },
+    remaining: { type: 'array', items: { type: 'string' }, description: 'cross-file problems you could not fix in your own files, precise' },
+    testsPassed: { type: 'boolean' },
+  },
+}
+
+const SHARED_RULES = `- Other agents are editing other files in this same checkout right now. Never run a git command that changes the index or working tree (add, commit, stash, checkout, switch, restore, reset, clean, rebase, merge, pull). Never delete or move files that are not yours. Put scratch files only in a uniquely named subdirectory of your own under ${SCRATCH}/, never in the repository or the filesystem root.
+- The machine has 4 CPUs shared with other agents: run only your own test files (npx vitest run <files>), never the whole suite. A test that only fails with a timeout while the machine is busy is not fixed by raising the timeout: re-run it alone first.
+- Plain JavaScript ESM, named exports only, JSDoc on every export, zero runtime dependencies, SSR-safe (no window/document/localStorage/navigator at import time), no console.*, only the error classes of src/errors/index.js, no TODO/FIXME left behind. Every file starts with a one-paragraph header comment: what it does and what it must not do.`
+
+const PREAMBLE = `You are implementing one script (or a small group) of the Wayfarer flights SDK in /home/user/wayfarer: a plain-JS ESM SDK that an online travel agency uses to build its flights frontend. The backend at https://api.ota.com mirrors the Amadeus flight APIs whose swagger files are in amadeus/*.json, plus OTA-defined /v1 endpoints. The infrastructure layer (core, http, auth, state, events, errors, storage, utils), the Amadeus adapters (src/adapters/amadeus/*.js), the pure filter engine (src/modules/filters.js) and the isolated payments package (src/payments) are complete and tested.
+
+Resumability: an earlier run of this task may have been interrupted. FIRST check whether your files already exist. If they do, read them, finish what is missing against the spec and make the tests pass; do not rewrite working code from scratch.
+
+Read first: docs/CONTRIBUTING.md (binding conventions), docs/README.md sections 1, 4, 5, 6 and 7 (architecture, HTTP lifecycle, state shape, event catalogue, flows), the normative sections named in your task, and the parts of docs/api/00-types.md you need (typedefs live in src/types.js). Read the source files you depend on to use their real exports; never guess a signature.
+
+Hard rules:
+- Create or modify ONLY the files listed under "Your files". Never edit package.json, configs, src/index.js, src/modules/index.js, src/mock/handlers/index.js, src/mock/server.js, src/mock/db.js, src/core/*, src/types.js or any doc; a later integration step wires and syncs those. If a sibling you need is missing or differs from its spec, code defensively and report it under deviations.
+${SHARED_RULES}
+- Tests: Vitest, in the listed test files. Before finishing: npx prettier --write <your files>; npx eslint <your files>; npx vitest run <your test files>; iterate until green.
+- Checkpoint early and at the end. As soon as your main source file is substantially complete and lint-clean, run the command given under "Checkpoint" (a work-in-progress commit is fine), so an interruption cannot lose it. Run it again as your final step, mandatory even if something still fails (then say exactly what in notes). It stages only the paths you pass, commits and pushes; report its last output line in notes.
+Return the structured result (files, testsPassed, lintPassed, deviations, notes).`
+
+const MOD_COMMON = `Context for domain modules.
+Available to import: everything in src/core, src/http, src/state, src/events, src/errors, src/storage, src/utils, src/auth; the adapters src/adapters/amadeus/{common,search,pricing,upsell,availability,orders}.js (pure functions; read the ones you use; their JSDoc is authoritative where it is more detailed than docs/BACKEND-MAPPING.md); the pure functions of src/modules/filters.js. Test helpers: test/helpers/ctx.js (createTestContext, createTestClient, TEST_USER, TEST_TOKENS, TEST_GUEST; read its JSDoc and use it), test/helpers/swagger.js, test/setup.js (exports the MSW server started with onUnhandledRequest 'error'; call server.use(...handlers) in your tests). Amadeus wire fixtures: src/mock/fixtures/amadeus/*.json (all validate against the swagger definitions; dates are in 2027).
+Sibling domain modules are written concurrently by other agents: never import another src/modules/*.js file except filters.js. Reach siblings through ctx.modules.<name> lazily at call time and, in tests, pass stubs via createTestContext({ modules: { name: stubApi } }).
+
+Module shape (CONTRIBUTING section 2): the file exports exactly one factory create<Name>Module(ctx). It registers the module's store slice (shape in docs/README.md state section), and returns ctx.access.wrap('<name>', api) where api holds every documented function (nested groups as nested objects) plus destroy(). No module-level mutable state. Every network call is ctx.http.<method>(ctx.endpoints.get('<key>', params), body, { tag, ...opts }) with keys from src/core/endpoints.js; the paths in that file win over any path printed in docs/api. If a key you need is missing, add it inside your factory with the guarded pattern if (!ctx.endpoints.has(key)) ctx.endpoints.set(key, { method, path }) and report it under deviations. Validation happens before any network call and throws ValidationError with issues[]. Events exactly as documented in the module doc and docs/README.md event catalogue. Timers only through ctx.timers and ctx.now, tracked and cleared by destroy(). Every network function takes a trailing opts (RequestOpts) forwarded to http. Access levels come from the default policy in src/auth/access.js: verify the level of each of your functions there against the doc and report mismatches under deviations instead of editing it.
+Amadeus-shaped endpoints: build requests and parse responses only through the adapters. The facade answers Amadeus-backed routes as an envelope { data, meta: { sessionId, expiresAt, ... }, dictionaries, warnings }; the envelope interceptor unwraps it and the adapters accept the resulting HttpResponse.
+
+Adapter facts newer than the docs:
+- search.js: toSearchRequest(params, options) silently drops a few things Amadeus cannot express; searchRequestIssues(params, { alliances, limits }) returns the ValidationIssue[] for them (codes such as 'fare_type_unsupported', 'incompatible'), which search.validate must reject. fromSearchResponse and mergeOneWaySearches take options such as params, tz, now, ttlMs, resultMode, sessionIds, places.
+- upsell.js: ids of upsold offers are opaque; use families[i].offerId and offers[i].id, pass the SAME base offer list to toUpsellRequest and fromUpsell({ baseOffers }), read isCurrent and priceDelta from families.
+- availability.js: when toAvailabilityRequest(offer).meta.uncoveredSource is set, skip the HTTP call and use fromAvailability(undefined, { offer }); after a failed or unsupported live call use fromAvailability(undefined, { offer, static: true }). The adapter never throws for an unavailable offer: the module raises OfferUnavailableError with the reason of the verdict.
+- orders.js: toFlightOrderRequest also accepts services, catalog, now, countryFor and throws ValidationError for ancillaries it cannot place or more than six forms of payment. fromFlightOrder cannot total an order priced in several currencies; prefer a facade-supplied total when present.
+- filters.js: mergeFacets assumes disjoint batches (never feed the same offer twice); dedupeOffers does not collapse the same flights across cabins.
+
+Mock handlers: write src/mock/handlers/<name>.js in the same style as src/mock/handlers/payments.js (read its header, its options handling and its problem helper before you start): export function createHandlers(options = {}) returning an array of MSW v3 handlers (import { http, HttpResponse, delay } from 'msw') and export const handlers = createHandlers(). Options: baseUrl (default https://api.ota.com), endpoints (overrides, as config.endpoints), delayMs, now, requireAuth, db, plus scenario switches of your own. URLs are baseUrl + the path of createEndpoints(options.endpoints).get(key) (import createEndpoints from src/core/endpoints.js; path parameters such as {id} become :id). State is in memory inside one createHandlers() call, never at module level. Shared state: take const db = isMockDb(options.db) ? options.db : createMockDb({ now }) from src/mock/db.js (read it) and keep your records in the collections its header assigns to your module, so that a later createAllHandlers({ db }) lets the modules see each other's records (for instance trips lists the bookings that the booking routes created). Successes answer { data, meta? } envelopes with shapes matching src/types.js (Amadeus-backed routes answer the Amadeus fixtures wrapped as the facade does). Failures answer RFC 9457 application/problem+json { type: 'https://api.ota.com/problems/<kebab-code>', title, status, detail, code, requestId } (Amadeus-style errors add the errors[] extension from src/mock/fixtures/amadeus/errors/*.json). Error scenarios are selectable through options or request markers documented in the file header. Fixtures for OTA-defined routes go in src/mock/fixtures/<name>/*.json.
+Route ownership: one route (method + path) is registered by exactly one handlers file, so that aggregating all files never yields duplicates. Register only routes whose endpoint key is in your module's namespace (<name>.*), with these owners for paths shared by several keys: POST /v2/shopping/flight-offers and everything under /v1/flights/search and /v1/flights/prices belong to search; POST /v1/shopping/flight-offers/pricing, POST /v1/shopping/flight-offers/upselling, POST /v1/shopping/availability/flight-availabilities and /v1/flights/offers/* belong to offers; everything under /v1/itineraries except /seatmaps, /ancillaries, /insurance and /protections sub-paths (owned by ancillaries when its keys point there) and /v1/price-locks belong to itinerary; /v1/booking/flight-orders* (create, get, patch, delete, issuance, by-reference) and booking.* keys under /v1/bookings/{id} belong to booking; the remaining /v1/bookings/{id}/* routes of trips.* keys, /v1/me/trips, /v1/refunds and /v1/flights/status belong to trips. If your module calls a route owned by another file, do not register it: in your tests answer it with a small inline handler through server.use built from the same fixtures.
+
+Tests (two files): test/modules/<name>.test.js covers every documented function: happy path against your handlers, validation errors, a problem+json error mapped to the right SdkError subclass, emitted events (the ctx helper records them), state transitions of the slice, timers and pollers with fake timers, access gating (an 'auth' level function rejects an anonymous caller with AuthError and emits auth:required; 'guest' level creates a guest session), destroy() leaving no timers or listeners. test/mock/<name>-handlers.test.js proves the handlers answer every route of your module with valid shapes, are stateful where stated, share state through options.db, and produce the documented error scenarios.`
+
+const mod = (name, title, doc, notes, extraFiles = '') => ({
+  kind: 'module',
+  label: `modules/${name}`,
+  files: `src/modules/${name}.js src/mock/handlers/${name}.js src/mock/fixtures/${name} test/modules/${name}.test.js test/mock/${name}-handlers.test.js${extraFiles ? ' ' + extraFiles : ''}`,
+  doc,
+  subject: `Add ${title} module with mock handlers and tests`,
+  spec: `${MOD_COMMON}
+
+Normative: ${doc}.
+Implementation notes: ${notes}
+Your files: src/modules/${name}.js, src/mock/handlers/${name}.js, src/mock/fixtures/${name}/*.json (as needed), test/modules/${name}.test.js, test/mock/${name}-handlers.test.js.`,
+})
+
+const GROUPS = {
+  shopping: [
+    {
+      kind: 'fixups',
+      label: 'adapters/fixups',
+      files: '.prettierignore src/adapters/amadeus test/adapters src/types.js docs/api/00-types.md test/types.test.js',
+      doc: 'docs/BACKEND-MAPPING.md sections 2.2, 2.3, 3.3, 3.4, 3.9, 3.10, 3.12 and conflicts C-1, C-13; docs/api/00-types.md',
+      subject: 'Fix cross-adapter issues found in review',
+      spec: `Task: resolve the cross-file problems that the adversarial reviewers of the Amadeus adapters reported but could not fix inside their own files. The full list is in ${SCRATCH}/remaining-adapters.json (read it; ${SCRATCH}/deviations-adapters.json has the implementers' deviation notes for background). Keep every exported name and signature stable: domain modules that import the adapters are being written right now. Do exactly these, each with tests:
+1. .prettierignore: the unanchored entry "amadeus" also ignores src/adapters/amadeus and the fixtures. Change it to "/amadeus", add "src/mock/fixtures" (data files stay as authored), then run npx prettier --write src/adapters/amadeus test/adapters and make sure eslint and the adapter tests still pass.
+2. src/adapters/amadeus/search.js fromSegment and fromItinerary: when Amadeus omits the ISO duration, derive durationMinutes from the two timestamps only when BOTH carry a UTC offset; otherwise leave 0 (unknown), because subtracting wall clocks of two airports is wrong (BACKEND-MAPPING C-1). The slice-level "summed" fallback must not sum guessed values either.
+3. src/adapters/amadeus/upsell.js fromUpsell: make offers[i].fareFamily agree with families[i] (tier, priceDelta, isCurrent), so an upsold offer never claims isCurrent true while its family says false.
+4. Lap infants: search.js allows a held infant only on an ADULT traveler (infants <= adults), availability.js (params path) also lets YOUNG and SENIOR hold one. Align availability.js to the search.js rule.
+5. src/adapters/amadeus/pricing.js toAdditionalServices: a seat selection with an empty serviceId and no parseable seat number must emit nothing (today it emits chargeableSeat { id: '' }); orders.js toFlightOrderRequest must then refuse such a selection as unplaceable with its existing ValidationError.
+6. src/adapters/amadeus/pricing.js toTravelers: stop emitting associatedAdultId on travelers[] (the Traveler definition of FlightCreateOrders, FlightOffersPrice and FlightOrderManagement has no such property; the link already lives on travelerPricings[].associatedAdultId of the priced offer). Keep the infant-to-adult pairing available to callers through a separate pure export if any caller needs it.
+7. Types, in BOTH src/types.js and docs/api/00-types.md, kept in sync: Layover.localTimeOnly?: boolean; PaymentSummary.methods[].amount optional; Booking.localTimeOnly?: boolean; correct the FareFamily features comment (features[].type is the SDK amenity kind such as fare_feature, baggage, miles; the provider amenity type is in features[].detail). Then run npx vitest run test/types.test.js and npx tsc -p tsconfig.types.json --outDir <a scratch directory of yours>.
+Anything else in the remaining list that needs a code change inside src/adapters/amadeus, fix as well if it is small and safe; list what you leave under deviations with the reason. Do not edit docs/BACKEND-MAPPING.md (another agent is syncing it).
+Your files: .prettierignore, src/adapters/amadeus/*.js, test/adapters/*.test.js, src/types.js, docs/api/00-types.md, test/types.test.js.`,
+    },
+    mod('search', 'search', 'docs/api/05-search.md section 1, docs/BACKEND-MAPPING.md section 2.2 and conflicts C-4, C-8, C-11, C-13, docs/README.md section 7 (result mode)',
+      `Modes: config.search.mode poll | single | stream. resultMode defaults to 'per_slice' (split): build the body with adapters/search.toSearchRequest (it sends addOneWayOffers unless resultMode is 'combined'); if the response has no one-way offers and meta.split is not 'native' (or is 'unsupported'), fan out one POST per slice in parallel (same tag, one combined AbortSignal) and build the session with mergeOneWaySearches (sessionMode 'fanout'); record meta.sessionMode. Polling with utils/async poll honouring Retry-After until meta.providersPending is 0 or the status is complete; stream through http.stream when mode is 'stream'. Merge incremental batches by offer id; recompute facets, summary, tags and visibleIds with modules/filters.js on every batch; default filters from the facets of the first batch; filters and sort setters recompute locally (when meta.serverFiltered is true: debounced 250 ms re-query). Expiry timers emit search:expiring (60 s before) and search:expired. History in storage; compare tray with at most 4 offers; selectSliceOffer keeps one choice per slice, narrows the other slices with filters.combinable and, when every slice is chosen, calls ctx.modules.offers.combine. flexibleDates, calendar, priceGraph, explore, nearbyAlternatives and insights through their endpoints; toUrl and fromUrl via utils/url; defaults() from prefs and history; validate() with the bootstrap limits (seated versus total travelers, infants per adult, legs, advance days) plus searchRequestIssues. Mock handlers: POST /v2/shopping/flight-offers answers search-roundtrip.json for 2-slice bodies with addOneWayOffers (native split), search-oneway-out.json / search-oneway-in.json for 1-slice bodies, search-international.json or search-multicity.json by origin and slice count, an option to force meta.split 'unsupported' so the fan-out path can be exercised; GET /v1/flights/search/{id} serves the cached session with providersPending counting down 2 to 0 across polls; fixtures for grid, calendar, graph, explore, insights and alternatives.`),
+    mod('offers', 'offers', 'docs/api/05-search.md section 3, docs/BACKEND-MAPPING.md section 2.3 and conflicts C-3, C-20, C-21',
+      `offers.get reads state (search.offers.byId and the slice offers) and falls back to a reprice; details are assembled from raw through the adapters (warnings list per section 2.3) and cached in offers.detailsById; fareRules through pricing with include=detailed-fare-rules via adapters/pricing; brandedFares via adapters/upsell (Amadeus code 39397 means no upsell: resolve []); selectFareFamily swaps the selected offer; combine via adapters/pricing.toPricingRequest and combineOffers (code 2668 means not combinable: ValidationError); reprice via adapters/pricing with changed / from / to and the documented events; availability via adapters/availability as described above; select and deselect, with SearchExpiredError when the session has expired; seatMapPreview, baggageOptions, emissions and priceLockOptions through their endpoints; share, toUrl, fromUrl. Mock handlers (you own the pricing, upselling and availability routes): pricing answers pricing.json; a body whose flight offer id ends with "-changed" answers pricing-price-changed.json; two offers answer a combined pricing; an option or marker answers the 2668 and 4926 error fixtures; upselling answers upsell.json and, for a marker offer, 400 with errors/39397; availability answers availability.json; plus the OTA-defined offer routes with fixtures.`),
+    mod('itinerary', 'itinerary', 'docs/api/06-itinerary.md section 1, docs/BACKEND-MAPPING.md section 2.4 and conflicts C-22, C-23',
+      `Server-side cart at /v1/itineraries. create prices the chosen offers by calling the pricing endpoint itself through adapters/pricing (endpoint key itinerary.price; do not go through ctx.modules.offers.reprice) so the itinerary carries the priced raw offers, then POSTs the cart; the itinerary id is kept in storage for resume; expiry timers emit itinerary:expiring (120 s before) and itinerary:expired; requirements merges GET requirements with the bookingRequirements of the pricing response (adapters/pricing.fromBookingRequirements); setTravelers validates with ctx.modules.travelers.validateAll when that module is present, otherwise with the utils/validation schemas, then PUTs; promo, metadata, contact, passengers, addOffer / removeOffer / replaceOffer, reprice, acceptPriceChange, extend, lockOptions, lock, fromLock, holdPolicy, priceBreakdown, validate, summary and clear exactly as documented. Mock handlers: stateful carts in db.collection('itineraries') (create answers id from db.nextId('itn'), expiresAt now + 20 min, price from pricing.json, a requirements fixture; promo SAVE10 takes 10 percent off, BAD answers 422 PROMO_INVALID; travelers PUT echoes; extend adds 10 min; price-lock options, lock and resume from lock; an option to answer an expired cart with 410). The pricing route belongs to the offers handlers: answer it inline in your tests.`),
+  ],
+  booking: [
+    mod('travelers', 'travelers', 'docs/api/06-itinerary.md section 2, docs/BACKEND-MAPPING.md section 2.5',
+      `Saved traveler profiles CRUD at /v1/me/travelers (auth level), documents and loyalty sub-resources, suggestFor, toTraveler, validate, validateAll, paxTypeFor and ageAt built on utils/validation and utils/datetime (ages are computed at the departure date of the last segment for infants and children, as documented), drafts in state (persisted to session storage only when config.persist.drafts is on, and never with documents), importFromBooking, option lists (titles, meals, special assistance, loyalty programmes) from cached reference endpoints. Mock handlers: stateful profiles in db.collection('travelers') seeded with 3 profiles (a default adult, a child, an infant), documents and loyalty sub-resources, programmes and SSR / meal reference fixtures.`),
+    mod('ancillaries', 'ancillaries', 'docs/api/06-itinerary.md section 3, docs/BACKEND-MAPPING.md section 2.6',
+      `Operates on ctx.modules.itinerary.current() or, with context { bookingId }, on a booking after purchase; expose withContext({ bookingId }) returning the same API bound to that booking (trips uses it). catalog; generic add / remove / clear; seats.map, select, unselect, canSelect, selection, autoAssign with the restriction checks (infant on lap, exit row needs age 15 or more, adult_only, one seat per traveler per segment); baggage and meals with replace semantics; insurance quotes / add / remove / decline with the decision kept in state; protections; extras; bundles; validate; selected, total and summary via utils/money. A SEAT_TAKEN conflict refreshes the seat map and then rethrows. Mock handlers: catalog fixture, seat map fixture (2 cabins, exit rows, taken seats; seat 12A always answers 409 SEAT_TAKEN), stateful selections in db.collection('selections') keyed by itinerary or booking id with repriced totals, insurance quotes, protections, bundles.`),
+    mod('booking', 'booking', 'docs/api/07-booking.md section 1, docs/BACKEND-MAPPING.md section 2.7 and conflicts C-27, C-28, C-30, C-31',
+      `create: validate and reprice through ctx.modules.itinerary (validate, reprice, current), then POST the order built with adapters/orders.toFlightOrderRequest with retries 0 and an Idempotency-Key (the idempotencyKey option, else a stable hash of itinerary id + travelers), parse with fromFlightOrder; a backend price change before the order answers PriceChangedError and nothing is created. hold with toHoldAgreement plus hold timers (booking:holdExpiring 24 h and 1 h before, booking:holdExpired); holdOptions from itinerary.holdPolicy() and the hold-options route (the backend decides per flight whether a hold is free or paid, how long it lasts and what happens on expiry); get, current, status, resume; finalize calls issuance (short-circuits when everything is ticketed) then waitForTicketing (poll until a terminal status, TimeoutError after timeoutMs, stream when available); abandon (DELETE, a 404 is tolerated); retrieve by reference plus last name, keeping the scoped access token on the session; documents, download, resendConfirmation, timeline; calendar (ICS text, one VEVENT per segment, DTSTART with the right offset when known, floating local time otherwise) and share are pure; failureInfo per the C-5 code table; clear. Guest bookings work: the access layer supplies the guest session. Never persist traveler documents or payment data. Mock handlers (you own /v1/booking/flight-orders* and the booking.* routes under /v1/bookings/{id}): POST flight-orders answers order-created.json (a hold body answers order-held.json) and stores the order in db.collection('bookings') as { id, order, status, polls, createdAt }; replays with the same Idempotency-Key answer the same order; GET moves created to ticketed after 2 polls (order-ticketed.json); issuance answers issuance.json; by-reference answers order-by-reference.json and checks the last name (wrong name answers 404 problem); DELETE answers 204; documents, resend, timeline and hold-options fixtures; markers for a price change (errors/37200 or the mapped code) and a sold-out segment.`),
+    mod('trips', 'trips', 'docs/api/08-trips.md section 1, docs/BACKEND-MAPPING.md section 2.9 and conflict C-33',
+      `list by phase (upcoming, past, cancelled) with cursor paging and a per-phase cache in state; get, current, byReference; pure helpers phaseOf, nextSegment, summary, canDo, rebookParams; flightStatus; checkIn; boardingPasses; documents, download, invoice.request; changes.options, changes.search (ctx.modules.search.create with context { bookingId } and tag 'change'), changes.quote, changes.confirm (when the quote total is above zero, pay through ctx.payments.pay and pass its result; when ctx.payments is the null port, reject with UnsupportedError); cancellation.quote and confirm (whole booking or a scope of travelers / slices); refunds and refundStatus; disruptions and respond; ancillaries(bookingId) returning ctx.modules.ancillaries.withContext({ bookingId }) (if the sibling has no withContext, build an equivalent bound facade locally and report it); amendment.quote and confirm; requests.*; alerts.subscribe and unsubscribe; payNow; void; rate; invalidate. Every servicing action is quote then confirm, and a confirm with an expired quote maps to the documented error. Mock handlers (you own /v1/me/trips, the trips.* routes under /v1/bookings/{id}, /v1/refunds and /v1/flights/status): trips list per phase (3 upcoming, 2 past, 1 cancelled) built from fixtures plus every record of db.collection('bookings'), with cursors; change options, quote and confirm; cancellation quote and confirm (partial scope supported; it sets the status of the record in db.collection('bookings') to cancelled); refunds; disruptions; requests; check-in; flight status. Routes under /v1/booking/flight-orders belong to the booking handlers: answer them inline in your tests from order-ticketed.json.`),
+  ],
+  account: [
+    {
+      kind: 'docs',
+      label: 'docs/backend-mapping-sync',
+      files: 'docs/BACKEND-MAPPING.md docs/api/05-search.md',
+      doc: 'docs/BACKEND-MAPPING.md',
+      subject: 'Sync backend mapping with the implemented adapters',
+      spec: `Task: bring docs/BACKEND-MAPPING.md in line with the Amadeus adapters as implemented and reviewed in src/adapters/amadeus/{common,search,pricing,upsell,availability,orders}.js. The docs are the normative reference of this SDK, so after this task a reader of the mapping must be able to predict what each adapter export takes, returns and rejects.
+Inputs: ${SCRATCH}/deviations-adapters.json (73 notes from the implementers on where the code differs from or adds to the mapping, with reasons) and ${SCRATCH}/remaining-adapters.json (cross-file findings of the reviewers). Verify each note against the code (the JSDoc and behaviour of the adapter is the truth; the notes may be stale) before you write it down.
+Do: update section 6 (one row per adapter script: every export with its real signature and options, including searchRequestIssues and the option bags), the affected rows of sections 2.2, 2.3, 2.4, 2.7, 2.9 and 3.1 to 3.15 (for example the time-window mapping sends the CENTRE of the window with a symmetric half-span; nearby plus flexible days is rejected; unsupported fare types are reported by searchRequestIssues; ancillaries on a search price; traveler order; quick-search limits; upsell id scoping and the warnings / raw fields; availability static mode and meta.uncoveredSource; order status rules, hold expiry precedence, payment due rules, the seat field of the by-reference spec), and section 4 conflict resolutions where the implemented resolution is more precise. Keep the document's existing structure, numbering, table style and concise tone; do not turn it into a changelog (no "changed from", no history) and do not grow it by more than about a third.
+Another agent is changing these behaviours right now, so document the END state: (a) durations are derived from timestamps only when both carry an offset, otherwise unknown (0); (b) fromUpsell makes offers[i].fareFamily agree with families[i]; (c) a held infant needs an ADULT traveler in both the search and the availability request builders; (d) a seat selection without a service id or seat number emits nothing and the order request rejects it as unplaceable; (e) toTravelers no longer sends associatedAdultId on travelers[] (it stays on travelerPricings of the priced offer); (f) types gain Layover.localTimeOnly, Booking.localTimeOnly and an optional PaymentSummary.methods[].amount.
+Also fix docs/api/05-search.md where it prints paths for offers.brandedFares and offers.availability that disagree with section 1.2 of the mapping and src/core/endpoints.js (endpoints.js wins), and mention searchRequestIssues in the search.validate row only if that row describes the adapter checks.
+If a note contradicts a recorded product decision (docs/QUESTIONS.md decision log, for instance split results by default) do not document it as correct: list it under deviations.
+No code changes. Check your tables render (consistent column counts) and that every export named in section 6 exists: grep the export lists of the six adapter files.
+Your files: docs/BACKEND-MAPPING.md, docs/api/05-search.md.`,
+    },
+    mod('places', 'places', 'docs/api/04-reference-data.md section 1, docs/BACKEND-MAPPING.md section 2.1',
+      `places.search is debounced with utils/async debounce and cancels superseded calls (a superseded caller gets the documented outcome, not an unhandled rejection); recent list in storage (10 at most); detectLocation uses geolocation only at call time behind a navigator guard and resolves the documented fallback when unavailable or denied; cache opts on every GET; getMany batches codes (50 per request at most) and fills a byCode map used to hydrate partial Places elsewhere; airlines, aircraft, countries and currencies reference lists with long cache TTLs. Mock handlers: autocomplete over a fixture of about 40 airports and cities (prefix and fuzzy matching on code, city and name; city groups with child airports), nearby, popular, by-code batch, reference lists.`),
+    mod('content', 'content', 'docs/api/04-reference-data.md section 2, docs/BACKEND-MAPPING.md section 2.10',
+      `content.cache slice with a TTL taken from Cache-Control max-age when present, otherwise 1 hour; invalidate(key?); every function exactly as documented. Mock handlers: fixtures per route, locale-aware where the doc says so.`),
+    mod('account', 'account', 'docs/api/09-account.md section 1',
+      `Every documented function. preferences.set also updates the client preferences (the prefs slice of the store and i18n through ctx) and emits prefs:change; consents.set with analytics false calls ctx.telemetry.setConsent(false); delete ends with ctx.auth.logout(). Password and email changes, MFA and sessions go through their documented endpoints, not through src/auth/session.js internals. Mock handlers: stateful user, preferences, addresses, billing profiles (GST details), notification settings, sessions, MFA, consents and data export, in db collections prefixed account.`),
+    mod('wallet', 'wallet', 'docs/api/09-account.md section 2',
+      `wallet, loyalty, coupons, giftCards, vouchers and referrals exactly as documented. Functions the doc marks as usable by guests must be 'open' or 'guest' in the default access policy: verify it in src/auth/access.js and report a mismatch under deviations rather than changing the policy. Money maths through utils/money only. Mock handlers: balances, transactions with cursor paging, loyalty status / history / earn preview / redeem options, coupons eligible and validate (code SAVE10 valid, BAD invalid), gift card check (code GC-100 is worth 100.00 INR), vouchers, referrals, in db collections prefixed wallet.`),
+    mod('alerts', 'alerts', 'docs/api/09-account.md section 3',
+      `Price alerts CRUD, pause / resume, history, forSearch (compares normalised SearchParams by route, dates and travelers using a stable stringify from utils/object), createGuest and unsubscribe (open, token based), savedSearches with run calling ctx.modules.search.create, favorites. Mock handlers: stateful db.collection('alerts'), db.collection('savedSearches') and db.collection('favorites'), a price history fixture.`),
+    mod('support', 'support', 'docs/api/08-trips.md section 2',
+      `contactOptions; tickets create (multipart through http.upload when attachments are present, JSON otherwise), list, get, reply, close; callback.request; chat.token; faq delegating to ctx.modules.content.faq. Attachment limits are validated before upload. Mock handlers: stateful db.collection('tickets'), contact options and callback fixtures.`),
+  ],
+}
+
+const ITEMS = GROUPS[GROUP]
+if (!ITEMS) throw new Error(`unknown group ${GROUP}`)
+
+const implement = (item) => agent(`${PREAMBLE}
+
+Task: ${item.label}
+${item.spec}
+
+Checkpoint: ${CKPT} "${item.subject}" ${item.files}`, { label: item.label, phase: 'Implement', schema: RESULT })
+
+const reviewFocus = (item) => item.kind === 'fixups'
+  ? `1. Each of the numbered fixes in the task below is really done, tested, and did not change an exported name or signature.
+2. Correctness of the touched adapter code: wrong Amadeus field paths (verify against amadeus/*.json with python3 -I or jq; never load a whole spec file into context), money maths without floats, offset-less local time handling, input mutation, raw payload preservation, error classes.
+3. src/types.js and docs/api/00-types.md say the same thing for every touched type; npx tsc -p tsconfig.types.json --outDir <scratch dir> passes.
+Task that was given to the implementer:
+${item.spec}`
+  : `1. Completeness: every function documented for this module is present with the documented signature, task and side effects (state writes, events, storage keys, timers, endpoint keys, access level). List anything missing, renamed or different, then fix it.
+2. Correctness: race conditions (a superseded call, polling versus cancel versus destroy, a response arriving after destroy), timer and listener leaks, input mutation, PII persisted or logged, wrong error classes, validation that happens after the network call, retries on non-idempotent creates, money maths with floats, time handling that converts airport-local times to the browser zone, wrong use of an adapter (read the adapter JSDoc), state that can get stuck in a loading status after an error, access gating.
+3. Mock handlers: real endpoint paths from src/core/endpoints.js, only routes this file owns, shapes matching src/types.js and (for Amadeus routes) the fixtures, state kept in the db collections, problem+json errors, no module-level mutable state.
+4. Tests: do they assert concrete behaviour rather than only "does not throw"? Add tests for the real risks you found.`
+
+const review = (item) => agent(`Adversarial review-and-fix of ${item.label} in /home/user/wayfarer (Wayfarer flights SDK: a plain-JS ESM SDK for an online travel agency's flights frontend; the backend mirrors the Amadeus APIs in amadeus/*.json plus OTA-defined /v1 routes). Files under review: ${item.files}. Normative spec: ${item.doc}. Also binding: docs/api/00-types.md (typedefs in src/types.js), docs/CONTRIBUTING.md and docs/README.md (state shape, event catalogue).
+
+Method: read the spec fully; read the implementation and its tests fully. Then try to break it:
+${reviewFocus(item)}
+Fix everything directly, in these files only: ${item.files}. Keep the public API stable (sibling scripts and the UI layer rely on the documented names); additive changes only unless the doc requires otherwise.
+
+Rules:
+${SHARED_RULES}
+Then run npx prettier --write, npx eslint and npx vitest run on those files until green. Cross-file problems you cannot fix in your own files go under remaining, with precise detail (file, function, what is wrong, suggested fix).
+Final step, mandatory: ${CKPT} "Harden ${item.label} after review" ${item.files}
+Return the structured result.`, { label: `review:${item.label}`, phase: 'Review', schema: REVIEW })
+
+const results = await pipeline(
+  ITEMS,
+  async (item) => ({ impl: await implement(item) }),
+  async (prev, item) => ({
+    label: item.label,
+    impl: prev.impl,
+    review: prev.impl && item.kind !== 'docs' ? await review(item) : null,
+  }),
+)
+
+const done = results.filter(Boolean)
+const reviewedOk = (r, item) => item.kind === 'docs' ? !!r.impl : !!(r.impl && r.review)
+log(`${GROUP}: ${done.filter(r => r.impl).length}/${ITEMS.length} implemented, ${done.filter(r => r.review).length} reviewed`)
+return {
+  group: GROUP,
+  implemented: done.filter(r => r.impl).map(r => r.label),
+  reviewed: done.filter(r => r.review).map(r => r.label),
+  failed: ITEMS.filter(i => !done.find(r => r.label === i.label && reviewedOk(r, i))).map(i => i.label),
+  notGreen: done.filter(r => (r.impl && (!r.impl.testsPassed || !r.impl.lintPassed)) || (r.review && !r.review.testsPassed)).map(r => r.label),
+  deviations: done.flatMap(r => (r.impl ? r.impl.deviations : []).map(d => `${r.label}: ${d}`)),
+  remaining: done.flatMap(r => (r.review ? r.review.remaining : []).map(d => `${r.label}: ${d}`)),
+}

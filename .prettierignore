@@ -4,3 +4,4 @@ coverage
 /amadeus
 src/mock/fixtures
 package-lock.json
+.handover

@@ -1,0 +1,133 @@
+export const meta = {
+  name: 'ui-foundations',
+  description: 'Implement the UI layer foundations of the Wayfarer SDK: ui/core.js, the UI test helper, ui/primitives.js and the base stylesheet partials; review each',
+  phases: [
+    { title: 'Core', detail: 'ui/core.js + builder contract + test helper + core.css' },
+    { title: 'Primitives', detail: 'ui/primitives.js + primitives.css' },
+  ],
+}
+
+const SCRATCH = '/tmp/claude-0/s/189576942897/scratchpad'
+const CKPT = `bash ${SCRATCH}/checkpoint.sh`
+
+const RESULT = {
+  type: 'object',
+  required: ['files', 'testsPassed', 'lintPassed', 'deviations', 'notes'],
+  properties: {
+    files: { type: 'array', items: { type: 'string' } },
+    testsPassed: { type: 'boolean' },
+    lintPassed: { type: 'boolean' },
+    deviations: { type: 'array', items: { type: 'string' }, description: 'every place the implementation differs from or adds to docs/api/10-ui.md, with the reason' },
+    notes: { type: 'string' },
+  },
+}
+const REVIEW = {
+  type: 'object',
+  required: ['file', 'issuesFound', 'issuesFixed', 'remaining', 'testsPassed'],
+  properties: {
+    file: { type: 'string' },
+    issuesFound: { type: 'array', items: { type: 'string' } },
+    issuesFixed: { type: 'array', items: { type: 'string' } },
+    remaining: { type: 'array', items: { type: 'string' } },
+    testsPassed: { type: 'boolean' },
+  },
+}
+
+const SHARED_RULES = `- Other agents are editing other files in this same checkout right now (domain modules under src/modules and src/mock). Never run a git command that changes the index or working tree (add, commit, stash, checkout, switch, restore, reset, clean, rebase, merge, pull). Never delete or move files that are not yours. Put scratch files only in a uniquely named subdirectory of your own under ${SCRATCH}/, never in the repository or the filesystem root.
+- The machine has 4 CPUs shared with other agents: run only your own test files (npx vitest run <files>), never the whole suite.
+- Plain JavaScript ESM, named exports only, JSDoc on every export, zero runtime dependencies, no console.*, only the error classes of src/errors/index.js, no TODO/FIXME left behind. UI files may use the DOM, but only inside functions: importing a UI file in Node without a DOM must not throw. Every file starts with a one-paragraph header comment: what it does and what it must not do.
+- Never set innerHTML from data. Text goes through text nodes or the escaping html tag; URLs in href/src are checked against an allow-list of schemes (http, https, mailto, tel, data:image only for images); no inline event-handler attributes, no eval, no new Function. A strict Content-Security-Policy (no unsafe-inline scripts) must not break the UI; style injection accepts a nonce.`
+
+const PREAMBLE = `You are implementing part of the optional UI layer of the Wayfarer flights SDK in /home/user/wayfarer: a plain-JS ESM SDK that an online travel agency uses to build its flights frontend. The core SDK (client, http, auth, store, events, errors, utils, adapters, payments) is complete; the domain modules (search, offers, itinerary, travelers, ancillaries, booking, trips, account, wallet, alerts, support, places, content) are being written right now by other agents against docs/api/04 to 09, which are the contract the UI codes against.
+
+Resumability: an earlier run of this task may have been interrupted. FIRST check whether your files already exist. If they do, read them, finish what is missing and make the tests pass; do not rewrite working code from scratch.
+
+Read first: docs/api/10-ui.md (the whole file; it is the normative reference of the UI layer), docs/CONTRIBUTING.md (binding; section 5 is about the UI), docs/README.md sections 1, 3, 5 and 6, docs/QUESTIONS.md decision log (items 41 and 42), and the source you build on: src/state/store.js, src/events/emitter.js, src/utils/i18n.js, src/utils/format.js, src/utils/money.js, src/utils/datetime.js, src/errors/index.js (toUserMessage), src/core/client.js (the OtaClient shape), test/helpers/ctx.js. Read real exports; never guess a signature.
+
+Product decisions that shape the UI layer (binding):
+- The UI layer is optional and separate: it calls only the public client API (client.<module>.<fn>, client.store, client.events, client.i18n, client.auth, client.payments), never module internals. Anything it does can be rebuilt by the host.
+- Framework-agnostic today, and it must be straightforward to wrap for React, Vue and Angular later. So every builder is headless-first: its state and behaviour live in a controller that works without a DOM, and the default DOM renderer is a replaceable view on top of it.
+- Styling: hosts either use the default stylesheet or style everything themselves. So markup carries stable BEM classes with the configurable prefix (default wf), all colours, spacing, radii, fonts and shadows come from --wf-* custom properties, the stylesheet is optional (injectStyles false leaves the DOM unstyled and fully functional), and no JS sets presentational inline styles except computed geometry (positions, widths of sliders or virtualised lists).
+- Accessibility is required: keyboard operability, focus management, ARIA roles, names and live regions, respect for reduced motion, right-to-left support.
+
+Hard rules:
+- Create or modify ONLY the files listed under "Your files". Never edit package.json, configs, src/index.js, src/ui/index.js (a later integration step replaces that placeholder and wires every UI script), src/utils/messages/*, or anything outside src/ui and your listed test files.
+${SHARED_RULES}
+- Tests: Vitest with jsdom: put // @vitest-environment jsdom on the first line of every UI test file. Before finishing: npx prettier --write <your files>; npx eslint <your files>; npx vitest run <your test files>; iterate until green.
+- Checkpoint early and at the end: as soon as your main source file is substantially complete and lint-clean, run the command given under "Checkpoint" (a work-in-progress commit is fine); run it again as your final step, mandatory even if something still fails (then say exactly what in notes). Report its last output line in notes.
+Return the structured result (files, testsPassed, lintPassed, deviations, notes).`
+
+const CORE = {
+  label: 'ui/core',
+  phase: 'Core',
+  files: 'src/ui/core.js src/ui/styles/core.css test/ui/core.test.js test/helpers/ui.js test/helpers/ui.test.js docs/CONTRIBUTING.md',
+  subject: 'Add UI core: virtual DOM helpers, headless builder contract, theming and test helper',
+  spec: `Task: src/ui/core.js, the foundation that twelve builder scripts (search form, results, filters, offer details, itinerary summary, traveler forms, ancillaries, payment form, confirmation, trips, account, price insights) and ui/primitives.js will be written against in parallel by other agents. Its contract must therefore be complete, precise and documented, because those agents will only read your JSDoc and docs/CONTRIBUTING.md section 5.
+Normative: docs/api/10-ui.md "Common contract" and section 1, plus section 15 for the tokens.
+
+Design to implement (refine details where needed, keep the intent; document every refinement):
+1. Virtual DOM helpers h(tag, props, ...children), html tagged template (escapes interpolations; accepts nested vnodes and arrays), render(container, vnode) with keyed diffing that preserves focus, selection and scroll position of surviving nodes (keys via props.key), event props (onClick ...) attached as listeners, class as string / array / object, style as object, dataset, aria-* and boolean attributes, refs (props.ref callback), SVG namespace support, and safe URL attributes. bind(selector, renderFn) re-renders on store changes (selector equality check, batched with microtask or animation frame; never renders after its off()).
+2. createUI(client, { theme, classPrefix = 'wf', injectStyles = true, templates, icons, dateFormat, hour12, renderer, portal, components, cssText, stylesHref, nonce, root } = {}) returning the ui object: ui.client, ui.options, ui.t(key, vars) (client.i18n with English defaults registered through ui.addMessages(map), so each UI script ships its own default strings and a host bundle overrides them), ui.fmt = formatters(ui) ({ money, time, date, duration } honouring prefs locale, currency display, hour12 and airport-local times: never convert an airport-local time to the browser zone), ui.cls(block, element?, modifiers?) producing prefixed BEM class strings, ui.icon(name) (inline SVG vnode from a small built-in set, replaceable with ui.setIcons), ui.template(name, ctx) rendering a registered partial with a default fallback, ui.registerTemplate, ui.registerComponent(name, factory) which makes ui[name](...args) call factory(ui, ...args), ui.setTheme(tokens), ui.setDirection, ui.setDensity, ui.mount(container, node), ui.unmountAll(), ui.destroy() (destroys every live handle created through this ui, removes injected styles and portal nodes, unsubscribes everything). options.components is a map name to factory registered at creation: src/ui/index.js will later pass the builders of every UI script there, so core.js must not import any other UI script. Style injection: when injectStyles is true and cssText is given, inject one <style data-wf-styles> (with nonce) once per document; when stylesHref is given, a <link>; otherwise nothing (the host links the stylesheet itself).
+3. The headless builder contract. Export createBuilder(ui, name, container, options, setup) (name it as you see fit and keep it small) that every builder uses: setup receives a context with the reactive local state (get, set with patch or updater, batched re-render), options, emit(event, payload) for builder-local events (change, submit, error and custom ones), watch(selector, fn) for store subscriptions, listen(eventName, fn) for client events, timers (setTimeout / setInterval / requestAnimationFrame wrappers), track(childHandle) for nested builders, onDestroy(fn), and returns { view(state) -> vnode, actions, getValue, setValue, validate, focus, onUpdate(nextOptions) } (all optional except view). The returned Handle implements the documented contract (el, update, getValue, setValue, validate, setBusy, setError, on, off, focus, destroy) plus getState(), subscribe(fn) (compatible with React useSyncExternalStore and with a Vue / Angular wrapper) and actions. container may be an element, a selector string, or null / undefined for headless use (no DOM is touched; state, actions and events still work), which is what a framework wrapper uses. options.render(state, actions, helpers) replaces the default view; options.templates overrides partials for this instance. destroy() removes DOM, listeners, store subscriptions, timers and child handles, is idempotent, and nothing may render or emit after it. setBusy sets aria-busy on el; setError renders into a live region using toUserMessage for SdkError instances. Errors thrown by async actions are caught, turned into the builder's error state and emitted as 'error'; they never become unhandled rejections.
+4. Helpers: delegate(root, event, selector, handler), focusTrap(el) (Tab cycling, restores focus on release, ignores hidden and disabled nodes), announce(message, politeness) (one polite and one assertive live region per document, created lazily), portal(node) (appends to options.portal or a lazily created container), formatters(ui), resolveContainer(container), and a tiny id generator for label / input associations that is stable per ui instance.
+5. src/ui/styles/core.css: the design tokens of docs/api/10-ui.md section 15 on the root scope (:where(.wf-root) or the prefix root you define), light defaults, dark theme under [data-wf-theme="dark"], density, RTL-safe logical properties, focus-visible ring, reduced-motion rule, visually-hidden utility, base typography for elements inside the root only (never global element selectors that leak into the host page). Other UI scripts will each add their own partial under src/ui/styles/<script>.css; a later step assembles src/ui/styles.css from them.
+6. test/helpers/ui.js for the other agents: createUiTestClient({ modules, state, prefs, config, authenticated }) building a real client through test/helpers/ctx.js createTestClient with stub module factories (each stub API given as a plain object of vi.fn functions, wrapped so it exposes destroy()), mountUI(clientOrOptions, uiOptions) returning { ui, client, container, cleanup }, and DOM helpers click(el), type(input, text), press(el, key, init), flush() (settles microtasks, pending renders and fake animation frames), within-style queries by role and accessible name sufficient for the tests (no new dependencies), and expectNoA11yBasics(el) style checks you find useful (every input labelled, buttons named, no duplicate ids). test/helpers/ui.test.js proves the helper.
+7. docs/CONTRIBUTING.md section 5 ONLY (leave every other section untouched): rewrite it as the binding contract for the builder agents, in at most about 45 lines: file layout (each src/ui/<script>.js exports its builders as named functions taking ui first, pure renderers likewise, a components map { documentedName: fn } and a messages map of its default English strings registered via ui.addMessages; its styles go in src/ui/styles/<script>.css; tests in test/ui/<script>.test.js with the jsdom pragma and test/helpers/ui.js), the createBuilder contract with a 20-line example builder, the class naming rule, the i18n key rule (ui.<script>.<key>), the accessibility checklist, the safety rules (no innerHTML from data, URL allow-list, CSP), and the rule that builders call only the public client API and tolerate a missing optional module or the null payments port by rendering an unavailable state instead of throwing.
+Tests (test/ui/core.test.js, jsdom): h / html escaping including attribute and URL injection attempts, keyed diff preserving focus and input value, event listener replacement without leaks, bind batching and off, createUI options, theming and direction, style injection once with nonce and its removal on destroy, template and component registration, the full Handle contract for a sample builder including headless mode, subscribe / getState, async action error capture, destroy idempotence with no timers left (vi.getTimerCount() is 0) and no listeners left, focusTrap, announce, delegate, formatters with airport-local times and different locales, and importing src/ui/core.js in a plain Node environment without a DOM (use a separate test file section with // @vitest-environment node if needed, or a dynamic import after stubbing globals).
+Your files: src/ui/core.js, src/ui/styles/core.css, test/ui/core.test.js, test/helpers/ui.js, test/helpers/ui.test.js, docs/CONTRIBUTING.md (section 5 only).`,
+  reviewFocus: `1. Contract completeness: everything docs/api/10-ui.md "Common contract" and section 1 document exists with the documented signature; the builder contract in docs/CONTRIBUTING.md section 5 matches the code exactly (twelve agents will code against that text next), is unambiguous, and its example actually runs (copy it into a test).
+2. Correctness and safety: XSS through h / html / attributes / URLs / style / SVG, prototype pollution through props, listener and timer leaks, renders or emits after destroy, lost focus or input state on re-render, wrong diffing of keyed lists (reorder, insert, remove), bind re-rendering when nothing changed or missing a change, style injected twice or never removed, headless mode touching the DOM, SSR import safety, time formatting that shifts airport-local times, RTL and dark theme tokens, selectors in core.css that leak outside the root.
+3. Test helper: createUiTestClient and mountUI are convenient and robust for the builder agents (stubs, flush, cleanup leaves nothing behind).
+4. Tests assert concrete behaviour; add tests for the real risks you found.`,
+}
+
+const PRIM = {
+  label: 'ui/primitives',
+  phase: 'Primitives',
+  files: 'src/ui/primitives.js src/ui/styles/primitives.css test/ui/primitives.test.js',
+  subject: 'Add UI primitives: dialogs, toasts, form atoms, sliders, pagination, states',
+  spec: `Task: src/ui/primitives.js on top of the finished src/ui/core.js (read it and docs/CONTRIBUTING.md section 5 first and follow that contract exactly; if core.js lacks something you need, work around it locally and report it under deviations rather than editing core.js).
+Normative: docs/api/10-ui.md section 2 (every entry of the table) and the common contract.
+Implement every primitive of the table as a named export taking ui first and list them all in the exported components map (the keys are the documented names without the "ui." prefix: modal, sheet, confirm, toast, countdown, tabs, stepper, accordion, rangeSlider, pagination, infiniteScroll, skeleton, loadingOverlay, emptyState, errorState, badge, airlineLogo, priceText, durationText, tooltip, popover, formField, select, checkbox, radioGroup, phoneInput, otpInput, dateInput). Requirements: modal and sheet are accessible dialogs (role dialog, aria-modal, labelled by the title, focus trap, ESC, backdrop click optional, scroll lock restored on close, focus returned to the opener, stacking of several dialogs, rendered in the ui portal, registered in state ui.dialogs); confirm resolves a boolean and never rejects; toast stacks in state ui.toasts with auto-dismiss timers that pause on hover / focus and a polite or assertive live region by type; countdown ticks on the injectable clock, warns at warnAtMs, calls onExpire exactly once and stops its timer on destroy; tabs follow the ARIA tabs pattern with arrow keys, Home / End; accordion and stepper likewise follow their ARIA patterns; rangeSlider is dual-thumb, keyboard operable (arrows, PageUp / PageDown, Home / End), thumbs cannot cross, works in RTL, emits change only on real changes; pagination and infiniteScroll (IntersectionObserver with a scroll-event fallback when it is missing); skeleton, loadingOverlay, emptyState, errorState (uses toUserMessage and offers retry only for retryable errors); badge, airlineLogo (image with a text fallback when the logo fails to load; the logo URL template comes from ui options), priceText (money through ui.fmt, per-pax label, strike-through with an accessible "was" text), durationText; tooltip and popover (hover and focus, ESC to dismiss, aria-describedby, positioned with logical flipping); form atoms formField, select, checkbox, radioGroup, phoneInput (country dial codes list passed in; E.164 output), otpInput (paste support, auto-advance, numeric input mode, one-time-code autocomplete), dateInput (text entry with min / max validation that works without a native date picker). All strings through ui.t with defaults in the exported messages map. Styles in src/ui/styles/primitives.css using only the --wf-* tokens of core.css.
+Tests (test/ui/primitives.test.js, jsdom, using test/helpers/ui.js): each primitive's behaviour, keyboard interaction and ARIA state, timers with fake timers, focus restore, state ui.toasts / ui.dialogs, destroy leaving no timers, listeners, portal nodes or scroll lock behind.
+Your files: src/ui/primitives.js, src/ui/styles/primitives.css, test/ui/primitives.test.js.`,
+  reviewFocus: `1. Completeness: every primitive of docs/api/10-ui.md section 2 exists with the documented options and return shape and is listed in the components map.
+2. Accessibility and behaviour: ARIA patterns (dialog, tabs, accordion, slider, tooltip), keyboard operation, focus trap and restore, stacking dialogs, scroll lock restore, RTL slider, toasts pausing, countdown firing once, infinite scroll without IntersectionObserver, OTP paste, phone number output, date validation.
+3. Safety and hygiene: no innerHTML from data, URL allow-list, timer / listener / observer leaks after destroy, nothing rendered after destroy, strings through ui.t, classes through ui.cls, styles only from tokens, no selectors leaking outside the root.
+4. Tests assert concrete behaviour; add tests for the real risks you found.`,
+}
+
+const implement = (item) => agent(`${PREAMBLE}
+
+Task: ${item.label}
+${item.spec}
+
+Checkpoint: ${CKPT} "${item.subject}" ${item.files}`, { label: item.label, phase: item.phase, schema: RESULT })
+
+const review = (item) => agent(`Adversarial review-and-fix of ${item.label} in /home/user/wayfarer (the optional UI layer of the Wayfarer flights SDK, a plain-JS ESM SDK for an online travel agency's flights frontend). Files under review: ${item.files}. Normative spec: docs/api/10-ui.md (common contract and the section of this script), docs/CONTRIBUTING.md section 5, and these product decisions: headless-first builders that work without a DOM so React / Vue / Angular wrappers can be added later; hosts may use the default stylesheet or style everything themselves (stable BEM classes, --wf-* tokens, stylesheet optional); accessibility is required.
+
+Method: read the spec fully; read the implementation and its tests fully. Then try to break it:
+${item.reviewFocus}
+Fix everything directly, in these files only: ${item.files}. Keep exported names and signatures stable unless the spec requires a change (then update docs/CONTRIBUTING.md section 5 if it is among your files).
+
+Rules:
+${SHARED_RULES}
+Tests are Vitest with the // @vitest-environment jsdom pragma. Run npx prettier --write, npx eslint and npx vitest run on those files until green. Cross-file problems you cannot fix in your own files go under remaining, with precise detail.
+Final step, mandatory: ${CKPT} "Harden ${item.label} after review" ${item.files}
+Return the structured result.`, { label: `review:${item.label}`, phase: item.phase, schema: REVIEW })
+
+phase('Core')
+const coreImpl = await implement(CORE)
+const coreReview = coreImpl ? await review(CORE) : null
+phase('Primitives')
+const primImpl = coreImpl ? await implement(PRIM) : null
+const primReview = primImpl ? await review(PRIM) : null
+
+const pairs = [['ui/core', coreImpl, coreReview], ['ui/primitives', primImpl, primReview]]
+return {
+  implemented: pairs.filter(p => p[1]).map(p => p[0]),
+  reviewed: pairs.filter(p => p[2]).map(p => p[0]),
+  notGreen: pairs.filter(p => (p[1] && (!p[1].testsPassed || !p[1].lintPassed)) || (p[2] && !p[2].testsPassed)).map(p => p[0]),
+  deviations: pairs.flatMap(p => (p[1] ? p[1].deviations : []).map(d => `${p[0]}: ${d}`)),
+  remaining: pairs.flatMap(p => (p[2] ? p[2].remaining : []).map(d => `${p[0]}: ${d}`)),
+}

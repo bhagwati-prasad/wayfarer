@@ -1,0 +1,196 @@
+export const meta = {
+  name: 'hardening',
+  description: 'Fix the cross-file problems that adversarial reviewers of the Wayfarer SDK reported (HTTP cache and dedupe identity, endpoint and access contracts, adapters, payments), review each fix, checkpoint as they land',
+  phases: [
+    { title: 'Fix', detail: 'one agent per area, tests first where a bug was reproduced' },
+    { title: 'Review', detail: 'adversarial review + fix per area' },
+  ],
+}
+
+const SCRATCH = '/tmp/claude-0/s/189576942897/scratchpad'
+const CKPT = `bash ${SCRATCH}/checkpoint.sh`
+const GROUP = (typeof args !== 'undefined' && args && args.group) || 'payments2'
+
+const RESULT = {
+  type: 'object',
+  required: ['files', 'testsPassed', 'lintPassed', 'fixed', 'notFixed', 'followUps', 'notes'],
+  properties: {
+    files: { type: 'array', items: { type: 'string' } },
+    testsPassed: { type: 'boolean' },
+    lintPassed: { type: 'boolean' },
+    fixed: { type: 'array', items: { type: 'string' }, description: 'one line per problem fixed: what and where' },
+    notFixed: { type: 'array', items: { type: 'string' }, description: 'problems from your list you did not fix, each with the reason' },
+    followUps: { type: 'array', items: { type: 'string' }, description: 'what other files (modules, UI, docs, integration) must now do or change because of your fixes, precise' },
+    notes: { type: 'string' },
+  },
+}
+const REVIEW = {
+  type: 'object',
+  required: ['file', 'issuesFound', 'issuesFixed', 'remaining', 'testsPassed'],
+  properties: {
+    file: { type: 'string' },
+    issuesFound: { type: 'array', items: { type: 'string' } },
+    issuesFixed: { type: 'array', items: { type: 'string' } },
+    remaining: { type: 'array', items: { type: 'string' } },
+    testsPassed: { type: 'boolean' },
+  },
+}
+
+const SHARED_RULES = `- Other agents are editing other files in this same checkout right now. Never run a git command that changes the index or working tree (add, commit, stash, checkout, switch, restore, reset, clean, rebase, merge, pull). Never delete or move files that are not yours. Put scratch files only in a uniquely named subdirectory of your own under ${SCRATCH}/, never in the repository or the filesystem root.
+- The machine has 4 CPUs shared with other agents. Run your own test files while you work. Because your files are shared infrastructure, also run the test files of the code that depends on them before you finish (named in your task), one command at a time, and fix what your change broke; if a dependent test fails for a reason unrelated to your change (another agent's work in progress), report it under notes rather than editing that file.
+- Plain JavaScript ESM, named exports only, JSDoc on every export, zero runtime dependencies, SSR-safe (no window/document/localStorage/navigator at import time), no console.*, only the error classes of src/errors/index.js, no TODO/FIXME left behind.
+- Backwards compatibility inside this repository matters: about forty scripts and eighty test files already call these APIs. Prefer additive changes; when a behaviour must change, find every caller with grep and say under followUps what each has to do.`
+
+const PREAMBLE = `You are hardening shared code of the Wayfarer flights SDK in /home/user/wayfarer: a plain-JS ESM SDK that an online travel agency uses to build its flights frontend (search, offers, itinerary, travelers, extras, booking, payments, trips, account). The backend at https://api.ota.com mirrors the Amadeus flight APIs in amadeus/*.json plus OTA-defined /v1 routes. Every script has been written and adversarially reviewed; the reviewers reported problems that sit outside the files they were allowed to edit. Your task is one group of those problems.
+
+Read first: docs/CONTRIBUTING.md (binding conventions), the sections of docs/README.md and docs/api/*.md that describe the files you touch (the docs are the normative reference: when your fix changes documented behaviour, update the doc passages listed under "Your files" in the same change, concisely and in the document's existing style, never as a changelog), then the code you touch and its tests in full.
+
+Method: for every problem, first reproduce it with a failing test (or state precisely why it cannot be reproduced and treat it as a claim to verify by reading), then fix the root cause, then make the test pass. A reviewer's suggested fix is a suggestion: choose the fix that is correct and smallest. If a reported problem turns out not to be real, say so under notFixed with the evidence.
+
+Hard rules:
+- Create or modify ONLY the files listed under "Your files".
+${SHARED_RULES}
+- Before finishing: npx prettier --write <your source and test files, not docs>; npx eslint <those files>; npx vitest run <your test files and the dependents named in your task>; iterate until green.
+- Checkpoint early and at the end: after the first coherent fix that passes its tests, run the command given under "Checkpoint"; run it again as your final step, mandatory even if something still fails (then say exactly what in notes). Report its last output line in notes.
+Return the structured result (files, testsPassed, lintPassed, fixed, notFixed, followUps, notes).`
+
+const GROUPS = {
+  payments2: [[
+    {
+      label: 'hardening/payments',
+      files: 'src/payments test/payments src/mock/handlers/payments.js src/mock/fixtures/payments test/mock/payments-handlers.test.js src/types.js docs/api/00-types.md test/types.test.js docs/api/07-booking.md',
+      doc: 'docs/api/07-booking.md section 2, docs/BACKEND-MAPPING.md section 2.8, the payment typedefs in src/types.js',
+      subject: 'Harden payments: isolate 3-D Secure markup, redirect return, types, shared mock state',
+      spec: `Problem list: ${SCRATCH}/remaining-payments2.json (read it; findings of the reviewers of the payments package, the gateway adapters and the offers / wallet modules). Background: ${SCRATCH}/deviations-payments.json. Do these, each with tests:
+1. 3-D Secure / gateway challenge markup (src/payments/index.js renderFrame): an action that carries raw HTML is injected with srcdoc into an iframe that shares the page's origin, so that markup can script the host page. Decision taken: isolate it by default. Render action.html in a frame with an opaque origin that still lets the challenge page work after it navigates to the issuer (a data: URL document is the default: opaque origin, and the issuer page it posts to then loads as an ordinary third-party frame with its own cookies). Add a createPayments option (for example actionHtmlMode: 'data' | 'sandbox' | 'srcdoc', default 'data') for hosts whose Content-Security-Policy cannot allow data: frames ('sandbox' = srcdoc with a sandbox attribute without allow-same-origin; 'srcdoc' = the old same-origin behaviour, explicitly opt-in and documented as trusting the backend markup). Always give the frame a title, a referrerpolicy, and allow only what a challenge needs. Document the CSP requirements (frame-src) in docs/api/07-booking.md section 2. An action.url frame keeps http(s)-only validation.
+2. resumeAfterRedirect: after a gateway-driven redirect the backend intent can still be 'requires_confirmation' (the page left before the port posted the confirmation). Hand the return parameters to the gateway adapter in that state too and post the gateway proof, instead of relying on polling alone.
+3. The persisted return state (SNAPSHOT_SLICES / persist): the whole offers slice (up to 200 raw offers plus detail and reprice copies) can exceed the storage quota and the write only logs. Persist the minimum needed to resume (ids and the selected / priced offers of the current itinerary, never raw search results), keep the PII scrubbing, and surface a failed write so pay() can warn the caller before navigating away (an event or a rejected step, your choice; document it).
+4. Types, in BOTH src/types.js and docs/api/00-types.md (payment-related typedefs only, kept in sync): PaymentIntent.gatewayOrderId optional; PaymentResult.booking nullable; waitForResult options intervalMs; resumeAfterRedirect options timeoutMs and onPaid; PaymentUiOptions.onPaid; PaymentAction.remainingMs if the code stores it; the GatewayAdapter result convention ({ status, payload } with payload.error on failure; mount receives the intent in its options; handleAction(action, host) inputs). Make the code and the adapters agree with the typedefs (the port must pass the intent to adapter.mount and the client secret to adapter.handleAction as the adapters expect; verify with test/payments/adapters/with-port.test.js).
+5. Mock backend (src/mock/handlers/payments.js): set gatewayOrderId on intents of gateways that need one and make the PayPal method available so the adapter path can be exercised; keep stored value (wallet balance, points, gift cards, vouchers) in the shared mock db when options.db is given, using the same collections as src/mock/handlers/wallet.js (read that file; it owns the wallet.* collections, so read and update its records in its shapes rather than keeping a private copy), so a payment that spends wallet credit is visible to the wallet routes; read the amount due of a booking from db.collection('bookings') when the record exists (read src/mock/handlers/booking.js if present for the record shape; fall back to the current default).
+6. docs/api/07-booking.md section 2: bring it in line with the implementation (createPayments options, attach / destroy / isAttached, the onPaid booking step, confirm semantics, waitForResult and resumeAfterRedirect options and results, retry versus pay after a failure or cancellation, the adapter result contract and the PayPal / Razorpay hand-over rules), in the section's existing signature · task · effects style.
+Dependents to run before finishing: test/payments, test/mock/payments-handlers.test.js, test/types.test.js, and npx tsc -p tsconfig.types.json --outDir <a scratch directory of yours>.
+Your files: src/payments/**, test/payments/**, src/mock/handlers/payments.js, src/mock/fixtures/payments/*, test/mock/payments-handlers.test.js, src/types.js and docs/api/00-types.md (payment typedefs only), test/types.test.js, docs/api/07-booking.md (section 2 only).`,
+    },
+  ]],
+  adapters2: [[
+    {
+      label: 'hardening/adapters',
+      files: 'src/adapters/amadeus test/adapters src/modules/filters.js test/modules/filters.test.js src/utils/format.js test/utils/format.test.js docs/BACKEND-MAPPING.md',
+      doc: 'docs/BACKEND-MAPPING.md (whole document; it is the normative mapping between the SDK and the Amadeus specs)',
+      subject: 'Harden adapters: offer id translation, combined offers in orders, booked bags, quick-search guard',
+      spec: `Problem list: ${SCRATCH}/remaining-adapters2.json (read it: findings of the reviewers of the adapters, fixtures, fix-ups, search and offers modules that concern src/adapters/amadeus, the filter engine, utils/format or the mapping doc). Do these, each with tests:
+1. pricing.js translateOfferId: after renumbering, a form of payment that references an original offer id which is also a new id is sent against the wrong offer (reproduced by the reviewer with offers '2' and '3' and flightOfferIds ['s1:2']). Resolve through the renumber map first.
+2. orders.js: its private rawOf() does not expand a combined Offer (raw is an array, as combineOffers produces), so toFlightOrderRequest can put an SDK object into data.flightOffers. Flatten such offers.
+3. orders.js bookedAncillaries versus fareDetailsBySegment[].additionalServices.chargeableCheckedBags: the fixtures (and BACKEND-MAPPING 3.7) treat that entry as a catalogue pointer whose price is in included.bags, not as a bought bag, and the order total excludes it; the adapter reports three booked bags. Decide from the Amadeus specs (amadeus/*.json; query them with python3 -I or jq, never load a whole spec into context) what a booked extra bag looks like on an order, make adapter, fixtures' reading and mapping doc agree, and state the rule in the doc.
+4. search.js toQuickSearchQuery: the GET fast path can only answer combined offers, yet it accepts a round trip whose resultMode is per_slice or unset. Product decision: split results are the default, so the builder must report 'unsupported' for a trip with more than one slice unless resultMode is 'combined' (a one-way trip is fine in either mode).
+5. search.js groupSliceOffers: combinableWith is filtered to offers present in the same envelope, so paged or incremental answers lose cross-page pairs. Keep ids that are not present (the module resolves them when the other page arrives) or mark the list as partial in a documented way; the search module currently treats paged sessions as "combinability unknown", which must keep working.
+6. Lap infants: the customer's choice of adult for a lap infant (Traveler.associatedAdultId / the traveler slot pairing) is silently ignored when the order is built; the priced offer's travelerPricings decide. Either honour the choice where the specs allow it (reordering travelers so the pairing matches) or reject a pairing that cannot be honoured with a ValidationError naming the field; never ignore it silently. toAvailabilityRequest given an offer with more lap infants than adults must raise the ValidationError the mapping doc promises.
+7. Unknown durations: Slice.durationMinutes and Segment.durationMinutes are 0 when unknown. src/utils/format.js must render that as unknown (empty string or a caller-supplied placeholder), never "0m"; its toLayovers must not subtract wall-clock times of different airports; src/modules/filters.js summedDuration must treat a wall-clock layover across an airport change (Layover.localTimeOnly with airportChange) as unknown.
+8. Small ones from the list: stale comments citing old fixture dates or titles, the duplicated card-brand alias table (share it through common.js only if spelling stays identical), anything else in the list that is a real defect inside your files.
+9. docs/BACKEND-MAPPING.md: update the rows your fixes touch and the ones the list names (section 6 rows for common.js and pricing.js additions, section 2.3 fare-family naming and renumbering wording, C-5 wording about unknown error codes and retryability, section 3.7 / 3.12 for the bag rule), in the existing table style, describing the end state only.
+Dependents to run before finishing: test/adapters, test/modules/filters.test.js, test/utils/format.test.js, test/mock/amadeus-fixtures.test.js, and then test/modules/search.test.js, test/modules/offers.test.js, test/modules/itinerary.test.js, test/modules/booking.test.js, test/modules/trips.test.js (these modules import the adapters; if one of their tests fails because of your change, decide whether the adapter or the test expectation is wrong and report the module-side change needed under followUps; you may not edit module files other than filters.js).
+Your files: src/adapters/amadeus/*.js, test/adapters/*.test.js, src/modules/filters.js, test/modules/filters.test.js, src/utils/format.js, test/utils/format.test.js, docs/BACKEND-MAPPING.md.`,
+    },
+  ]],
+  infra: [
+    [
+      {
+        label: 'hardening/http-client',
+        files: 'src/http/client.js test/http/client.test.js src/storage/adapters.js test/storage/adapters.test.js',
+        doc: 'docs/api/01-core.md (http client section), docs/README.md section 4 (HTTP lifecycle), docs/CONTRIBUTING.md section 4',
+        subject: 'Harden http client: identity-scoped cache and dedupe, follower aborts, Cache-Control, cache sweep',
+        spec: `Problem list: the entries of ${SCRATCH}/remaining-http.json that concern src/http/client.js or src/storage/adapters.js (read the whole file; another agent takes the interceptor and utils entries). Do these, each with tests in test/http/client.test.js:
+1. Cross-user and cross-locale leaks: the in-flight dedupe key and the response cache key are method + URL (+ body) only. A GET in flight or cached for one customer is answered to the next customer who sends the same GET, and two GETs of one URL in different locales / currencies / markets share one answer. Scope both keys by the caller's identity and by the headers the answer varies with. Design: compute the keys from the request as it stands after the request interceptors ran (so credentials and Accept-Language / X-Currency / X-Market are known), using a non-reversible fingerprint of the credential headers, plus an optional createHttp option identity: () => string that the client can wire to the signed-in user or guest id (needed for cookie sessions, where no credential header exists). Never store a credential or a request body in clear in a cache entry or key. Requests that carry credentials must not be served from a cache entry written under another identity, including entries written before this change (version the cache key prefix).
+2. Add http.cache.clear(prefix?) semantics that the client can call when the session changes (keep the existing signature if there is one), and make the cache drop everything identity-scoped when identity() changes.
+3. A follower of a deduped request is rejected with the leader's AbortError when only the leader's caller aborted. A follower must fail only for its own abort or a real failure: when the leader is aborted by its caller, re-issue the request for the remaining followers (or promote one). An aborted leader must not stay joinable.
+4. Response cache lifetime: honour Cache-Control (no-store and no-cache are not stored, max-age less Age caps the TTL) and add a per-request hook (for example cache.shouldStore(response) and cache.ttlFromResponse) so modules stop deleting entries after the fact; expired entries must be swept (on create and opportunistically on write, bounded work) instead of living in storage until read again.
+5. The fallback for runtimes without AbortSignal.any leaks one abort listener per request on a reused caller signal: remove listeners when the request settles.
+Dependents to run before finishing: test/http, test/core, test/auth, test/helpers/ctx.test.js, test/modules/places.test.js, test/modules/content.test.js, test/modules/account.test.js, test/modules/wallet.test.js, test/modules/alerts.test.js, test/modules/support.test.js, test/modules/travelers.test.js, test/payments/index.test.js. Several modules work around the old behaviour (they pass cache: false / dedupe: false or delete entries themselves); those workarounds must keep working, and you list under followUps which of them can now be removed and how.
+Your files: src/http/client.js, test/http/client.test.js, src/storage/adapters.js, test/storage/adapters.test.js.`,
+      },
+      {
+        label: 'hardening/interceptors-utils',
+        files: 'src/http/interceptors.js test/http/interceptors.test.js src/utils/id.js test/utils/id.test.js src/utils/logger.js test/utils/logger.test.js src/utils/async.js test/utils/async.test.js src/utils/messages/en.js src/utils/validation.js test/utils/validation.test.js test/utils/i18n.test.js',
+        doc: 'docs/api/01-core.md (interceptors section), docs/api/03-utils.md',
+        subject: 'Harden interceptors and utils: idempotency keys, log redaction, injectable poll timers',
+        spec: `Problem list: the entries of ${SCRATCH}/remaining-http.json that concern src/http/interceptors.js, src/utils/id.js, src/utils/logger.js or src/utils/async.js, plus the entries of ${SCRATCH}/remaining-modules.json that name src/utils/async.js, src/utils/messages/en.js or src/utils/validation.js (read both files and pick yours). Do these, each with tests:
+1. Idempotency keys (idempotencyInterceptor + utils/id.js idempotencyKey): idempotencyKey: true derives the header from the path and an unsalted 53-bit hash of the body, so it is identical for every customer who sends the same body and lets low-entropy secrets (gift card codes, one-time codes) be tested against a logged header; and a FormData / Blob body stringifies to '{}', so every upload to one path shares a key. Derive the key from a per-client random secret (kept in memory, optionally persisted for the tab session so a retry after reload can replay) mixed with the session identity, the method, the path and a strong digest of the body; for raw bodies derive from the form entries (names, and for files name / size / type / lastModified) or refuse to derive and require an explicit key. An explicit opts.idempotencyKey string always wins. Retries of the same logical request must still produce the same key.
+2. Logging (loggingInterceptor default redact list + utils/logger.js DEFAULT_REDACT_KEYS): at debug level the response line logs response data, which includes travelers (names, dates of birth, documents), contact details, payment and token fields. Do not log response or request bodies by default (log sizes and shapes); when body logging is switched on explicitly, redact by key (travelers, contact, documents, email, phone, dateOfBirth, number, token, secret, clientSecret, password, otp, card and similar, case-insensitive, at any depth).
+3. utils/async.js poll() uses the global setTimeout and Date.now(): accept optional timers and now in its options (the modules pass ctx.timers and ctx.now), same for the other time-based helpers there (debounce, throttle, retry, sleep, withTimeout) where missing, defaulting to the globals looked up at call time. combineSignals: its fallback without AbortSignal.any must remove its listeners when the combined signal is no longer needed (return or attach a dispose).
+4. utils/messages/en.js: add the validation message keys that modules emit as validation.<code> but the bundle lacks (the travelers reviewer lists them: assistanceCode, mealCode, loyaltyNumber, duplicate, duplicateTraveler, duplicateDocument, documentRequired, unknownSlot, travelerCount, adultRequired, associated... read the entry and then grep every src/modules/*.js for issue codes to make the list complete). Report code naming conflicts between modules (for instance a past date reported as 'future' by one module and 'past' by another) under followUps; do not rename codes.
+5. utils/validation.js: the default document types lack 'visa' although src/types.js has it; isPassportNumber rejects valid numbers that the Amadeus order fixtures use (the reviewer names an Indian passport number starting with Z). Fix with tests.
+Dependents to run before finishing: test/http, test/utils, test/core, test/modules/search.test.js, test/modules/booking.test.js, test/modules/travelers.test.js, test/modules/support.test.js, test/modules/wallet.test.js, test/payments/index.test.js.
+Your files: src/http/interceptors.js, test/http/interceptors.test.js, src/utils/id.js, test/utils/id.test.js, src/utils/logger.js, test/utils/logger.test.js, src/utils/async.js, test/utils/async.test.js, src/utils/messages/en.js, src/utils/validation.js, test/utils/validation.test.js, test/utils/i18n.test.js.`,
+      },
+    ],
+    [
+      {
+        label: 'hardening/core-contracts',
+        files: 'src/core src/auth test/core test/auth test/helpers/ctx.js test/helpers/ctx.test.js docs/api/01-core.md docs/CONTRIBUTING.md',
+        doc: 'docs/api/01-core.md (client, config, access section 1.1, endpoints, auth), docs/CONTRIBUTING.md sections 2 and 4, docs/README.md sections 3 to 5',
+        subject: 'Harden core contracts: endpoint parameters and keys, access defaults, session user handling, client wiring',
+        spec: `Problem list: ${SCRATCH}/remaining-core.json (read it), plus the followUps that the two agents before you (http client; interceptors and utils) left: read the JSDoc of src/http/client.js createHttp options and src/http/interceptors.js / src/utils/id.js to see what the client must now pass (an identity callback, a per-client idempotency secret, cache clearing on session change). Do these, each with tests:
+1. src/core/endpoints.js get(): a placeholder value of '.' or '..' (also percent-encoded forms) is written into the path unchanged, so '/v1/flights/offers/..' collapses onto another route. Reject such values, empty values and values containing control characters with a ValidationError (or ConfigError; choose and document), for every template.
+2. src/core/endpoints.js table: move in every endpoint key that a module or mock handlers file adds at runtime with the guarded has/set pattern (grep -n "endpoints.set(\\|endpoints.has(" src/modules src/mock src/payments; for instance places.airlines.logoUrl and thirteen ancillaries.*ForBooking keys), with exactly the same method and path, and extend test/core/endpoints.test.js. Leave the guarded fallbacks in the modules untouched (you may not edit them; they become harmless).
+3. src/auth/access.js DEFAULT_ACCESS_POLICY versus docs/api/01-core.md section 1.1 and the module docs (docs/api/04 to 09 mark functions as guest-ok, open or pure): add explicit rules so access.levelOf() / access.can() report what the modules actually enforce (for example account.requestPasswordReset and resetPassword, wallet.coupons.eligible / validate and wallet.giftCards.check, alerts.unsubscribe / forSearch / createGuest, the pure helpers and drafts of travelers, the pure helpers of ancillaries, search, trips and booking). Derive the list by reading each module's factory (how it wraps or bypasses ctx.access) and its doc; keep the user-configurable override semantics (config.access wins) and the user's requirement that an agency can gate or open any function. Update the table in docs/api/01-core.md section 1.1 to the final defaults and correct the sentence in docs/CONTRIBUTING.md section 2 about which functions are wrapped (synchronous pure helpers are only gated by a rule that names them).
+4. src/auth/session.js: setAccountUser writes the raw login / refresh user into the account slice, bypassing the User shape; stop writing another module's slice (emit the event the account module already listens to) or normalise to the User typedef. setTokens without a user keeps the previous user and emits auth:login, so a host that swaps tokens without clearTokens keeps the previous customer's cached data: when the access token changes and no user is given, clear the user (and emit what the modules need to drop their per-user slices) unless the token demonstrably belongs to the same subject; document the rule.
+5. src/core/client.js: pass the http identity callback (signed-in user id, else guest id, else '') and clear the identity-scoped http cache on auth:login / auth:logout / session expiry and guest change; pass timers, now and onPaid: (intent) => modules.booking.waitForTicketing(intent.bookingId) (lazily, only when a booking module exists) to the payments port's attach(), call port.destroy() on client.destroy(), and import createNullPaymentsPort from src/payments/port.js instead of keeping a private copy; add a public way to change prefs.homeAirport that emits prefs:change (the places module needs it; expose it on the module context as well as on the client, for example client.setHomeAirport and ctx.applyPrefs) and document it in docs/api/01-core.md.
+6. test/helpers/ctx.js: keep createTestContext / createTestClient in step with the client wiring (same options passed to createHttp and the payments port), without breaking the eighty test files that use it.
+Dependents to run before finishing: the whole suite once (npx vitest run), since src/core and src/auth sit under everything; this is the one case where a full run is allowed. Fix what your change broke; for failures in files that are not yours and are caused by your change, prefer keeping the old behaviour reachable so the test passes, and report under followUps.
+Your files: src/core/*.js, src/auth/*.js, test/core/*.test.js, test/auth/*.test.js, test/helpers/ctx.js, test/helpers/ctx.test.js, docs/api/01-core.md, docs/CONTRIBUTING.md (sections 2 and 4 only).`,
+      },
+    ],
+  ],
+}
+
+const WAVES = GROUPS[GROUP]
+if (!WAVES) throw new Error(`unknown group ${GROUP}`)
+
+const implement = (item) => agent(`${PREAMBLE}
+
+Task: ${item.label}
+${item.spec}
+
+Checkpoint: ${CKPT} "${item.subject}" ${item.files}`, { label: item.label, phase: 'Fix', schema: RESULT })
+
+const review = (item, impl) => agent(`Adversarial review-and-fix of a hardening change in /home/user/wayfarer (Wayfarer flights SDK: a plain-JS ESM SDK for an online travel agency's flights frontend; backend mirrors the Amadeus APIs in amadeus/*.json plus OTA-defined /v1 routes). Area: ${item.label}. Files: ${item.files}. Normative docs: ${item.doc}; docs/CONTRIBUTING.md is binding.
+
+What the implementer was asked to do:
+${item.spec}
+
+What the implementer reports as fixed:
+${(impl.fixed || []).map((x, i) => `${i + 1}. ${x}`).join('\n') || '(nothing listed)'}
+Reported as not fixed:
+${(impl.notFixed || []).map((x, i) => `${i + 1}. ${x}`).join('\n') || '(nothing listed)'}
+
+Method: do not trust the report. For each numbered task item, read the code and its tests and try to break the fix: is the root cause gone or only the reproduced symptom; does the test fail without the fix (reason about it or temporarily revert the relevant lines in a scratch copy, never in the repository); new bugs (races, leaks, a secret or personal data in a key, log, event or storage value; behaviour changes that break callers: grep for every caller); security regressions; docs that no longer match. Items reported as not fixed: check the reason and fix them if it does not hold. Then fix everything directly, in these files only: ${item.files}.
+
+Rules:
+${SHARED_RULES}
+Run npx prettier --write (source and tests, not docs), npx eslint and npx vitest run on your files and on the dependents named in the task until green. Cross-file problems you cannot fix in your own files go under remaining, with precise detail (file, function, what is wrong, suggested fix).
+Final step, mandatory: ${CKPT} "Harden ${item.label} after review" ${item.files}
+Return the structured result.`, { label: `review:${item.label}`, phase: 'Review', schema: REVIEW })
+
+const all = []
+for (const wave of WAVES) {
+  const results = await pipeline(
+    wave,
+    async (item) => ({ impl: await implement(item) }),
+    async (prev, item) => ({ label: item.label, impl: prev.impl, review: prev.impl ? await review(item, prev.impl) : null }),
+  )
+  all.push(...results.filter(Boolean))
+}
+
+const items = WAVES.flat()
+log(`${GROUP}: ${all.filter(r => r.impl).length}/${items.length} fixed, ${all.filter(r => r.review).length} reviewed`)
+return {
+  group: GROUP,
+  implemented: all.filter(r => r.impl).map(r => r.label),
+  reviewed: all.filter(r => r.review).map(r => r.label),
+  failed: items.filter(i => !all.find(r => r.label === i.label && r.impl && r.review)).map(i => i.label),
+  notGreen: all.filter(r => (r.impl && (!r.impl.testsPassed || !r.impl.lintPassed)) || (r.review && !r.review.testsPassed)).map(r => r.label),
+  fixed: all.flatMap(r => (r.impl ? r.impl.fixed : []).map(d => `${r.label}: ${d}`)),
+  notFixed: all.flatMap(r => (r.impl ? r.impl.notFixed : []).map(d => `${r.label}: ${d}`)),
+  followUps: all.flatMap(r => (r.impl ? r.impl.followUps : []).map(d => `${r.label}: ${d}`)),
+  remaining: all.flatMap(r => (r.review ? r.review.remaining : []).map(d => `${r.label}: ${d}`)),
+}
