@@ -13,9 +13,10 @@
  *   built for its own segments and travelers; an offer whose id ends with `-changed` answers
  *   `pricing-price-changed.json` (or, when the fixture does not describe it, the same offer 598.50
  *   dearer per traveler with a 37200 warning); several offers are priced side by side (a combined
- *   pricing; offers that overlap in time answer 2668). `included` is limited to the sub‑resources
- *   named in `?include=` when the parameter is present (`strictInclude: true` also drops it when
- *   the parameter is absent).
+ *   pricing; an offer that leaves an airport before the one ahead of it has landed there answers
+ *   2668 — local times of two different airports are never compared, C‑1). `included` is limited
+ *   to the sub‑resources named in `?include=` when the parameter is present (`strictInclude: true`
+ *   also drops it when the parameter is absent).
  * - **upselling** answers `upsell.json` for the offer it describes (matched by flights and party,
  *   `meta.oneWayUpselledCombinations[].flightOfferId` echoing the id sent) and `400` / 39397 for any
  *   other offer: it has no branded fares.
@@ -23,10 +24,14 @@
  *   describe (DEL → BOM on 2027‑11‑20) and, for any other one, availabilities synthesised from the
  *   flights of the Amadeus search fixtures (booking classes and seat counts of the offers that fly
  *   them); `includedCarrierCodes` is honoured; an unknown route answers an empty list.
- * - **lookups by id** resolve against the collection `offers.flightOffers` of the mock db (SDK offer
- *   id → raw `FlightOffer`; seeded from `options.offers`, and any other handlers file sharing the db
- *   may register what it returned), else by wire id (`<session>:<id>`, `+`‑joined for a combined
- *   offer) against `search-roundtrip.json`.
+ * - **lookups by id** resolve, part by part for a `+`‑joined combined id, against the collection
+ *   `offers.flightOffers` of the mock db (SDK offer id → raw `FlightOffer`; seeded from
+ *   `options.offers`, and any other handlers file sharing the db may register what it returned),
+ *   then against the search session the id is scoped under when the search handlers share the db
+ *   (`search.sessions`, read only: `<session>:<wire id>` is the offer of that session and lives as
+ *   long as it does — `410` once it expired, `404` for a wire id it never returned), then — for an
+ *   upsold id (`<session>:u<base>:<wire id>`) — against `upsell.json`, else by wire id against
+ *   `search-roundtrip.json`.
  *
  * Error scenarios are selected per route with `options.scenarios` (`{ pricing, upsell, availability,
  * lookup }`), per request with the header `X-Mock-Scenario`, or by an id marker: pricing
@@ -40,7 +45,8 @@
  * `{ type, title, status, detail, code, requestId }` with the Amadeus `errors[]` extension where an
  * Amadeus code applies (code and class per `adapters/amadeus/common.js#fromIssueArray`, C‑5).
  * Dev / test only: it prices nothing for real, keeps no module‑level mutable state (the state lives
- * in the db of one `createHandlers()` call) and must never be imported by `src/index.js`.
+ * in the db of one `createHandlers()` call and is read from it on every request, so `db.reset()`
+ * starts over), writes to no collection but its own and must never be imported by `src/index.js`.
  */
 
 import { http, HttpResponse, delay } from 'msw';
@@ -95,6 +101,10 @@ const DEFAULT_BASE_URL = 'https://api.ota.com';
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
 /** Name of the db collection this file owns: SDK offer id → raw `FlightOffer`. */
 const OFFERS_COLLECTION = 'offers.flightOffers';
+/** Bookkeeping of this file in the db: which backends seeded their `options.offers` already. */
+const SEEDS_COLLECTION = 'offers.seeds';
+/** Collection of the search handlers (read only here): session id → `{ envelope, expiresAt }`. */
+const SEARCH_SESSIONS = 'search.sessions';
 const MAX_OFFERS = 6;
 /** What a `changed` pricing adds per traveler when the fixture does not describe the trip. */
 const CHANGE_PER_TRAVELER = '598.50';
@@ -447,14 +457,21 @@ function raisePrice(offer) {
   }
 }
 
-/** Flights two consecutive offers of one request cannot share: the later one leaves too early. */
+/**
+ * True when an offer of one request leaves an airport before the offer ahead of it has landed
+ * there. Amadeus times are local wall clocks without an offset (C‑1), so only two times of the
+ * same airport are compared; an open jaw is left to the scenario options.
+ */
 function overlaps(offers) {
   for (let i = 1; i < offers.length; i++) {
     const previous = segmentsOf(offers[i - 1]);
     const next = segmentsOf(offers[i]);
-    const arrival = str(previous[previous.length - 1]?.arrival?.at);
-    const departure = str(next[0]?.departure?.at);
-    if (arrival !== undefined && departure !== undefined && departure < arrival) return true;
+    const arrival = previous[previous.length - 1]?.arrival;
+    const departure = next[0]?.departure;
+    const landed = str(arrival?.at);
+    const leaves = str(departure?.at);
+    if (landed === undefined || leaves === undefined) continue;
+    if (str(arrival.iataCode) === str(departure.iataCode) && leaves < landed) return true;
   }
   return false;
 }
@@ -521,12 +538,30 @@ export function createHandlers(options = {}) {
     typeof o.sessionTtlMs === 'number' && o.sessionTtlMs > 0 ? o.sessionTtlMs : DEFAULT_TTL_MS;
   const scenarios = isObject(o.scenarios) ? o.scenarios : {};
 
-  // ── state of this backend: the offers it can look up by id ──
-  const known = db.collection(OFFERS_COLLECTION);
-  for (const [id, offer] of Object.entries(isObject(o.offers) ? o.offers : {})) {
-    if (isObject(offer)) known.set(id, copy(offer));
+  // ── state of this backend: the offers it can look up by id, in the db ──
+  const seeds = Object.entries(isObject(o.offers) ? o.offers : {}).filter(([, offer]) =>
+    isObject(offer)
+  );
+
+  /**
+   * The offers known by id: the collection of the db, read on every use (a `db.reset()` replaces
+   * it) and seeded with `options.offers` once per db — at creation, and again after a reset.
+   * @returns {Map<string, FlightOffer>}
+   */
+  function known() {
+    const collection = db.collection(OFFERS_COLLECTION);
+    const bookkeeping = db.collection(SEEDS_COLLECTION);
+    const seeded = bookkeeping.get('backends') ?? new Set();
+    if (!seeded.has(seeds)) {
+      seeded.add(seeds);
+      bookkeeping.set('backends', seeded);
+      for (const [id, offer] of seeds) collection.set(id, copy(offer));
+    }
+    return collection;
   }
-  /** Built on first use: the fixtures are only walked by a backend that is asked for availability. */
+  known();
+
+  /** The itineraries of the search fixtures, walked once by a backend asked for availability. */
   let inventory = null;
 
   // ── responses ──
@@ -904,39 +939,86 @@ export function createHandlers(options = {}) {
   // ── lookups by id (OTA‑defined) ──
 
   /**
-   * The raw offer(s) an SDK offer id stands for: a registered offer, else the offers of
-   * `search-roundtrip.json` named by the wire ids (`<session>:<id>`, `+`‑joined when combined).
+   * The search session a scope names, when the search handlers share this db (they own the
+   * collection; it is only read here).
+   * @param {string|undefined} scope
+   * @returns {{ envelope: Record<string, any>, expiresAt: number }|undefined}
+   */
+  function searchSession(scope) {
+    if (scope === undefined || !db.has(SEARCH_SESSIONS)) return undefined;
+    const session = db.collection(SEARCH_SESSIONS).get(scope);
+    return isObject(session) && isObject(session.envelope) ? session : undefined;
+  }
+
+  /**
+   * One part of an offer id. `part` is relative to the session the whole id starts with (`lead`):
+   * a wire id (`13`), an upsold offer (`u2:3`) or — in a combined id — a slice offer of a fan‑out
+   * search, which keeps the id it has under the session of its own slice (`s1-0:2`, C‑8).
+   * @param {string} part
+   * @param {string|undefined} lead
+   * @param {boolean} alone  the part is the whole id
+   * @returns {{ sdkId: string, offer: FlightOffer|undefined, session?: { expiresAt: number } }}
+   */
+  function resolvePart(part, lead, alone) {
+    const at = part.lastIndexOf(':');
+    const scope = at < 0 ? undefined : part.slice(0, at);
+    const wireId = at < 0 ? part : part.slice(at + 1);
+    const qualified = lead === undefined ? part : `${lead}:${part}`;
+    const ownSession = searchSession(scope);
+    const upsold = scope !== undefined && !ownSession && /^u/.test(scope);
+    const sdkId = alone || scope === undefined || upsold ? qualified : part;
+    const registered = known().get(sdkId) ?? known().get(qualified) ?? known().get(part);
+    if (isObject(registered)) return { sdkId, offer: copy(registered) };
+    const byWireId = (list) => objects(list).find((f) => String(f.id) === wireId);
+    const session = scope === undefined ? searchSession(lead) : ownSession;
+    if (session) return { sdkId, offer: copy(byWireId(session.envelope.data)), session };
+    return { sdkId, offer: copy(byWireId((upsold ? upsellFixture : searchRoundtrip).data)) };
+  }
+
+  /**
+   * The raw offer(s) an SDK offer id stands for (see the file header for the order of the sources).
    * @param {Request} request
    * @param {string} id
-   * @returns {{ id: string, sessionId: string, offers: FlightOffer[] }}
+   * @returns {{ id: string, sessionId: string, offers: FlightOffer[], ids: string[], expiresAt: number }}
    */
   function lookup(request, id) {
     const scenario = scenarioOf(request, 'lookup');
-    if (scenario === 'expired' || id.endsWith('-expired')) {
-      throw new Reply(410, 'OFFER_EXPIRED', `Offer ${id} is no longer valid: search again`, {
+    const gone = () =>
+      new Reply(410, 'OFFER_EXPIRED', `Offer ${id} is no longer valid: search again`, {
         offerId: id,
       });
-    }
+    if (scenario === 'expired' || id.endsWith('-expired')) throw gone();
     const colon = id.indexOf(':');
-    const sessionId = colon > 0 ? id.slice(0, colon) : 'mock-session';
-    const registered = known.get(id);
-    if (isObject(registered)) return { id, sessionId, offers: [copy(registered)] };
-    const offers = id.split('+').map((part) => {
-      const wireId = part.slice(part.lastIndexOf(':') + 1);
-      const found =
-        known.get(part) ?? objects(searchRoundtrip.data).find((f) => String(f.id) === wireId);
-      return isObject(found) ? copy(found) : undefined;
-    });
-    if (scenario === 'missing' || id.endsWith('-missing') || offers.some((f) => f === undefined)) {
+    const lead = colon > 0 ? id.slice(0, colon) : undefined;
+    const sessionId = lead ?? 'mock-session';
+    const registered = known().get(id);
+    if (isObject(registered)) {
+      return { id, sessionId, offers: [copy(registered)], ids: [id], expiresAt: now() + ttlMs };
+    }
+    const local = lead === undefined ? id : id.slice(colon + 1);
+    const parts = local.split('+');
+    const found = parts.map((part) => resolvePart(part, lead, parts.length === 1));
+    if (scenario === 'missing' || id.endsWith('-missing') || found.some((f) => !f.offer)) {
       throw new Reply(404, 'NOT_FOUND', `Offer ${id} was not found`, { offerId: id });
     }
-    return { id, sessionId, offers: /** @type {FlightOffer[]} */ (offers) };
+    // An offer of a cached search lives as long as its session does.
+    const deadlines = found
+      .map((f) => (f.session ? Number(f.session.expiresAt) : NaN))
+      .filter((at) => Number.isFinite(at));
+    const expiresAt = deadlines.length ? Math.min(...deadlines) : now() + ttlMs;
+    if (expiresAt <= now()) throw gone();
+    return {
+      id,
+      sessionId,
+      offers: found.map((f) => /** @type {FlightOffer} */ (f.offer)),
+      ids: parts.length === 1 ? [id] : found.map((f) => f.sdkId),
+      expiresAt,
+    };
   }
 
   /** SDK id of a segment of a looked‑up offer (`<offer id>:<segment id>`). */
   function segmentRef(found, offer, segment) {
-    const offerId = found.offers.length === 1 ? found.id : `${found.sessionId}:${offer.id}`;
-    return `${offerId}:${segment.id}`;
+    return `${found.ids[found.offers.indexOf(offer)]}:${segment.id}`;
   }
 
   /** A fixture amount in the currency of the looked‑up offer. */
@@ -952,7 +1034,7 @@ export function createHandlers(options = {}) {
         data: found.offers.length === 1 ? found.offers[0] : found.offers,
         meta: {
           sessionId: found.sessionId,
-          expiresAt: iso(now() + ttlMs),
+          expiresAt: iso(found.expiresAt),
           count: found.offers.length,
         },
         dictionaries: dictionariesFor(found.offers),

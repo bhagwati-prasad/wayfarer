@@ -8,15 +8,23 @@
  * texts), branded fares (`brandedFares` / `selectFareFamily`), split‑mode combination (`combine`),
  * fare re‑validation (`reprice`, the SDK computes `changed` / `from` / `to`), live availability, the
  * user's pick (`select` / `deselect` / `selection` / `selected`), the pre‑cart previews served by
- * OTA‑defined routes (seat maps, bag prices, emissions, price‑lock options) and deep links. Amadeus‑
- * shaped requests and responses go through `src/adapters/amadeus/*` only (the whole raw `FlightOffer`
- * travels in pricing / upsell bodies, never an id); every call is `ctx.http` + `ctx.endpoints`; state
- * lives in the `offers` slice (and the priced offers are mirrored into `search.offers.byId` when the
- * search module registered its slice). It must not import a sibling module (only the pure helpers of
- * `filters.js`), keep module‑level mutable state, touch `window` / `location` at import time, log
- * through `console`, inspect raw HTTP bodies, mutate an offer it was given, or throw anything but
- * the classes of `src/errors/index.js`; the one timer it arms (expiry of the selected offers) is
- * cleared by `destroy()`.
+ * OTA‑defined routes (seat maps, bag prices, emissions, price‑lock options; where the backend has
+ * no such route the bags come from a pricing call with `include=bags` and the emissions from the
+ * offer itself) and deep links. Amadeus‑shaped requests and responses go through
+ * `src/adapters/amadeus/*` only (the whole raw `FlightOffer` travels in pricing / upsell bodies,
+ * never an id); every call is `ctx.http` + `ctx.endpoints`; state lives in the `offers` slice (and
+ * the priced offers are mirrored into `search.offers.byId` when the search module registered its
+ * slice). The slice is read defensively: the search module writes
+ * `offers.selection` to it and payments restores it from storage after a redirect, so a table may be
+ * missing and the selection may change without this module being called (a store subscription
+ * follows it). Of two pricing calls for one offer the answer of the later call is the one stored,
+ * and a pick that was overtaken by another rejects with `AbortError{reason:'superseded'}`. It must
+ * not import a sibling module (only the pure helpers of `filters.js`), keep module‑level mutable
+ * state, touch `window` / `location` at import time, log through `console`, inspect raw HTTP bodies,
+ * mutate an offer it was given, read an offset‑less timestamp in the zone of the host, or throw
+ * anything but the classes of `src/errors/index.js`; the one timer it arms (expiry of the selected
+ * offers) and its store subscription are released by `destroy()`, after which no answer is applied
+ * and nothing is emitted.
  */
 
 import {
@@ -41,7 +49,7 @@ import {
 } from '../adapters/amadeus/pricing.js';
 import { fromUpsell, isNoUpsell, toUpsellRequest } from '../adapters/amadeus/upsell.js';
 import { fromAvailability, toAvailabilityRequest } from '../adapters/amadeus/availability.js';
-import { formatDate } from '../utils/datetime.js';
+import { formatDate, parseLocal } from '../utils/datetime.js';
 import { formatRoute } from '../utils/format.js';
 import { formatMoney } from '../utils/money.js';
 import { isPlainObject } from '../utils/object.js';
@@ -113,7 +121,12 @@ import { combinable } from './filters.js';
  */
 
 /**
- * Public API of the module (`client.offers`).
+ * Public API of the module (`client.offers`). Beyond the errors of docs/api/05-search.md §3: every
+ * function that takes an offer id throws / rejects with `ValidationError` for a missing id or a dot
+ * segment before any request; `selectFareFamily` rejects with `AbortError{reason:'superseded'}` when
+ * another pick was made while it loaded the families; after `destroy()` the network functions,
+ * `select` and `deselect` reject / throw `AbortError{reason:'destroyed'}` while the reads
+ * (`selection`, `selected`, `toUrl`, `fromUrl`, `share`, cached `details` / `brandedFares`) go on.
  * @typedef {Object} OffersApi
  * @property {(offerId: string, options?: { fresh?: boolean }, opts?: RequestOpts) => Promise<Offer>} get
  * @property {(offerId: string, opts?: RequestOpts) => Promise<OfferDetails>} details
@@ -133,7 +146,7 @@ import { combinable } from './filters.js';
  * @property {(offerId: string, opts?: RequestOpts) => Promise<PriceLockOption[]>} priceLockOptions
  * @property {(offerId: string, options?: { base?: string }) => { url: string, text: string }} share
  * @property {(offerId: string, options?: { base?: string }) => string} toUrl
- * @property {(url?: string) => { sessionId: string|undefined, offerId: string }|null} fromUrl
+ * @property {(url?: string|{ href: string }) => { sessionId: string|undefined, offerId: string }|null} fromUrl
  * @property {() => void} destroy
  */
 
@@ -142,8 +155,16 @@ import { combinable } from './filters.js';
 const SLICE = 'offers';
 /** Tag of every request of this module (`http.abort('offers')`). */
 const TAG = 'offers';
-/** Offers kept in `offers.byId` before the oldest unselected ones are dropped. */
+/**
+ * Entries kept in each table of the slice (`byId`, `detailsById`, `fareFamiliesById`,
+ * `repriceById`) before the oldest ones that belong to no selected offer are dropped.
+ */
 const MAX_CACHED_OFFERS = 200;
+/**
+ * How long after its wall‑clock reading a timestamp without a UTC offset has passed in every zone
+ * (UTC−12 is the last one): such a value pins down no instant, so it only counts as over then.
+ */
+const LAST_ZONE_MS = 12 * 60 * 60 * 1000;
 /** Amadeus prices at most six offers per request (one per slice). */
 const MAX_COMBINED = 6;
 /** Longest delay a timer takes without overflowing (2^31 − 1 ms). */
@@ -199,15 +220,78 @@ function own(table, key) {
     : undefined;
 }
 
-/** A copy of `table` with `key` set (`__proto__` stays an ordinary key). */
-function withEntry(table, key, value) {
-  return Object.fromEntries([...Object.entries(table).filter(([k]) => k !== key), [key, value]]);
+/**
+ * A copy of `table` with `entries` set, newest last (`__proto__` stays an ordinary key). Beyond
+ * `MAX_CACHED_OFFERS` the oldest entries go, never one of `entries` nor a key listed in `keep`.
+ * @template T
+ * @param {Readonly<Record<string, T>>} table
+ * @param {[string, T][]} entries
+ * @param {Iterable<string>} [keep]
+ * @returns {Record<string, T>}
+ */
+function withEntries(table, entries, keep = []) {
+  const added = new Set(entries.map(([key]) => key));
+  let all = [...Object.entries(table).filter(([key]) => !added.has(key)), ...entries];
+  let excess = all.length - MAX_CACHED_OFFERS;
+  if (excess > 0) {
+    const kept = new Set(keep);
+    all = all.filter(([key]) => {
+      if (excess <= 0 || added.has(key) || kept.has(key)) return true;
+      excess -= 1;
+      return false;
+    });
+  }
+  return Object.fromEntries(all);
 }
 
 /** A copy of `table` without `keys`; the same object when none of them is present. */
 function withoutEntries(table, keys) {
   if (!keys.some((key) => own(table, key) !== undefined)) return table;
   return Object.fromEntries(Object.entries(table).filter(([k]) => !keys.includes(k)));
+}
+
+/**
+ * `offers.selection` in its documented shape, whatever is in the store: the search module merges
+ * patches into it and a snapshot restored from storage is not trusted. A well‑formed value is
+ * returned as it is.
+ * @param {unknown} value
+ * @returns {OffersState['selection']}
+ */
+function selectionOf(value) {
+  if (!isObject(value)) return NO_SELECTION;
+  const offerId = str(value.offerId) ?? null;
+  const picks = Object.entries(isObject(value.bySlice) ? value.bySlice : {});
+  const valid = picks.filter(([index, id]) => /^\d+$/.test(index) && str(id) !== undefined);
+  const sound =
+    isObject(value.bySlice) && valid.length === picks.length && value.offerId === offerId;
+  return sound
+    ? /** @type {OffersState['selection']} */ (value)
+    : { offerId, bySlice: Object.fromEntries(valid) };
+}
+
+/**
+ * The slice with every table this module reads in place. A slice that has them all is returned as
+ * it is; one registered by another script, or restored from a snapshot, is completed.
+ * @param {unknown} slice
+ * @returns {OffersState}
+ */
+function normalise(slice) {
+  if (!isObject(slice)) return INITIAL;
+  const selection = selectionOf(slice.selection);
+  const tables = ['detailsById', 'fareFamiliesById', 'repriceById', 'byId'];
+  if (selection === slice.selection && tables.every((key) => isObject(slice[key]))) {
+    return /** @type {OffersState} */ (slice);
+  }
+  /** @type {Record<string, any>} */
+  const out = { ...slice, selection };
+  for (const key of tables) if (!isObject(out[key])) out[key] = {};
+  return /** @type {OffersState} */ (out);
+}
+
+/** One comparable value for a selection (what is picked, slice by slice). */
+function selectionKey(selection) {
+  const picks = Object.entries(selection.bySlice).sort(([a], [b]) => Number(a) - Number(b));
+  return JSON.stringify([selection.offerId, picks]);
 }
 
 /**
@@ -227,13 +311,31 @@ function invalid(message, issues, extra = {}) {
  * @returns {string}
  */
 function assertOfferId(offerId, path = 'offerId') {
-  const id = str(offerId);
-  if (id === undefined) {
-    throw invalid('An offer id is required', [
-      { path, code: 'required', message: 'expected a non-empty offer id' },
-    ]);
+  const issue = offerIdIssue(offerId, path);
+  if (issue) {
+    throw invalid(
+      issue.code === 'required' ? 'An offer id is required' : 'This is not an offer id',
+      [issue]
+    );
   }
-  return id;
+  return /** @type {string} */ (offerId);
+}
+
+/**
+ * What is wrong with an offer id, if anything: it is missing, or it is a dot segment — the id
+ * travels as a path segment (`/v1/flights/offers/{id}`), where `.` / `..` would address another
+ * route however they are encoded.
+ * @param {unknown} offerId
+ * @param {string} path
+ * @returns {ValidationIssue|undefined}
+ */
+function offerIdIssue(offerId, path) {
+  const id = str(offerId);
+  if (id === undefined) return { path, code: 'required', message: 'expected a non-empty offer id' };
+  if (id === '.' || id === '..') {
+    return { path, code: 'invalid', message: 'a dot segment is not an offer id' };
+  }
+  return undefined;
 }
 
 /**
@@ -251,12 +353,26 @@ function sliceIndexOf(value) {
   return /** @type {number} */ (value);
 }
 
-/** Epoch ms of an ISO timestamp, `undefined` when it is absent or unreadable. */
+/**
+ * Epoch ms of an ISO timestamp, `undefined` when it is absent or unreadable. A value without a UTC
+ * offset is never read in the zone of the host (C‑1): it stands for the moment that wall clock has
+ * passed in every zone, so an expiry given that way is enforced late rather than at a time that
+ * depends on where the browser is.
+ * @param {unknown} value
+ * @returns {number|undefined}
+ */
 function instantOf(value) {
   const text = str(value);
   if (text === undefined) return undefined;
-  const ms = Date.parse(text);
-  return Number.isFinite(ms) ? ms : undefined;
+  try {
+    const parsed = parseLocal(text);
+    const wall = parsed.wall.getTime();
+    return parsed.offsetMinutes === null
+      ? wall + LAST_ZONE_MS
+      : wall - parsed.offsetMinutes * 60000;
+  } catch {
+    return undefined;
+  }
 }
 
 /** @param {unknown} v @returns {boolean} a wire `FlightOffer` */
@@ -437,9 +553,11 @@ function amenitiesBySegment(offer) {
 }
 
 /**
- * What a priced offer keeps from the offer it replaces: result tags, its place in a split search
- * (`sliceIndex`, `combinableWith`), the session expiry when pricing stated none, the hold policy and
- * the rank / delta of its fare family — none of which a pricing answer can tell.
+ * What a priced offer keeps from the offer it replaces: its id (the store is keyed by it, and an
+ * id the backend issued need not end with the wire id the adapters scope by), result tags, its
+ * place in a split search (`sliceIndex`, `combinableWith`), the session expiry when pricing stated
+ * none, the hold policy and the rank / delta of its fare family — none of which a pricing answer
+ * can tell.
  * @param {Offer|undefined} previous
  * @param {Offer} next
  * @returns {Offer}
@@ -448,6 +566,7 @@ function carryOver(previous, next) {
   if (!isObject(previous)) return next;
   /** @type {Record<string, any>} */
   const out = { ...next };
+  if (str(previous.id) !== undefined) out.id = previous.id;
   if (Array.isArray(previous.tags) && previous.tags.length && !(next.tags || []).length) {
     out.tags = [...previous.tags];
   }
@@ -471,12 +590,23 @@ function firstValue(v) {
   return str(Array.isArray(v) ? v[0] : v);
 }
 
+/** The entries of a csv query value (`'bags, other-services'`, or an array of such). */
+function csv(v) {
+  if (Array.isArray(v)) return v.flatMap(csv);
+  return String(v ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+}
+
 // ── factory ──────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Create the `offers` module (`client.offers`). Registers the `offers` slice (memory only) and
- * returns the API behind the access guard (`offers.*` is `'open'` by default). Effects: state
- * `offers` (initial).
+ * Create the `offers` module (`client.offers`). Registers the `offers` slice (memory only; left as
+ * it is when another script registered it first), subscribes to its selection and returns the API
+ * behind the access guard (`offers.*` is `'open'` by default). Effects: state `offers` (initial) ·
+ * store subscription · timer (only when the slice already holds a selection that will expire);
+ * both are released by `destroy()`.
  * @param {ModuleContext} ctx
  * @returns {OffersApi}
  */
@@ -488,13 +618,38 @@ export function createOffersModule(ctx) {
   /** @type {unknown} */
   let expiryTimer = null;
   let destroyed = false;
+  /** Picks whose expiry was already announced (reset when the selection changes). */
+  const notified = new Set();
+  /** Bumped by every pick: a pick still waiting for its fare families under an older value lost. */
+  let picks = 0;
+  /**
+   * Pricing calls in flight per offer id: how many started, the latest one whose answer was stored
+   * and how many are still out (the entry goes with the last of them).
+   * @type {Map<string, { started: number, stored: number, pending: number }>}
+   */
+  const pricing = new Map();
 
   // ── state access ──
 
-  /** @returns {OffersState} */
+  /** @returns {OffersState} the slice, completed when another script registered or restored it */
   function state() {
-    const s = ctx.store.get(SLICE);
-    return /** @type {OffersState} */ (isObject(s) ? s : INITIAL);
+    return normalise(ctx.store.get(SLICE));
+  }
+
+  /**
+   * Write the slice: `change` receives the completed slice and returns the keys to replace.
+   * @param {(s: OffersState) => Partial<OffersState>} change
+   * @param {string} action
+   */
+  function update(change, action) {
+    ctx.store.set(
+      SLICE,
+      (/** @type {unknown} */ s) => {
+        const base = normalise(s);
+        return { ...base, ...change(base) };
+      },
+      { action }
+    );
   }
 
   /** The `search` slice when the search module registered one. */
@@ -508,10 +663,21 @@ export function createOffersModule(ctx) {
     return str(searchState()?.sessionId);
   }
 
-  /** True when `offerId` is scoped under the current search session. */
+  /**
+   * Session ids the offers of the current search are scoped under: the session itself and, after a
+   * fan‑out, the session of each slice (`search.meta.sessionIds`, C‑8).
+   * @returns {string[]}
+   */
+  function searchScopes() {
+    const search = searchState();
+    const meta = isObject(search?.meta) ? search.meta : {};
+    const scopes = [search?.sessionId, ...(Array.isArray(meta.sessionIds) ? meta.sessionIds : [])];
+    return /** @type {string[]} */ (scopes.map(str).filter((scope) => scope !== undefined));
+  }
+
+  /** True when `offerId` is scoped under the current search session (or one of its slice sessions). */
   function inCurrentSearch(offerId) {
-    const sessionId = searchSessionId();
-    return sessionId !== undefined && offerId.startsWith(`${sessionId}:`);
+    return searchScopes().some((scope) => offerId.startsWith(`${scope}:`));
   }
 
   /** Search session an offer id belongs to: the current one when it scopes the id, else its prefix. */
@@ -520,7 +686,8 @@ export function createOffersModule(ctx) {
   }
 
   /**
-   * An offer of the search results: the combined list, then the per‑slice lists.
+   * An offer of the search results: `search.offers.byId` (where the search module keeps every offer
+   * of the session), then per‑slice lists that hold the offers themselves.
    * @param {string} offerId
    * @returns {Offer|undefined}
    */
@@ -549,7 +716,8 @@ export function createOffersModule(ctx) {
 
   /**
    * True when `offerId` is one of the results of the current search (the offers this module mirrors
-   * into `search.offers.byId` are not: they are not listed in `allIds`).
+   * into `search.offers.byId` are not: they are not listed in `allIds`). The per‑slice lists hold
+   * offer ids, as the search module keeps them, or the offers themselves.
    * @param {string} offerId
    * @returns {boolean}
    */
@@ -558,7 +726,9 @@ export function createOffersModule(ctx) {
     const allIds = isObject(search?.offers) ? search.offers.allIds : undefined;
     if (Array.isArray(allIds) && allIds.includes(offerId)) return true;
     return (Array.isArray(search?.sliceOffers) ? search.sliceOffers : []).some(
-      (list) => Array.isArray(list) && list.some((offer) => isObject(offer) && offer.id === offerId)
+      (list) =>
+        Array.isArray(list) &&
+        list.some((entry) => (isObject(entry) ? entry.id : entry) === offerId)
     );
   }
 
@@ -588,27 +758,10 @@ export function createOffersModule(ctx) {
   function remember(offers, action) {
     const list = offers.filter(isSdkOffer);
     if (list.length === 0 || destroyed) return;
+    const entries = list.map((offer) => /** @type {[string, Offer]} */ ([offer.id, offer]));
     const ids = list.map((offer) => offer.id);
-    ctx.store.set(
-      SLICE,
-      (/** @type {OffersState} */ s) => {
-        const keep = new Set(selectedIds());
-        let entries = [
-          ...Object.entries(s.byId).filter(([id]) => !ids.includes(id)),
-          ...list.map((offer) => [offer.id, offer]),
-        ];
-        let excess = entries.length - MAX_CACHED_OFFERS;
-        if (excess > 0) {
-          entries = entries.filter(([id]) => {
-            if (excess <= 0 || keep.has(id) || ids.includes(id)) return true;
-            excess -= 1;
-            return false;
-          });
-        }
-        return { ...s, byId: Object.fromEntries(entries) };
-      },
-      { action }
-    );
+    const picked = selectedIds();
+    update((s) => ({ byId: withEntries(s.byId, entries, picked) }), action);
     const search = searchState();
     if (ctx.store.hasSlice('search') && isObject(search?.offers) && isObject(search.offers.byId)) {
       ctx.store.set(
@@ -619,13 +772,15 @@ export function createOffersModule(ctx) {
             ...s.offers,
             byId: Object.fromEntries([
               ...Object.entries(s.offers.byId).filter(([id]) => !ids.includes(id)),
-              ...list.map((offer) => [offer.id, offer]),
+              ...entries,
             ]),
           },
         }),
         { action }
       );
     }
+    // A selected offer may have come back with another expiry.
+    if (ids.some((id) => picked.includes(id))) armExpiry();
   }
 
   /** Emit an event unless the module was destroyed. */
@@ -635,8 +790,30 @@ export function createOffersModule(ctx) {
 
   // ── request plumbing ──
 
+  /** Refuse to work for a destroyed module (`AbortError{reason:'destroyed'}`). */
+  function assertAlive() {
+    if (destroyed) {
+      throw new AbortError('The offers module was destroyed', { reason: 'destroyed' });
+    }
+  }
+
   /**
-   * `RequestOpts` for one call of this module: tagged, the caller's options on top, `query` merged.
+   * Await a request of the module. An answer that arrives after `destroy()` is not applied: the
+   * call rejects with `AbortError{reason:'destroyed'}` instead (a request sent under the caller's
+   * own `tag` is not aborted with the module's).
+   * @template T
+   * @param {Promise<T>} request
+   * @returns {Promise<T>}
+   */
+  async function settled(request) {
+    const res = await request;
+    assertAlive();
+    return res;
+  }
+
+  /**
+   * `RequestOpts` for one call of this module: tagged, the caller's options on top, `query` merged
+   * (the caller's values win, except `include`, a list its entries are added to).
    * @param {RequestOpts|undefined} opts
    * @param {Record<string, unknown>} [query]
    * @returns {RequestOpts}
@@ -644,9 +821,13 @@ export function createOffersModule(ctx) {
   function requestOpts(opts, query) {
     const given = isPlainObject(opts) ? opts : {};
     /** @type {RequestOpts} */
-    const out = { tag: TAG, ...given };
+    const out = { ...given, tag: str(given.tag) ?? TAG };
     if (query && Object.keys(query).length > 0) {
-      out.query = { ...query, ...(isPlainObject(given.query) ? given.query : {}) };
+      const extra = isPlainObject(given.query) ? given.query : {};
+      out.query = { ...query, ...extra };
+      if (query.include !== undefined && extra.include !== undefined) {
+        out.query.include = [...new Set([query.include, extra.include].flatMap(csv))].join(',');
+      }
     }
     return out;
   }
@@ -780,14 +961,15 @@ export function createOffersModule(ctx) {
 
   /**
    * Convert the answer of `GET /v1/flights/offers/{id}`: an `Offer` as it is, a raw `FlightOffer`
-   * (or several, for a combined id) through the adapters, scoped so that the id asked for comes back.
+   * (or several, for a combined id) through the adapters, scoped so that the id asked for comes
+   * back — the store is keyed by it, whatever id the answer carries.
    * @param {Record<string, any>} res
    * @param {string} offerId
    * @returns {Offer|undefined}
    */
   function offerFromLookup(res, offerId) {
     const data = res.data;
-    if (isSdkOffer(data)) return data;
+    if (isSdkOffer(data)) return data.id === offerId ? data : { ...data, id: offerId };
     const candidates = Array.isArray(data)
       ? data
       : isObject(data) && Array.isArray(data.flightOffers)
@@ -806,8 +988,15 @@ export function createOffersModule(ctx) {
     if (wires.length === 1) {
       return fromFlightOffer(wires[0], context(scopeFor(offerId, wires[0].id) ?? session));
     }
+    // A combined id names its parts relative to the session; a part of a fan‑out search carries
+    // the session of its own slice (`s1:s1-0:2+s1-1:2`, C‑8).
+    const parts = (unscopeId(offerId, session).id ?? offerId).split('+');
+    const scopes = wires.map(
+      (wire, i) =>
+        (parts.length === wires.length ? scopeFor(parts[i], wire.id) : undefined) ?? session
+    );
     const combined = combineOffers(
-      wires.map((wire) => fromFlightOffer(wire, context(session))),
+      wires.map((wire, i) => fromFlightOffer(wire, context(scopes[i]))),
       { sessionId: session }
     );
     return combined ? { ...combined, id: offerId } : undefined;
@@ -820,11 +1009,11 @@ export function createOffersModule(ctx) {
    * @returns {Promise<Offer>}
    */
   async function resolve(offerId, opts) {
+    assertAlive();
     const known = findOffer(offerId);
     if (known) return known;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('offers.get', { id: offerId }),
-      requestOpts(opts)
+    const res = await settled(
+      ctx.http.get(ctx.endpoints.get('offers.get', { id: offerId }), requestOpts(opts))
     );
     const offer = offerFromLookup(res, offerId);
     if (!offer) {
@@ -837,7 +1026,10 @@ export function createOffersModule(ctx) {
   /** @type {OffersApi['get']} */
   async function get(offerId, options = {}, opts) {
     const id = assertOfferId(offerId);
-    if (isPlainObject(options) && options.fresh === true) return (await reprice(id, opts)).offer;
+    // A fresh offer is a reprice: it answers to the access key of `offers.reprice` as well.
+    if (isPlainObject(options) && options.fresh === true) {
+      return (await guarded.reprice(id, opts)).offer;
+    }
     return resolve(id, opts);
   }
 
@@ -876,7 +1068,10 @@ export function createOffersModule(ctx) {
     const query = { forceClass: request.query.forceClass };
     // `include` is a csv parameter (C‑34).
     if (request.query.include?.length) query.include = request.query.include.join(',');
-    const res = await ctx.http.post(ctx.endpoints.get(key), request.body, requestOpts(opts, query));
+    assertAlive();
+    const res = await settled(
+      ctx.http.post(ctx.endpoints.get(key), request.body, requestOpts(opts, query))
+    );
     const sent = request.body.data.flightOffers;
     const got =
       isObject(res.data) && Array.isArray(res.data.flightOffers) ? res.data.flightOffers : [];
@@ -914,7 +1109,33 @@ export function createOffersModule(ctx) {
   }
 
   /**
-   * Price one stored offer again and store the outcome.
+   * Open a pricing turn for `id`. The function returned closes it: called with `true` once the
+   * answer is in, it tells whether that answer may be stored — it may unless a call that started
+   * later has stored its own already (answers can come back in any order, the latest call wins).
+   * @param {string} id
+   * @returns {(answered: boolean) => boolean}
+   */
+  function pricingTurn(id) {
+    const entry = pricing.get(id) ?? { started: 0, stored: 0, pending: 0 };
+    pricing.set(id, entry);
+    entry.started += 1;
+    entry.pending += 1;
+    const mine = entry.started;
+    let open = true;
+    return (answered) => {
+      if (!open) return false;
+      open = false;
+      entry.pending -= 1;
+      if (entry.pending === 0 && pricing.get(id) === entry) pricing.delete(id);
+      if (!answered || destroyed || mine < entry.stored) return false;
+      entry.stored = mine;
+      return true;
+    };
+  }
+
+  /**
+   * Price one stored offer again and store the outcome (unless a later call for the same offer
+   * stored its own meanwhile: the outcome is then only returned).
    * @param {string} key
    * @param {Offer} offer
    * @param {RequestOpts} [opts]
@@ -923,6 +1144,7 @@ export function createOffersModule(ctx) {
   async function repriceOffer(key, offer, opts) {
     assertNotExpired(offer);
     const parts = isCombined(offer) ? partIdsOf(offer) : [];
+    const close = pricingTurn(offer.id);
     /** @type {PricingResult} */
     let result;
     try {
@@ -933,12 +1155,14 @@ export function createOffersModule(ctx) {
         opts
       );
     } catch (e) {
+      close(false);
       throw pricingFailure(e, offer.id, parts.length ? parts : [offer.id]);
     }
     const fresh = isCombined(offer)
       ? result.combined && { ...result.combined, id: offer.id }
       : result.offers[0];
     if (!isSdkOffer(fresh)) {
+      close(false);
       throw announce(
         new OfferUnavailableError(`Offer ${offer.id} could not be priced`, {
           offerId: offer.id,
@@ -958,25 +1182,26 @@ export function createOffersModule(ctx) {
     };
     if (result.from) outcome.from = result.from;
     if (result.to) outcome.to = result.to;
+    if (!close(true)) return outcome;
 
-    if (!destroyed) {
-      ctx.store.batch(() => {
-        const pricedParts = isCombined(offer)
-          ? result.offers.map((part) => carryOver(findOffer(part.id), part))
-          : [];
-        remember([...pricedParts, priced], 'offers/reprice');
-        ctx.store.set(
-          SLICE,
-          (/** @type {OffersState} */ s) => ({
-            ...s,
-            repriceById: withEntry(s.repriceById, priced.id, { ...outcome, at: ctx.now() }),
-            // The details were assembled from the payload that has just been replaced.
-            detailsById: withoutEntries(s.detailsById, [priced.id]),
-          }),
-          { action: 'offers/reprice' }
-        );
-      });
-    }
+    ctx.store.batch(() => {
+      const pricedParts = isCombined(offer)
+        ? result.offers.map((part) => carryOver(findOffer(part.id), part))
+        : [];
+      remember([...pricedParts, priced], 'offers/reprice');
+      update(
+        (s) => ({
+          repriceById: withEntries(
+            s.repriceById,
+            [[priced.id, { ...outcome, at: ctx.now() }]],
+            selectedIds()
+          ),
+          // The details were assembled from the payload that has just been replaced.
+          detailsById: withoutEntries(s.detailsById, [priced.id]),
+        }),
+        'offers/reprice'
+      );
+    });
     if (outcome.changed) {
       emit('offer:priceChanged', {
         offerId: priced.id,
@@ -1013,12 +1238,9 @@ export function createOffersModule(ctx) {
       });
     }
     sliceOfferIds.forEach((id, i) => {
-      if (str(id) === undefined) {
-        issues.push({
-          path: `sliceOfferIds[${i}]`,
-          code: 'required',
-          message: 'expected a non-empty offer id',
-        });
+      const issue = offerIdIssue(id, `sliceOfferIds[${i}]`);
+      if (issue) {
+        issues.push(issue);
       } else if (sliceOfferIds.indexOf(id) !== i) {
         issues.push({
           path: `sliceOfferIds[${i}]`,
@@ -1064,7 +1286,10 @@ export function createOffersModule(ctx) {
     if (offers.length === 1) return (await repriceOffer('offers.combine', offers[0], opts)).offer;
 
     offers.forEach(assertNotExpired);
-    const sessionId = offers.some(partOfSearch) ? searchSessionId() : unscopeId(ids[0]).sessionId;
+    const sessionId =
+      (offers.some(partOfSearch) ? searchSessionId() : undefined) ?? unscopeId(ids[0]).sessionId;
+    const name = ids.join('+');
+    const close = pricingTurn(name);
     /** @type {PricingResult} */
     let result;
     try {
@@ -1080,44 +1305,45 @@ export function createOffersModule(ctx) {
         opts
       );
     } catch (e) {
-      throw pricingFailure(e, ids.join('+'), ids);
+      close(false);
+      throw pricingFailure(e, name, ids);
     }
     if (!isSdkOffer(result.combined) || result.offers.length !== offers.length) {
+      close(false);
       throw announce(
         new OfferUnavailableError('The selected flights could not be priced together', {
-          offerId: ids.join('+'),
+          offerId: name,
           reason: 'withdrawn',
         }),
-        ids.join('+')
+        name
       );
     }
     const combined = result.combined;
-    if (!destroyed) {
-      ctx.store.batch(() => {
-        const parts = result.offers.map((part, i) => carryOver(offers[i], part));
-        remember([...parts, combined], 'offers/combine');
-        /** @type {RepriceResult & { at: number }} */
-        const record = {
-          offer: combined,
-          changed: result.changed,
-          changeReasons: result.changeReasons,
-          changes: result.changes,
-          warnings: result.warnings,
-          at: ctx.now(),
-        };
-        if (result.from) record.from = result.from;
-        if (result.to) record.to = result.to;
-        ctx.store.set(
-          SLICE,
-          (/** @type {OffersState} */ s) => ({
-            ...s,
-            repriceById: withEntry(s.repriceById, combined.id, record),
-            detailsById: withoutEntries(s.detailsById, [combined.id, ...ids]),
-          }),
-          { action: 'offers/combine' }
-        );
-      });
-    }
+    // A later call for the same flights stored its answer already: this one is only returned.
+    if (!close(true)) return combined;
+
+    ctx.store.batch(() => {
+      const parts = result.offers.map((part, i) => carryOver(offers[i], part));
+      remember([...parts, combined], 'offers/combine');
+      /** @type {RepriceResult & { at: number }} */
+      const record = {
+        offer: combined,
+        changed: result.changed,
+        changeReasons: result.changeReasons,
+        changes: result.changes,
+        warnings: result.warnings,
+        at: ctx.now(),
+      };
+      if (result.from) record.from = result.from;
+      if (result.to) record.to = result.to;
+      update(
+        (s) => ({
+          repriceById: withEntries(s.repriceById, [[combined.id, record]], selectedIds()),
+          detailsById: withoutEntries(s.detailsById, [combined.id, ...ids]),
+        }),
+        'offers/combine'
+      );
+    });
     if (result.changed) {
       emit('offer:priceChanged', {
         offerId: combined.id,
@@ -1137,9 +1363,11 @@ export function createOffersModule(ctx) {
     const offer = await resolve(id, opts);
     if (rawParts(offer).length === 0) {
       // No provider payload to price from: the backend‑defined route answers `FareRules` directly.
-      const res = await ctx.http.get(
-        ctx.endpoints.get('offers.fareRules', { id }),
-        requestOpts(opts, full ? { full: true } : undefined)
+      const res = await settled(
+        ctx.http.get(
+          ctx.endpoints.get('offers.fareRules', { id }),
+          requestOpts(opts, full ? { full: true } : undefined)
+        )
       );
       const data = isObject(res.data) ? res.data : {};
       const summary = isObject(data.summary) ? data.summary : offer.conditions;
@@ -1197,6 +1425,7 @@ export function createOffersModule(ctx) {
 
   /** Report a details view to telemetry (`view_item`); telemetry never breaks the call. */
   function trackView(offer) {
+    if (destroyed) return;
     try {
       const total = isObject(offer.price) ? offer.price.total : undefined;
       const unit = (isObject(offer.price) ? offer.price.perPax : undefined) ?? total;
@@ -1236,9 +1465,8 @@ export function createOffersModule(ctx) {
     let assembled;
     if (rawParts(offer).length === 0) {
       // Nothing to assemble from: the backend‑defined route describes the offer.
-      const res = await ctx.http.get(
-        ctx.endpoints.get('offers.details', { id }),
-        requestOpts(opts)
+      const res = await settled(
+        ctx.http.get(ctx.endpoints.get('offers.details', { id }), requestOpts(opts))
       );
       const data = isObject(res.data) ? res.data : {};
       const summary = isObject(offer.conditions) ? offer.conditions : undefined;
@@ -1268,14 +1496,12 @@ export function createOffersModule(ctx) {
         /** @type {Record<string, any>} */ (assembled).providerWarnings = offer.warnings;
       }
     }
-    if (!destroyed) {
-      ctx.store.set(
-        SLICE,
-        (/** @type {OffersState} */ s) => ({
-          ...s,
-          detailsById: withEntry(s.detailsById, id, assembled),
-        }),
-        { action: 'offers/details' }
+    // Kept only while they describe the offer in the store: one that was priced again (or dropped)
+    // while the description was on its way is described anew on the next call.
+    if (findOffer(id) === offer) {
+      update(
+        (s) => ({ detailsById: withEntries(s.detailsById, [[id, assembled]], selectedIds()) }),
+        'offers/details'
       );
     }
     trackView(assembled);
@@ -1301,10 +1527,12 @@ export function createOffersModule(ctx) {
     if (rawParts(offer).length > 0) {
       const base = [offer];
       try {
-        const res = await ctx.http.post(
-          ctx.endpoints.get('offers.brandedFares'),
-          toUpsellRequest(base),
-          requestOpts(opts)
+        const res = await settled(
+          ctx.http.post(
+            ctx.endpoints.get('offers.brandedFares'),
+            toUpsellRequest(base),
+            requestOpts(opts)
+          )
         );
         const meta = isObject(res.meta) ? res.meta : {};
         const result = fromUpsell(res, {
@@ -1322,32 +1550,23 @@ export function createOffersModule(ctx) {
         if (!isNoUpsell(e)) throw e;
       }
     }
-    if (!destroyed) {
-      ctx.store.batch(() => {
-        remember(upsold, 'offers/brandedFares');
-        ctx.store.set(
-          SLICE,
-          (/** @type {OffersState} */ s) => ({
-            ...s,
-            fareFamiliesById: Object.fromEntries([
-              ...Object.entries(s.fareFamiliesById).filter(
-                ([key]) => key !== id && own(byBase, key) === undefined
-              ),
-              ...Object.entries(byBase),
-              [id, families],
-            ]),
-          }),
-          { action: 'offers/brandedFares' }
-        );
-      });
-    }
+    assertAlive();
+    // The families of each base offer (the slices of a combined one), then of the offer asked for.
+    const lists = /** @type {[string, FareFamily[]][]} */ ([
+      ...Object.entries(byBase).filter(([key]) => key !== id),
+      [id, families],
+    ]);
+    ctx.store.batch(() => {
+      remember(upsold, 'offers/brandedFares');
+      update(
+        (s) => ({ fareFamiliesById: withEntries(s.fareFamiliesById, lists, selectedIds()) }),
+        'offers/brandedFares'
+      );
+    });
     return families;
   }
 
   // ── selection ──
-
-  /** Picks whose expiry was already announced (reset when the selection changes). */
-  const notified = new Set();
 
   /** Emit `offer:expired` for the picks whose validity ran out, then wait for the next one. */
   function onExpiryTimer() {
@@ -1390,40 +1609,53 @@ export function createOffersModule(ctx) {
     timers.add(expiryTimer);
   }
 
+  /** Selection the expiry timer was last armed for. */
+  let watched = selectionKey(state().selection);
+
+  /** Follow the selection in the store: a new one starts its expiry watch over. */
+  function followSelection() {
+    const key = selectionKey(state().selection);
+    if (key !== watched) {
+      watched = key;
+      notified.clear();
+    }
+    armExpiry();
+  }
+
   /**
    * Write the selection and re‑arm the expiry timer.
    * @param {OffersState['selection']} selection
    * @param {string} action
    */
   function setSelection(selection, action) {
-    ctx.store.set(SLICE, (/** @type {OffersState} */ s) => ({ ...s, selection }), { action });
-    notified.clear();
-    armExpiry();
+    picks += 1;
+    update(() => ({ selection }), action);
+    followSelection();
   }
 
   /**
-   * Record a pick (validated, session alive) and announce it.
+   * The selection once `offer` is picked: as the whole trip, or as the offer of one slice.
    * @param {Offer} offer
    * @param {number|undefined} sliceIndex
+   * @returns {OffersState['selection']}
    */
-  function pick(offer, sliceIndex) {
-    assertSelectable(offer);
+  function selectionWith(offer, sliceIndex) {
     const previous = state().selection;
-    /** @type {OffersState['selection']} */
-    let selection;
-    if (sliceIndex === undefined) {
-      // The slice picks stay only while this offer is their combination.
-      const parts = isCombined(offer) ? partIdsOf(offer) : [];
-      const picked = Object.values(previous.bySlice);
-      const keep =
-        parts.length > 0 &&
-        picked.length === parts.length &&
-        picked.every((id) => parts.includes(id));
-      selection = { offerId: offer.id, bySlice: keep ? previous.bySlice : {} };
-    } else {
-      selection = { offerId: null, bySlice: { ...previous.bySlice, [sliceIndex]: offer.id } };
+    if (sliceIndex !== undefined) {
+      return { offerId: null, bySlice: { ...previous.bySlice, [sliceIndex]: offer.id } };
     }
-    setSelection(selection, 'offers/select');
+    // The slice picks stay only while this offer is their combination.
+    const parts = isCombined(offer) ? partIdsOf(offer) : [];
+    const picked = Object.values(previous.bySlice);
+    const keep =
+      parts.length > 0 &&
+      picked.length === parts.length &&
+      picked.every((id) => parts.includes(id));
+    return { offerId: offer.id, bySlice: keep ? previous.bySlice : {} };
+  }
+
+  /** Announce a pick (`offer:selected`; telemetry replays it as `select_item`). */
+  function announceSelected(offer, sliceIndex) {
     /** @type {Record<string, unknown>} */
     const payload = { offerId: offer.id, offer };
     if (sliceIndex !== undefined) payload.sliceIndex = sliceIndex;
@@ -1434,6 +1666,7 @@ export function createOffersModule(ctx) {
 
   /** @type {OffersApi['select']} */
   function select(offerId, options = {}) {
+    assertAlive();
     const id = assertOfferId(offerId);
     const sliceIndex = sliceIndexOf(isPlainObject(options) ? options.sliceIndex : undefined);
     const offer = findOffer(id);
@@ -1453,11 +1686,14 @@ export function createOffersModule(ctx) {
         },
       ]);
     }
-    pick(offer, sliceIndex);
+    assertSelectable(offer);
+    setSelection(selectionWith(offer, sliceIndex), 'offers/select');
+    announceSelected(offer, sliceIndex);
   }
 
   /** @type {OffersApi['deselect']} */
   function deselect(options = {}) {
+    assertAlive();
     const sliceIndex = sliceIndexOf(isPlainObject(options) ? options.sliceIndex : undefined);
     const previous = state().selection;
     if (sliceIndex === undefined) {
@@ -1500,6 +1736,7 @@ export function createOffersModule(ctx) {
 
   /** @type {OffersApi['selectFareFamily']} */
   async function selectFareFamily(offerId, familyCode, opts) {
+    assertAlive();
     const id = assertOfferId(offerId);
     const code = str(familyCode);
     if (code === undefined) {
@@ -1507,9 +1744,30 @@ export function createOffersModule(ctx) {
         { path: 'familyCode', code: 'required', message: 'expected a fare family code' },
       ]);
     }
+    // The families may have to be loaded first. Whatever is picked meanwhile — through this
+    // module or by a write to the slice — is the newer choice, and this pick gives way to it.
+    picks += 1;
+    const mine = picks;
+    const before = selectionKey(state().selection);
+    /** @type {(list: unknown) => FareFamily[]} what a list holds of families (a restored one may not) */
+    const usable = (list) => (Array.isArray(list) ? list.filter(isObject) : []);
+    const find = (list) => list.find((f) => f.code === code);
+    // Loading the families answers to the access key of `offers.brandedFares` as well.
     const known = own(state().fareFamiliesById, id);
-    const families = Array.isArray(known) ? known : await brandedFares(id, opts);
-    const family = families.find((f) => f.code === code);
+    let families = usable(Array.isArray(known) ? known : await guarded.brandedFares(id, opts));
+    let family = find(families);
+    if (family && str(family.offerId) && !findOffer(family.offerId)) {
+      // The family is known but its offer was dropped from the cache: ask for the families again.
+      const again = { ...(isPlainObject(opts) ? opts : {}), cache: false };
+      families = usable(await guarded.brandedFares(id, again));
+      family = find(families);
+    }
+    assertAlive();
+    if (mine !== picks || selectionKey(state().selection) !== before) {
+      throw new AbortError('Another pick was made while the fare families were loading', {
+        reason: 'superseded',
+      });
+    }
     const offer = family && str(family.offerId) ? findOffer(family.offerId) : undefined;
     if (!family || !offer) {
       throw invalid(`Offer ${id} has no fare family ${code}`, [
@@ -1540,6 +1798,8 @@ export function createOffersModule(ctx) {
         ? (current.offerId ?? id)
         : (own(current.bySlice, String(sliceIndex)) ?? id);
     assertSelectable(offer);
+    // State first: a listener of either event reads the selection it is told about.
+    setSelection(selectionWith(offer, sliceIndex), 'offers/selectFareFamily');
     emit('offer:fareFamilyChanged', {
       offerId: offer.id,
       previousOfferId,
@@ -1547,7 +1807,7 @@ export function createOffersModule(ctx) {
       family,
       offer,
     });
-    pick(offer, sliceIndex);
+    announceSelected(offer, sliceIndex);
     return offer;
   }
 
@@ -1564,10 +1824,8 @@ export function createOffersModule(ctx) {
       verdict = fromAvailability(undefined, { offer });
     } else {
       try {
-        const res = await ctx.http.post(
-          ctx.endpoints.get('offers.availability'),
-          body,
-          requestOpts(opts)
+        const res = await settled(
+          ctx.http.post(ctx.endpoints.get('offers.availability'), body, requestOpts(opts))
         );
         verdict = fromAvailability(res, { offer });
       } catch (e) {
@@ -1579,6 +1837,7 @@ export function createOffersModule(ctx) {
         ) {
           throw e;
         }
+        assertAlive();
         ctx.logger.warn('offers: live availability failed, using the static seat count', {
           offerId: id,
           error: e,
@@ -1618,7 +1877,8 @@ export function createOffersModule(ctx) {
    */
   async function fetchForOffer(key, offerId, opts) {
     const id = assertOfferId(offerId);
-    const res = await ctx.http.get(ctx.endpoints.get(key, { id }), requestOpts(opts));
+    assertAlive();
+    const res = await settled(ctx.http.get(ctx.endpoints.get(key, { id }), requestOpts(opts)));
     return res.data;
   }
 
@@ -1630,8 +1890,33 @@ export function createOffersModule(ctx) {
 
   /** @type {OffersApi['baggageOptions']} */
   async function baggageOptions(offerId, opts) {
-    const data = await fetchForOffer('offers.baggageOptions', offerId, opts);
-    return Array.isArray(data) ? data : [];
+    const id = assertOfferId(offerId);
+    try {
+      const data = await fetchForOffer('offers.baggageOptions', id, opts);
+      return Array.isArray(data) ? data : [];
+    } catch (e) {
+      // The backend has no bag route (or does not know this offer): an offer that carries its
+      // provider payload is priced with `include=bags`, which lists the bags (BACKEND-MAPPING §2.3).
+      const offer = findOffer(id);
+      const absent = e instanceof NotFoundError || e instanceof UnsupportedError;
+      if (!absent || !offer || rawParts(offer).length === 0) throw e;
+      /** @type {PricingResult} */
+      let result;
+      try {
+        result = await price(
+          'offers.reprice',
+          [offer],
+          conversionContext(id, { ...scopesOf(offer), expiresAt: str(offer.expiresAt) }),
+          opts,
+          { include: ['bags'] }
+        );
+      } catch (failure) {
+        throw pricingFailure(failure, id, [id]);
+      }
+      return result.catalog.services.filter(
+        (service) => service.type === 'baggage' || service.type === 'cabin_baggage'
+      );
+    }
   }
 
   /** @type {OffersApi['priceLockOptions']} */
@@ -1701,7 +1986,8 @@ export function createOffersModule(ctx) {
 
   /** @type {OffersApi['fromUrl']} */
   function fromUrl(url) {
-    const location = /** @type {any} */ (globalThis).location;
+    // A string, a `URL` / `Location` (anything with an `href`), else the current page.
+    const location = isObject(url) ? url : /** @type {any} */ (globalThis).location;
     const source =
       typeof url === 'string'
         ? url
@@ -1761,7 +2047,26 @@ export function createOffersModule(ctx) {
 
   // ── lifecycle ──
 
-  /** @type {OffersApi['destroy']} */
+  // A selection written to the slice by another script — the search module while slices are being
+  // picked, a snapshot restored after a payment redirect — is watched for its expiry like one made
+  // here (store notifications are batched per microtask; `destroy()` unsubscribes).
+  const unwatch = ctx.store.subscribe(
+    (root) => (isObject(root) && isObject(root[SLICE]) ? root[SLICE].selection : undefined),
+    () => {
+      if (!destroyed && selectionKey(state().selection) !== watched) followSelection();
+    }
+  );
+  // The slice may have come with a selection already (hydrated before this module was created).
+  armExpiry();
+
+  /**
+   * Clear the expiry timer and the store subscription and abort the requests in flight under the
+   * module's tag (their callers reject with `AbortError{reason:'destroyed'}`). An answer that still
+   * arrives — a request sent under a caller's own `tag` — is not applied either, new calls are
+   * refused the same way, and nothing is emitted any more; reads keep working. Effects: net abort ·
+   * timer clear.
+   * @type {OffersApi['destroy']}
+   */
   function destroy() {
     if (destroyed) return;
     destroyed = true;
@@ -1769,6 +2074,8 @@ export function createOffersModule(ctx) {
     timers.clear();
     expiryTimer = null;
     notified.clear();
+    pricing.clear();
+    if (typeof unwatch === 'function') unwatch();
     ctx.http.abort(TAG, new AbortError('The offers module was destroyed', { reason: 'destroyed' }));
   }
 
@@ -1795,5 +2102,7 @@ export function createOffersModule(ctx) {
     fromUrl,
     destroy,
   };
-  return ctx.access.wrap('offers', api);
+  // Calls one function delegates to another go through the guard too, so each access key holds.
+  const guarded = /** @type {OffersApi} */ (ctx.access.wrap('offers', api));
+  return guarded;
 }

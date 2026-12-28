@@ -2,8 +2,10 @@
 // Amadeus fixtures (ids echoed, bodies valid against the swagger definitions), price offers the
 // fixtures do not describe as they were sent, and produce the documented error scenarios as RFC 9457
 // problem documents carrying the Amadeus `errors[]`; the OTA-defined lookups by offer id answer
-// `{ data }` envelopes with the shapes of src/types.js and resolve ids through the shared mock db.
-// Requests go through the MSW server of test/setup.js with plain fetch (no SDK code in between).
+// `{ data }` envelopes with the shapes of src/types.js and resolve ids through the shared mock db —
+// the offers registered there, the search sessions another handlers file caches there, and nothing
+// that outlives a `db.reset()`. Requests go through the MSW server of test/setup.js with plain fetch
+// (no SDK code in between).
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -289,6 +291,19 @@ describe('mock/handlers/offers', () => {
       expect(overlapping.json.errors[0].code).toBe(2668);
     });
 
+    it('never compares the local times of two different airports', async () => {
+      server.use(...createHandlers());
+      // The second offer leaves another airport, at an earlier wall-clock time than the first one
+      // lands: without offsets that says nothing about which comes first (C-1).
+      const first = { ...offerById('13'), id: '1' };
+      const second = JSON.parse(JSON.stringify({ ...offerById('10'), id: '2' }));
+      expect(second.itineraries[0].segments[0].departure.iataCode).toBe('DEL');
+      second.itineraries[0].segments[0].departure.iataCode = 'JAI';
+      const res = await post(PRICING_PATH, pricingBody(first, second));
+      expect(res.status).toBe(200);
+      expect(res.json.data.flightOffers.map((f) => f.id)).toEqual(['1', '2']);
+    });
+
     it('answers the other error scenarios through options, header or id marker', async () => {
       const offer = amadeus('pricing').data.flightOffers[0];
       server.use(...createHandlers({ scenarios: { pricing: 'invalid' } }));
@@ -529,6 +544,113 @@ describe('mock/handlers/offers', () => {
       // …and a backend with its own db does not see any of it.
       server.use(...createHandlers());
       expectProblem(await get(path('sess-a:Z1')), 404, 'NOT_FOUND');
+    });
+
+    it('keeps its state in the db: a reset starts over and seeds options.offers again', async () => {
+      const db = createMockDb();
+      const custom = { ...offerById('7'), id: 'Z1' };
+      server.use(...createHandlers({ db, offers: { 'sess-a:Z1': custom } }));
+      db.collection('offers.flightOffers').set('sess-b:Z2', { ...custom, id: 'Z2' });
+      expect((await get(path('sess-b:Z2'))).status).toBe(200);
+
+      db.reset();
+      // What was registered is gone with the db; what the backend was configured with is back.
+      expectProblem(await get(path('sess-b:Z2')), 404, 'NOT_FOUND');
+      expect((await get(path('sess-a:Z1'))).json.data).toEqual(custom);
+      // The collection of the db after the reset is the one that is read.
+      db.collection('offers.flightOffers').set('sess-c:Z3', { ...custom, id: 'Z3' });
+      expect((await get(path('sess-c:Z3'))).json.data.id).toBe('Z3');
+      // A seeded offer is not put back once it is there: a change made to it stays.
+      db.collection('offers.flightOffers').set('sess-a:Z1', { ...custom, source: 'NDC' });
+      expect((await get(path('sess-a:Z1'))).json.data.source).toBe('NDC');
+    });
+
+    it('resolves the offers of a search session cached in the shared db', async () => {
+      // As the search handlers keep them (`search.sessions`, read only here).
+      const db = createMockDb({ now: () => NOW });
+      const international = amadeus('search-international');
+      const session = {
+        id: 'srch_9',
+        expiresAt: NOW + 90_000,
+        envelope: { data: international.data, meta: {}, dictionaries: international.dictionaries },
+      };
+      db.collection('search.sessions').set('srch_9', session);
+      server.use(...createHandlers({ db }));
+
+      const wire = international.data[international.data.length - 1];
+      expect(wire).not.toEqual(offerById(wire.id));
+      const res = await get(path(`srch_9:${wire.id}`));
+      expect(res.json.data).toEqual(wire);
+      // The offer lives as long as the cached search does.
+      expect(res.json.meta).toEqual({
+        sessionId: 'srch_9',
+        expiresAt: '2027-06-01T10:01:30Z',
+        count: 1,
+      });
+      const maps = (await get(path(`srch_9:${wire.id}`, '/seatmaps'))).json.data;
+      const segments = wire.itineraries.flatMap((it) => it.segments);
+      expect(maps.map((m) => m.segmentId)).toEqual(
+        segments.map((segment) => `srch_9:${wire.id}:${segment.id}`)
+      );
+      // A wire id the session never returned is not looked for elsewhere.
+      expect(offerById('2')).toBeDefined();
+      expect(international.data.some((f) => f.id === '999')).toBe(false);
+      expectProblem(await get(path('srch_9:999')), 404, 'NOT_FOUND');
+      // A session this db does not know still answers from the round-trip fixture.
+      expect((await get(path('s1:2'))).json.data).toEqual(offerById('2'));
+
+      session.expiresAt = NOW - 1;
+      for (const suffix of ['', '/details', '/seatmaps', '/baggage']) {
+        expectProblem(await get(path(`srch_9:${wire.id}`, suffix)), 410, 'OFFER_EXPIRED');
+      }
+      // The search handlers own that collection: it is never written here.
+      expect([...db.collection('search.sessions').keys()]).toEqual(['srch_9']);
+      expect(db.collection('search.sessions').get('srch_9')).toBe(session);
+    });
+
+    it('resolves a combination of fan-out slices, each under the session of its slice', async () => {
+      const db = createMockDb({ now: () => NOW });
+      const out = amadeus('search-oneway-out');
+      const back = amadeus('search-oneway-in');
+      db.collection('search.sessions').set('srch_1', {
+        id: 'srch_1',
+        expiresAt: NOW + 120_000,
+        envelope: { data: out.data, meta: {}, dictionaries: out.dictionaries },
+      });
+      db.collection('search.sessions').set('srch_2', {
+        id: 'srch_2',
+        expiresAt: NOW + 60_000,
+        envelope: { data: back.data, meta: {}, dictionaries: back.dictionaries },
+      });
+      server.use(...createHandlers({ db }));
+      // One slice alone, then the combination the SDK names after both (C-8).
+      expect((await get(path('srch_2:2'))).json.data).toEqual(back.data[1]);
+      const res = await get(path('srch_0:srch_1:2+srch_2:2'));
+      expect(res.json.data).toEqual([out.data[1], back.data[1]]);
+      // The earliest of the two sessions bounds the combination.
+      expect(res.json.meta).toEqual({
+        sessionId: 'srch_0',
+        expiresAt: '2027-06-01T10:01:00Z',
+        count: 2,
+      });
+      const maps = (await get(path('srch_0:srch_1:2+srch_2:2', '/seatmaps'))).json.data;
+      expect(maps.map((m) => m.segmentId)).toEqual([
+        `srch_1:2:${out.data[1].itineraries[0].segments[0].id}`,
+        `srch_2:2:${back.data[1].itineraries[0].segments[0].id}`,
+      ]);
+    });
+
+    it('resolves an upsold id against the upsell fixture', async () => {
+      server.use(...createHandlers());
+      const flex = amadeus('upsell').data[2];
+      // "3" under the upsell scope is the ECO FLEX fare, not offer 3 of the search.
+      expect(flex).not.toEqual(offerById('3'));
+      expect((await get(path('s1:u2:3'))).json.data).toEqual(flex);
+      const details = (await get(path('s1:u2:3', '/details'))).json.data;
+      expect(Object.keys(details.amenitiesBySegment)).toEqual(
+        flex.itineraries.flatMap((it) => it.segments.map((segment) => `s1:u2:3:${segment.id}`))
+      );
+      expectProblem(await get(path('s1:u2:9')), 404, 'NOT_FOUND');
     });
 
     it('describes an offer: details and fare rules', async () => {
