@@ -2460,3 +2460,242 @@ describe('booking — what the facade may state', () => {
     expect(none.state().current).toBeNull();
   });
 });
+
+// ── edge cases ───────────────────────────────────────────────────────────────────────────────────
+
+describe('booking — edge cases', () => {
+  const stubPort = () => ({ isNull: false, intent: () => null, clear: vi.fn() });
+
+  it('announces the outcome of a booking that was never loaded here', async () => {
+    const maker = setup();
+    await maker.booking.create(undefined, { consents: CONSENTS });
+    await maker.booking.get(ID, { fresh: true });
+
+    // another client waits for the same booking: its first reading is already the ticketed order
+    const reader = setup({ handlers: { db: maker.db } });
+    const { value, elapsed } = await drive(reader.t, reader.booking.waitForTicketing(ID));
+    expect(value.status).toBe('ticketed');
+    expect(elapsed).toBe(0);
+    const events = reader.t.emitted('booking:*');
+    expect(events.map((e) => e.type)).toEqual([
+      'booking:statusChanged',
+      'booking:confirmed',
+      'booking:ticketed',
+    ]);
+    expect(events[0].payload).toMatchObject({ status: 'ticketed', previous: 'processing' });
+    expect(reader.t.emitted('telemetry:track').map((e) => e.payload.event)).toContain('purchase');
+  });
+
+  it('finalizes a booking by id without loading it first', async () => {
+    const maker = setup();
+    await maker.booking.create(undefined, { consents: CONSENTS });
+    const other = setup({ handlers: { db: maker.db } });
+    const result = await other.booking.finalize(ID);
+    expect(result.status).toBe('ticketed');
+    expect(other.state()).toMatchObject({ current: result, status: 'ticketed', lastId: null });
+    expect(other.types()).toEqual([
+      'booking:statusChanged',
+      'booking:confirmed',
+      'booking:ticketed',
+    ]);
+  });
+
+  it('stops waiting on a locked PNR when destroyed or aborted', async () => {
+    const locked = { scenarios: { issuance: 'locked_always' }, ticketAfterPolls: 0 };
+    const first = setup({ handlers: locked });
+    await first.booking.create(undefined, { consents: CONSENTS });
+    const pending = fails(first.booking.finalize());
+    await settle(first.t);
+    // the module sits out its first pause before it asks again
+    expect(await pendingTimers()).toBe(1);
+    first.booking.destroy();
+    expect(await pending).toMatchObject({ code: 'ABORTED', reason: 'destroyed' });
+    expect(await pendingTimers()).toBe(0);
+
+    const second = setup({ handlers: locked });
+    await second.booking.create(undefined, { consents: CONSENTS });
+    const controller = new AbortController();
+    const aborted = fails(second.booking.finalize(undefined, { signal: controller.signal }));
+    await settle(second.t);
+    controller.abort();
+    expect(await aborted).toBeInstanceOf(AbortError);
+    expect(await pendingTimers()).toBe(0);
+    const requests = second.paths().length;
+    await advance(second.t, 5000);
+    expect(second.paths()).toHaveLength(requests);
+    // a signal that is already aborted never reaches the backend
+    expect(
+      await fails(second.booking.finalize(undefined, { signal: controller.signal }))
+    ).toBeInstanceOf(AbortError);
+    expect(second.paths()).toHaveLength(requests);
+  });
+
+  it('keeps hold timers right for deadlines further away than one timer can reach', async () => {
+    const DAY = 24 * HOUR;
+    const farAway = { ...holdOptionsFixture[2], id: 'hold_40d', holdUntil: '2027-11-27T09:12:00Z' };
+    const { booking, t, types } = setup({
+      itinerary: makeItinerary({ expiresAt: '2028-01-01T00:00:00Z' }),
+      handlers: { holdOptions: [farAway] },
+    });
+    const held = await booking.hold(undefined, { holdOptionId: 'hold_40d', consents: CONSENTS });
+    expect(held.holdExpiresAt).toBe('2027-11-27T09:12:00Z');
+    expect(await pendingTimers()).toBe(3);
+    await vi.advanceTimersByTimeAsync(39 * DAY - 1);
+    expect(types().filter(isHoldEvent)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.emitted('booking:holdExpiring').map((e) => e.payload.remainingMs)).toEqual([DAY]);
+    await vi.advanceTimersByTimeAsync(DAY);
+    expect(types().filter(isHoldEvent)).toEqual([
+      'booking:holdExpiring',
+      'booking:holdExpiring',
+      'booking:holdExpired',
+    ]);
+    expect(await pendingTimers()).toBe(0);
+  });
+
+  it('arms nothing for a hold whose deadline has passed', async () => {
+    const { booking, t, types } = setup();
+    const held = await booking.hold(undefined, {
+      holdOptionId: 'hold_free_24h',
+      consents: CONSENTS,
+    });
+    t.store.set('booking', { current: { ...held, holdExpiresAt: '2027-10-18T09:00:00Z' } });
+    expect(await pendingTimers()).toBe(0);
+    t.store.set('booking', { current: { ...held, holdExpiresAt: 'soon' } });
+    expect(await pendingTimers()).toBe(0);
+    await vi.advanceTimersByTimeAsync(48 * HOUR);
+    expect(types().filter(isHoldEvent)).toEqual([]);
+  });
+
+  it('refuses a hold option that lapsed since it was offered', async () => {
+    const { booking, paths } = setup({
+      itinerary: makeItinerary({ expiresAt: '2028-01-01T00:00:00Z' }),
+    });
+    await booking.holdOptions('itn_1');
+    vi.setSystemTime(new Date(NOW + 25 * HOUR));
+    expectIssue(
+      await fails(booking.hold('itn_1', { holdOptionId: 'hold_free_24h', consents: CONSENTS })),
+      'holdOptionId',
+      'expired'
+    );
+    expect(paths()).toEqual(['GET /v1/itineraries/itn_1/hold-options']);
+  });
+
+  it('rejects malformed optional consents', async () => {
+    const { booking, paths } = setup();
+    expectIssue(
+      await fails(booking.create(undefined, { consents: { ...CONSENTS, privacy: 7 } })),
+      'consents.privacy',
+      'type'
+    );
+    expect(paths()).toEqual([]);
+  });
+
+  it('hands the ancillary catalogue of the cart to the order builder', async () => {
+    const mine = setup();
+    mine.t.store.registerSlice('ancillaries', {
+      initial: {
+        context: { type: 'itinerary', id: 'itn_1' },
+        catalog: { services: [], seatMapsAvailable: [] },
+      },
+    });
+    expect((await mine.booking.create(undefined, { consents: CONSENTS })).id).toBe(ID);
+    const foreign = setup();
+    foreign.t.store.registerSlice('ancillaries', {
+      initial: { context: { type: 'booking', id: 'bkg_9' }, catalog: { services: 'nope' } },
+    });
+    expect((await foreign.booking.create(undefined, { consents: CONSENTS })).id).toBe(ID);
+  });
+
+  it('marks only the cart it booked as booked', async () => {
+    const { booking, t } = setup();
+    const other = { current: { id: 'itn_other', status: 'active' }, status: 'active' };
+    t.store.registerSlice('itinerary', { initial: other });
+    await booking.create(undefined, { consents: CONSENTS });
+    expect(t.store.getState().itinerary).toEqual(other);
+  });
+
+  it('shares the current page when it runs in a browser', async () => {
+    const { booking } = setup();
+    await booking.create(undefined, { consents: CONSENTS });
+    vi.stubGlobal('location', { href: 'https://ota.example/confirm?step=3#summary' });
+    try {
+      expect(booking.share().url).toBe('https://ota.example/confirm?booking=WF-Q8ZX4M');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps office stamps apart from the instants the facade states', async () => {
+    const envelope = {
+      ...clone(heldFixture),
+      meta: {
+        createdAt: '2027-10-18T09:35:00Z',
+        payment: { dueBy: '2027-10-20T12:00:00Z' },
+      },
+    };
+    const { booking } = setup({
+      extra: [msw.get(`${BASE}${ORDERS}/b1`, () => HttpResponse.json(envelope))],
+    });
+    const loaded = await booking.get('b1');
+    expect(loaded).toMatchObject({
+      createdAt: '2027-10-18T09:35:00Z',
+      holdExpiresAt: '2027-10-21T00:00:00.000',
+      // the hold deadline is still office time without a zone
+      localTimeOnly: true,
+    });
+    expect(loaded.payment.dueBy).toBe('2027-10-20T12:00:00Z');
+  });
+
+  it('suggests the next step for failures outside the code table', async () => {
+    // nothing was paid: whatever went wrong, the customer may simply try again
+    const offline = setup({
+      payments: stubPort(),
+      fetch: () => Promise.reject(new TypeError('fetch failed')),
+    });
+    const network = await fails(offline.booking.create(undefined, { consents: CONSENTS }));
+    expect(network.code).toBe('NETWORK_ERROR');
+    expect(offline.state().error).toBe(network);
+    expect(offline.booking.failureInfo()).toMatchObject({
+      code: 'NETWORK_ERROR',
+      suggestedAction: 'retry_payment',
+      recoverable: true,
+    });
+    for (const [status, code] of [
+      [418, 'TEAPOT'],
+      [409, 'CONFLICT'],
+      [503, 'SERVER_UNAVAILABLE'],
+    ]) {
+      const run = setup({
+        payments: stubPort(),
+        extra: [msw.post(`${BASE}${ORDERS}`, () => problem(status, code))],
+      });
+      await fails(run.booking.create(undefined, { consents: CONSENTS }));
+      expect(run.booking.failureInfo().suggestedAction, code).toBe('retry_payment');
+    }
+    // an authorisation problem is not a booking failure
+    const denied = setup({
+      payments: stubPort(),
+      extra: [msw.post(`${BASE}${ORDERS}`, () => problem(403, 'FORBIDDEN'))],
+    });
+    expect(await fails(denied.booking.create(undefined, { consents: CONSENTS }))).toBeInstanceOf(
+      AuthError
+    );
+    expect(denied.booking.failureInfo()).toBeNull();
+
+    // once the customer has paid, the same failures read differently
+    for (const [status, code, action] of [
+      [422, 'BOOKING_FAILED', 'contact_support'],
+      [418, 'TEAPOT', 'contact_support'],
+      [503, 'SERVER_UNAVAILABLE', 'wait'],
+    ]) {
+      const run = setup({
+        payments: stubPort(),
+        extra: [msw.post(`${BASE}${ORDER}/issuance`, () => problem(status, code))],
+      });
+      await run.booking.create(undefined, { consents: CONSENTS });
+      await fails(run.booking.finalize());
+      expect(run.booking.failureInfo().suggestedAction, code).toBe(action);
+    }
+  });
+});

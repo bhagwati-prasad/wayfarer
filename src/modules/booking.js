@@ -1321,14 +1321,19 @@ export function createBookingModule(ctx) {
 
   /**
    * Make `booking` the current booking. Effects: state `booking` · hold timers · the status events
-   * when the status of the booking already in the store changed.
+   * when the status of the booking already in the store changed. `assumed` is the status a booking
+   * the store does not hold yet is taken to have had (a wait started for a booking that was never
+   * loaded here: tickets were awaited), so that its outcome is still announced.
    * @param {Booking} booking @param {string} action @param {Partial<BookingState>} [fields]
+   * @param {BookingStatus|null} [assumed]
    * @returns {Booking}
    */
-  function commit(booking, action, fields = {}) {
+  function commit(booking, action, fields = {}, assumed = null) {
     const before = slice();
     const previous =
-      isObject(before.current) && before.current.id === booking.id ? before.current.status : null;
+      isObject(before.current) && before.current.id === booking.id
+        ? before.current.status
+        : assumed;
     /** @type {Partial<BookingState>} */
     const next = { current: booking, status: booking.status, ...fields };
     if (before.lastId === booking.id && next.lastReference === undefined) {
@@ -1875,7 +1880,7 @@ export function createBookingModule(ctx) {
           return;
         }
         if (settled) return;
-        if (!conclude(commit(booking, 'booking/poll'))) schedule();
+        if (!conclude(commit(booking, 'booking/poll', {}, 'processing'))) schedule();
       };
 
       const listen = () => {
@@ -1908,7 +1913,7 @@ export function createBookingModule(ctx) {
                   ? carried
                   : await fetchBooking('booking.waitForTicketing', id, request);
               if (settled) return;
-              if (conclude(commit(booking, 'booking/stream'))) return;
+              if (conclude(commit(booking, 'booking/stream', {}, 'processing'))) return;
             }
           } catch (e) {
             if (settled) return;
@@ -2026,7 +2031,7 @@ export function createBookingModule(ctx) {
       throw e;
     }
     alive();
-    commit(booking, 'booking/finalize');
+    commit(booking, 'booking/finalize', {}, 'processing');
     if (booking.status === 'ticketed') return booking;
     return awaitTicketing(
       id,
