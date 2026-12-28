@@ -1,0 +1,52 @@
+[
+  {
+    "type": "eticket",
+    "label": "E-ticket 0982140012345",
+    "available": true,
+    "url": "https://api.ota.com/v1/bookings/eJzTd9f3NjIJdzUGAAp%252FAiY%253D/documents/eticket",
+    "passengerId": "1",
+    "number": "0982140012345"
+  },
+  {
+    "type": "eticket",
+    "label": "E-ticket 0982140012346",
+    "available": true,
+    "url": "https://api.ota.com/v1/bookings/eJzTd9f3NjIJdzUGAAp%252FAiY%253D/documents/eticket",
+    "passengerId": "2",
+    "number": "0982140012346"
+  },
+  {
+    "type": "eticket",
+    "label": "E-ticket 0982140012347",
+    "available": true,
+    "url": "https://api.ota.com/v1/bookings/eJzTd9f3NjIJdzUGAAp%252FAiY%253D/documents/eticket",
+    "passengerId": "3",
+    "number": "0982140012347"
+  },
+  {
+    "type": "eticket",
+    "label": "E-ticket 0982140012348",
+    "available": true,
+    "url": "https://api.ota.com/v1/bookings/eJzTd9f3NjIJdzUGAAp%252FAiY%253D/documents/eticket",
+    "passengerId": "4",
+    "number": "0982140012348"
+  },
+  {
+    "type": "invoice",
+    "label": "Tax invoice",
+    "available": true,
+    "url": "https://api.ota.com/v1/bookings/eJzTd9f3NjIJdzUGAAp%252FAiY%253D/documents/invoice"
+  },
+  {
+    "type": "gst_invoice",
+    "label": "GST invoice",
+    "available": true,
+    "url": "https://api.ota.com/v1/bookings/eJzTd9f3NjIJdzUGAAp%252FAiY%253D/documents/gst_invoice"
+  },
+  {
+    "type": "receipt",
+    "label": "Payment receipt",
+    "available": true,
+    "url": "https://api.ota.com/v1/bookings/eJzTd9f3NjIJdzUGAAp%252FAiY%253D/documents/receipt"
+  }
+]

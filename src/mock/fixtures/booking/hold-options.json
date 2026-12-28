@@ -1,0 +1,29 @@
+[
+  {
+    "id": "hold_free_24h",
+    "label": "Hold for 24 hours, free",
+    "fee": { "amount": "0.00", "currency": "INR" },
+    "holdUntil": "2027-10-19T09:12:00Z",
+    "refundableFee": false,
+    "onExpiry": "drop",
+    "ticketingAgreement": { "option": "delay_to_cancel", "delayDays": 1 }
+  },
+  {
+    "id": "hold_paid_72h",
+    "label": "Hold for 3 days",
+    "fee": { "amount": "499.00", "currency": "INR" },
+    "holdUntil": "2027-10-21T09:12:00Z",
+    "refundableFee": true,
+    "onExpiry": "queue",
+    "ticketingAgreement": { "option": "delay_to_queue", "delayDays": 3 }
+  },
+  {
+    "id": "hold_paid_7d",
+    "label": "Hold for 7 days",
+    "fee": { "amount": "999.00", "currency": "INR" },
+    "holdUntil": "2027-10-25T09:12:00Z",
+    "refundableFee": false,
+    "onExpiry": "charge",
+    "ticketingAgreement": { "option": "delay_to_queue", "delayDays": 7 }
+  }
+]

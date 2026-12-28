@@ -359,27 +359,32 @@ function pad(n) {
 
 /**
  * Compact calendar stamp of a parsed time: UTC with `Z` for an instant, the floating wall clock
- * otherwise (`20271120T013000Z` / `20271120T070000`).
+ * otherwise (`20271120T013000Z` / `20271120T070000`). `instant: false` forces the wall clock (both
+ * ends of an event must be written the same way).
  * @param {NonNullable<ReturnType<typeof parseStamp>>} p
+ * @param {boolean} [instant]
  * @returns {string}
  */
-function compactStamp(p) {
-  const d = new Date(p.exact ? p.ms : p.wall);
+function compactStamp(p, instant = p.exact) {
+  const utc = instant && p.exact;
+  const d = new Date(utc ? p.ms : p.wall);
   const date = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}`;
   const time = `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
-  return `${date}T${time}${p.exact ? 'Z' : ''}`;
+  return `${date}T${time}${utc ? 'Z' : ''}`;
 }
 
 /**
  * Extended ISO stamp of a parsed time, as the Outlook compose link expects it.
  * @param {NonNullable<ReturnType<typeof parseStamp>>} p
+ * @param {boolean} [instant]
  * @returns {string}
  */
-function extendedStamp(p) {
-  const d = new Date(p.exact ? p.ms : p.wall);
+function extendedStamp(p, instant = p.exact) {
+  const utc = instant && p.exact;
+  const d = new Date(utc ? p.ms : p.wall);
   const date = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
   const time = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
-  return `${date}T${time}${p.exact ? 'Z' : ''}`;
+  return `${date}T${time}${utc ? 'Z' : ''}`;
 }
 
 /** @param {unknown} value @returns {string} iCalendar TEXT escaping (RFC 5545 §3.3.11) */
@@ -516,8 +521,6 @@ export function createBookingModule(ctx) {
   const awaiting = new Set();
   /** How a booking of this session was made. @type {Map<string, 'create'|'hold'>} */
   const modes = new Map();
-  /** Exact hold deadline sold with a booking, when the order only states a local one. @type {Map<string, string>} */
-  const holdHints = new Map();
   /** Hold options of the cart they were loaded for. @type {{ key: string, options: HoldOption[] }|null} */
   let holdCache = null;
   /** Armed hold timers and the booking + deadline they belong to. */
@@ -992,9 +995,9 @@ export function createBookingModule(ctx) {
    * Finish a converted order with what only the facade and this module know: the facade's own
    * figures (`meta.payment` / `meta.total` — an order priced in several currencies cannot be summed
    * by the adapter), `meta.createdAt`, `meta.holdExpiresAt`, `meta.voidUntil`,
-   * `meta.availableActions`, `meta.failure`, `meta.protections`, `meta.metadata`; the exact hold
-   * deadline sold with the booking when the order only states a local one; and `'processing'` while
-   * tickets are awaited after payment, unless the facade states the status itself (C‑28, C‑30).
+   * `meta.availableActions`, `meta.failure`, `meta.protections`, `meta.metadata`; and `'processing'`
+   * while tickets are awaited after payment, unless the facade states the status itself (C‑28,
+   * C‑30).
    * @param {Record<string, any>} booking @param {Record<string, any>} meta
    * @returns {Booking}
    */
@@ -1032,12 +1035,8 @@ export function createBookingModule(ctx) {
     }
     const unticketed = !objects(booking.tickets).some((t) => (t.status ?? 'issued') === 'issued');
     const statedHold = str(meta.holdExpiresAt) && parseStamp(meta.holdExpiresAt);
-    const hinted = holdHints.get(booking.id);
     if (statedHold && unticketed) {
       booking.holdExpiresAt = str(meta.holdExpiresAt);
-      stamped = true;
-    } else if (hinted && unticketed && !isExact(booking.holdExpiresAt)) {
-      booking.holdExpiresAt = hinted;
       stamped = true;
     }
     if (stamped) {
@@ -1410,8 +1409,8 @@ export function createBookingModule(ctx) {
   // ── create / hold ──
 
   /**
-   * What makes two booking attempts the same attempt: the cart, who travels and what it costs.
-   * Only its hash ever leaves this function.
+   * What makes two booking attempts the same attempt: the cart and who travels (and, for a hold,
+   * the option chosen). Only its hash ever leaves this function.
    * @param {Itinerary} itinerary @param {string} [holdOptionId]
    */
   function fingerprint(itinerary, holdOptionId) {
@@ -1428,8 +1427,7 @@ export function createBookingModule(ctx) {
         number: d.number ?? null,
       })),
     }));
-    const total = isObject(itinerary.price) ? (asMoney(itinerary.price.total) ?? null) : null;
-    return { itineraryId: itinerary.id, travelers, total, holdOptionId: holdOptionId ?? null };
+    return { itineraryId: itinerary.id, travelers, holdOptionId: holdOptionId ?? null };
   }
 
   /** The ancillary catalogue the cart was filled from, when the ancillaries slice still describes it. */
@@ -1582,10 +1580,6 @@ export function createBookingModule(ctx) {
       throw record(e);
     }
     alive();
-    if (option && isExact(option.holdUntil)) {
-      const id = isObject(res.data) ? str(res.data.id) : undefined;
-      if (id) holdHints.set(id, option.holdUntil);
-    }
     const booking = readOrder(res, { pending: mode === 'hold' ? 'on_hold' : 'pending_payment' });
     if (!booking) {
       throw record(
@@ -1620,8 +1614,8 @@ export function createBookingModule(ctx) {
   /**
    * Book the current itinerary (or `itineraryId`, loaded as the current one): run
    * `itinerary.validate()` and `itinerary.reprice()`, then create the order, which then owes its
-   * price (`pending_payment`). Idempotent: the key defaults to a hash of the itinerary id, its
-   * travelers and its total. A price that moved (at re‑pricing, or at the backend: 37200) rejects
+   * price (`pending_payment`). Idempotent: the key defaults to a hash of the itinerary id and its
+   * travelers. A price that moved (at re‑pricing, or at the backend: 37200) rejects
    * with `PriceChangedError` and nothing is created.
    * Effects: net `POST /v1/shopping/flight-offers/pricing` (through `itinerary.reprice`),
    * `POST /v1/booking/flight-orders?issue=false` (`Idempotency-Key`, never retried) · state
@@ -2063,7 +2057,6 @@ export function createBookingModule(ctx) {
     cancelWaiters('abandoned', id);
     awaiting.delete(id);
     modes.delete(id);
-    holdHints.delete(id);
     const state = slice();
     if ((isObject(state.current) && state.current.id === id) || state.lastId === id) {
       disarmHold();
@@ -2338,6 +2331,12 @@ export function createBookingModule(ctx) {
         const start = parseStamp(segment.departureAt);
         const end = parseStamp(segment.arrivalAt);
         if (!start) continue;
+        // an event is written as instants only when both of its ends are
+        const instant = start.exact && (!end || end.exact);
+        const segmentId = String(segment.id ?? '');
+        const uid = segmentId.startsWith(String(target.id))
+          ? uidPart(segmentId)
+          : `${uidPart(target.id)}-${uidPart(segmentId)}`;
         const info = describe(segment);
         const description = [
           ...references,
@@ -2349,11 +2348,11 @@ export function createBookingModule(ctx) {
         ].filter(Boolean);
         lines.push(
           'BEGIN:VEVENT',
-          `UID:${uidPart(target.id)}-${uidPart(segment.id)}@wayfarer`,
+          `UID:${uid}@wayfarer`,
           `DTSTAMP:${stamp}`,
-          `DTSTART:${compactStamp(start)}`
+          `DTSTART:${compactStamp(start, instant)}`
         );
-        if (end) lines.push(`DTEND:${compactStamp(end)}`);
+        if (end) lines.push(`DTEND:${compactStamp(end, instant)}`);
         lines.push(
           `SUMMARY:${icsText(`Flight ${info.flight} ${info.route}`.replace(/\s+/g, ' ').trim())}`,
           `LOCATION:${icsText(info.from)}`,
@@ -2383,6 +2382,7 @@ export function createBookingModule(ctx) {
     if (start) {
       const last = legs[legs.length - 1];
       const end = parseStamp(last.arrivalAt) ?? start;
+      const instant = start.exact && end.exact;
       const flights = legs.map(flightLabel).filter(Boolean).join(', ');
       const route = `${str(legs[0].origin?.code) ?? ''} → ${str(last.destination?.code) ?? ''}`;
       const title = `Flight ${route}${flights ? ` (${flights})` : ''}`;
@@ -2400,27 +2400,27 @@ export function createBookingModule(ctx) {
       const google = {
         action: 'TEMPLATE',
         text: title,
-        dates: `${compactStamp(start)}/${compactStamp(end)}`,
+        dates: `${compactStamp(start, instant)}/${compactStamp(end, instant)}`,
         details,
         location,
       };
       const zone = isObject(legs[0].origin) ? str(legs[0].origin.tz) : undefined;
-      if (!start.exact && zone) google.ctz = zone;
+      if (!instant && zone) google.ctz = zone;
       links.google = withParams('https://calendar.google.com/calendar/render', google);
       links.outlook = withParams('https://outlook.live.com/calendar/0/deeplink/compose', {
         path: '/calendar/action/compose',
         rru: 'addevent',
         subject: title,
-        startdt: extendedStamp(start),
-        enddt: extendedStamp(end),
+        startdt: extendedStamp(start, instant),
+        enddt: extendedStamp(end, instant),
         body: details,
         location,
       });
       links.yahoo = withParams('https://calendar.yahoo.com/', {
         v: 60,
         title,
-        st: compactStamp(start),
-        et: compactStamp(end),
+        st: compactStamp(start, instant),
+        et: compactStamp(end, instant),
         desc: details,
         in_loc: location,
       });
@@ -2489,7 +2489,6 @@ export function createBookingModule(ctx) {
     disarmHold();
     awaiting.clear();
     modes.clear();
-    holdHints.clear();
     holdCache = null;
     if (!destroyed) forget();
     try {
