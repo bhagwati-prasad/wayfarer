@@ -6,12 +6,17 @@
  * travelers and cabin), e‑mail‑only alerts for anonymous visitors (`createGuest`, and the token
  * based `unsubscribe` behind the link of an alert e‑mail), saved searches (`run` hands the saved
  * params to `ctx.modules.search.create`) and favourite routes / offers. It owns the `alerts` slice
- * `{ items, savedSearches, favorites, loaded }` — memory only, never persisted — and drops it
- * (aborting what is in flight) when the signed‑in user changes. It must not: reach the network
- * other than through `ctx.http` and the `alerts.*` endpoint keys, import another domain module
- * (`search` is reached through `ctx.modules` at call time), keep module‑level mutable state, start
- * timers, log through `console`, keep the e‑mail address or the token of a guest alert anywhere, or
- * throw anything but the classes of `errors/index.js`.
+ * `{ items, savedSearches, favorites, loaded }` — memory only, never persisted, left out of store
+ * snapshots — and drops it, aborting what is in flight whatever tag it carries, when the signed‑in
+ * user changes. No slow answer undoes a newer one in the store: the result of a create, patch or
+ * delete stands against every read that was on its way when it arrived. It must not: reach the
+ * network other than through `ctx.http` and the `alerts.*` endpoint keys, let one of its requests
+ * be cached (the HTTP cache is backed by storage and keyed by URL and body, not by user), import
+ * another domain module (`search` is reached through `ctx.modules` at call time), keep module‑level
+ * mutable state, start timers, log through `console`, keep the e‑mail address or the token of a
+ * guest alert anywhere, do floating‑point arithmetic on an amount, judge a departure date by the
+ * calendar of this device, write or announce anything once it is destroyed, or throw anything but
+ * the classes of `errors/index.js`.
  */
 
 import {
@@ -21,7 +26,8 @@ import {
   UnsupportedError,
   ValidationError,
 } from '../errors/index.js';
-import { addDays, today as todayIn } from '../utils/datetime.js';
+import { combineSignals } from '../utils/async.js';
+import { money } from '../utils/money.js';
 import { clone, deepEqual, deepFreeze, isPlainObject, stableStringify } from '../utils/object.js';
 import { isEmail, isIata } from '../utils/validation.js';
 
@@ -121,7 +127,7 @@ import { isEmail, isIata } from '../utils/validation.js';
  *   run: (id: string, opts?: RequestOpts) => Promise<SearchSession>,
  * }} savedSearches
  * @property {{
- *   add: (target: string | { route: Route|string } | { offerId: string }, opts?: RequestOpts) => Promise<Favorite>,
+ *   add: (target: string | { route: Route|string } | { offerId: string, route?: Route|string }, opts?: RequestOpts) => Promise<Favorite>,
  *   list: (opts?: RequestOpts) => Promise<Favorite[]>,
  *   remove: (id: string, opts?: RequestOpts) => Promise<void>,
  * }} favorites
@@ -131,10 +137,12 @@ import { isEmail, isIata } from '../utils/validation.js';
 // ── constants ────────────────────────────────────────────────────────────────────────────────────
 
 const SLICE = 'alerts';
-/** Tag of the `/v1/me/…` requests: aborted when the signed‑in user changes and by `destroy()`. */
+/** Default tag of the `/v1/me/…` requests (a caller may set another one through `opts.tag`). */
 const TAG = 'alerts';
-/** Tag of the guest requests (`createGuest`, `unsubscribe`): only `destroy()` aborts them. */
+/** Default tag of the guest requests (`createGuest`, `unsubscribe`). */
 const PUBLIC_TAG = 'alerts.public';
+/** The collections of the slice. */
+const COLLECTIONS = Object.freeze(['items', 'savedSearches', 'favorites']);
 
 const CHANNELS = Object.freeze(['email', 'push', 'sms']);
 const FREQUENCIES = Object.freeze(['instant', 'daily', 'weekly']);
@@ -149,17 +157,21 @@ const COUNT_KEYS = Object.freeze([
   'youth',
   'seniors',
 ]);
-/** `PriceAlert` fields the backend owns: dropped from an `update` body. */
-const ALERT_SERVER_KEYS = Object.freeze([
-  'id',
-  'createdAt',
-  'updatedAt',
-  'lastPrice',
-  'lowestPrice',
-  'raw',
-]);
+/**
+ * What `update` may change. Everything else in a patch (`id`, `lastPrice`, `createdAt`, a field
+ * this module does not know, …) is dropped, never sent.
+ */
+const PATCH_KEYS = Object.freeze(['params', 'targetPrice', 'channels', 'frequency', 'active']);
+/** `Money` members of a `PriceAlert`. */
+const ALERT_MONEY_KEYS = Object.freeze(['targetPrice', 'lastPrice', 'lowestPrice']);
 /** Keys that can never name a field (prototype‑pollution vectors). */
 const UNSAFE_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * How far behind UTC the last time zone on Earth is (UTC−12): a calendar date is over everywhere
+ * once it is over there.
+ */
+const LAST_ZONE_LAG_MS = 12 * 60 * 60 * 1000;
 
 const MAX_NAME_LENGTH = 80;
 const MAX_TOKEN_LENGTH = 2048;
@@ -568,8 +580,26 @@ function checkWatch(params, rule) {
 }
 
 /**
- * Validate a `Money` value; the canonical copy (`amount` as a string, currency upper‑cased) is
- * returned when it is valid.
+ * The decimal text of an amount as given: a plain decimal string, or a finite number written
+ * without an exponent; `''` when nothing was given, `null` when it is no plain decimal.
+ * @param {unknown} v
+ * @returns {string|null}
+ */
+function decimalOf(v) {
+  if (v === undefined || v === null) return '';
+  if (typeof v === 'number') {
+    const text = Number.isFinite(v) ? String(v) : '';
+    return AMOUNT_RE.test(text) ? text : null;
+  }
+  if (typeof v !== 'string') return null;
+  const text = v.trim();
+  return text === '' || AMOUNT_RE.test(text) ? text : null;
+}
+
+/**
+ * Validate a `Money` value given by the caller; the canonical value is returned when it is valid:
+ * `utils/money.js` scales the decimal text to the decimals of the currency (`6000` → `"6000.00"`,
+ * the float `0.1 + 0.2` → `"0.30"`), so no floating‑point artefact ever reaches the backend.
  * @param {unknown} value @param {string} path @param {ValidationIssue[]} issues
  * @returns {Money|undefined}
  */
@@ -578,16 +608,13 @@ function checkMoney(value, path, issues) {
     issues.push(issue(path, 'type', { expected: 'Money' }));
     return undefined;
   }
-  const amount =
-    typeof value.amount === 'number' && Number.isFinite(value.amount)
-      ? String(value.amount)
-      : str(value.amount);
+  const amount = decimalOf(value.amount);
   const currency = str(value.currency);
   let ok = true;
-  if (amount === undefined) {
+  if (amount === '') {
     issues.push(issue(`${path}.amount`, 'required'));
     ok = false;
-  } else if (!AMOUNT_RE.test(amount)) {
+  } else if (amount === null) {
     issues.push(issue(`${path}.amount`, 'invalid'));
     ok = false;
   } else if (!/[1-9]/.test(amount)) {
@@ -601,9 +628,21 @@ function checkMoney(value, path, issues) {
     issues.push(issue(`${path}.currency`, 'invalid'));
     ok = false;
   }
-  return ok
-    ? { amount: /** @type {string} */ (amount), currency: String(currency).toUpperCase() }
-    : undefined;
+  if (!ok) return undefined;
+  /** @type {Money} */
+  let canonical;
+  try {
+    canonical = money(/** @type {string} */ (amount), /** @type {string} */ (currency));
+  } catch {
+    issues.push(issue(`${path}.amount`, 'invalid'));
+    return undefined;
+  }
+  // Less than the smallest unit of the currency (0.004 INR) is no price to wait for.
+  if (!/[1-9]/.test(canonical.amount)) {
+    issues.push(issue(`${path}.amount`, 'min', { min: 0, exclusive: true }));
+    return undefined;
+  }
+  return canonical;
 }
 
 /**
@@ -740,8 +779,23 @@ function rowsOf(data) {
 }
 
 /**
+ * A `Money` out of a backend value: the amount as the decimal text the backend sent (a number is
+ * written out, never computed with), the currency upper‑cased; `undefined` when it is none.
+ * @param {unknown} value
+ * @returns {Money|undefined}
+ */
+function moneyOf(value) {
+  if (!isPlainObject(value)) return undefined;
+  const amount = decimalOf(value.amount);
+  const currency = str(value.currency);
+  if (!amount || currency === undefined || !CURRENCY_RE.test(currency)) return undefined;
+  return { amount, currency: currency.toUpperCase() };
+}
+
+/**
  * A frozen `PriceAlert` out of a backend record: `channels`, `frequency` and `active` always
- * present; `null` when the record has no id or watches nothing.
+ * present, every price a `Money` or absent (`targetPrice: null` reads as no target); `null` when
+ * the record has no id or watches nothing.
  * @param {unknown} row
  * @returns {Readonly<PriceAlert>|null}
  */
@@ -751,6 +805,11 @@ function toAlert(row) {
   if (!id || !isPlainObject(row.params)) return null;
   const out = copyWithout(row);
   out.id = id;
+  for (const key of ALERT_MONEY_KEYS) {
+    const price = moneyOf(row[key]);
+    if (price) out[key] = price;
+    else delete out[key];
+  }
   /** @type {string[]} */
   const channels = [];
   for (const channel of Array.isArray(row.channels) ? row.channels : []) {
@@ -781,7 +840,8 @@ function toSavedSearch(row) {
 }
 
 /**
- * A frozen `Favorite` out of a backend record (`type` derived when absent); `null` without an id.
+ * A frozen `Favorite` out of a backend record (`type` derived when absent, `price` a `Money` or
+ * absent); `null` without an id.
  * @param {unknown} row
  * @returns {Readonly<Favorite>|null}
  */
@@ -802,6 +862,9 @@ function toFavorite(row) {
     };
   } else delete out.route;
   out.type = row.type === 'offer' || row.type === 'route' ? row.type : offerId ? 'offer' : 'route';
+  const price = moneyOf(row.price);
+  if (price) out.price = price;
+  else delete out.price;
   return /** @type {Readonly<Favorite>} */ (deepFreeze(out));
 }
 
@@ -840,7 +903,7 @@ function asRecord(data, what, shape) {
 }
 
 /**
- * The observed prices of an alert, oldest first; points without a date or a price are skipped.
+ * The observed prices of an alert, oldest first; points without a date or a `Money` are skipped.
  * @param {unknown} data
  * @returns {PricePoint[]}
  * @throws {ApiError} when `data` is no list
@@ -852,15 +915,12 @@ function asPricePoints(data) {
   /** @type {PricePoint[]} */
   const out = [];
   for (const row of rows) {
-    if (!isPlainObject(row) || !isPlainObject(row.price)) continue;
+    if (!isPlainObject(row)) continue;
+    // The date as the backend wrote it: a timestamp keeps its own calendar day, in no other zone.
     const date = typeof row.date === 'string' ? row.date.trim().slice(0, 10) : '';
-    const amount =
-      typeof row.price.amount === 'number' && Number.isFinite(row.price.amount)
-        ? String(row.price.amount)
-        : str(row.price.amount);
-    const currency = str(row.price.currency);
-    if (!isDateStr(date) || amount === undefined || currency === undefined) continue;
-    out.push({ date, price: { amount, currency } });
+    const price = moneyOf(row.price);
+    if (!isDateStr(date) || !price) continue;
+    out.push({ date, price });
   }
   return out
     .map((point, at) => ({ point, at }))
@@ -870,38 +930,68 @@ function asPricePoints(data) {
     .map((entry) => entry.point);
 }
 
-/**
- * `list` with `record` inserted, or put in the place of the entry with its id.
- * @template {{ id: string }} R
- * @param {ReadonlyArray<R>} list @param {R} record
- * @returns {ReadonlyArray<R>}
- */
-function upsert(list, record) {
-  const next = list.slice();
-  const at = next.findIndex((r) => r.id === record.id);
-  if (at >= 0) next[at] = record;
-  else next.push(record);
-  return Object.freeze(next);
-}
-
 // ── factory ──────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Create the `alerts` module (`client.alerts`). Registers the `alerts` slice (memory only) and
- * listens to `auth:login|logout|expired` to drop the data of a previous user. Every function is
- * guarded under `alerts.<fn>` (`'auth'` by default, `createGuest` `'guest'`) except `unsubscribe`
- * (documented guest‑ok: the link of an alert e‑mail must work signed out) and the pure
- * `forSearch`: these two pass the guard only when the access policy names them explicitly.
+ * What a request was issued with: the session generation, and its number in issue order.
+ * @typedef {{ gen: number, seq: number }} Stamp
+ */
+
+/** A collection of the slice. @typedef {'items'|'savedSearches'|'favorites'} Collection */
+
+/**
+ * The order book of one collection.
+ * @typedef {Object} Ledger
+ * @property {number} listAt  issue number of the list that replaced the collection last
+ * @property {Map<string, number>} readAt  per record id: issue number of the single read stored
+ *   since that list
+ * @property {Map<string, { seq: number, until: number, gone: boolean }>} changed  per record id,
+ *   the change (create, patch, removal) answered last: `seq` its issue number, `until` the issue
+ *   number taken when its answer arrived (a read issued before that is older), `gone` whether it
+ *   removed the record
+ */
+
+/**
+ * Create the `alerts` module (`client.alerts`). Registers the `alerts` slice (memory only, flagged
+ * `secret` so that it stays out of store snapshots) and listens to `auth:login|logout|expired` to
+ * drop the data of a previous user. Every function is guarded under `alerts.<fn>` (`'auth'` by
+ * default, `createGuest` `'guest'`) except `unsubscribe` (documented guest‑ok: the link of an alert
+ * e‑mail must work signed out) and the pure `forSearch`: these two pass the guard only when the
+ * access policy names them explicitly. Once destroyed, every network function rejects with
+ * `AbortError` before its guard runs (no `auth:required`, no guest session for a dead module).
  * Effects: state `alerts` (initial) · listeners on `ctx.events` until `destroy()`.
  * @param {import('../core/context.js').ModuleContext} ctx
  * @returns {AlertsApi}
  */
 export function createAlertsModule(ctx) {
-  ctx.store.registerSlice(SLICE, { initial: INITIAL });
+  ctx.store.registerSlice(SLICE, { initial: INITIAL, secret: true });
 
   let destroyed = false;
-  /** Bumped when the signed‑in user changes: an answer of an older generation never reaches the store. */
+  /** Bumped when the signed‑in user changes: an answer of an older generation is never used. */
   let generation = 0;
+  /**
+   * Abort handles of the module's requests in flight (`owned`: a `/v1/me/…` request, which belongs
+   * to the signed‑in user).
+   * @type {Set<{ controller: AbortController, owned: boolean }>}
+   */
+  const inflight = new Set();
+  /** Number of the request issued last (also taken to mark the moment an answer arrived). */
+  let issued = 0;
+  /**
+   * The order book of each collection, which decides whether an answer is still the newest word
+   * on a record (see `storeRecords`). It holds a handful of ids and lives as long as the session.
+   * @type {Record<Collection, Ledger>}
+   */
+  const ledgers = {
+    items: { listAt: 0, readAt: new Map(), changed: new Map() },
+    savedSearches: { listAt: 0, readAt: new Map(), changed: new Map() },
+    favorites: { listAt: 0, readAt: new Map(), changed: new Map() },
+  };
+  /**
+   * Issue number taken when an `unsubscribe` succeeded last: the token may have paused an alert of
+   * the signed‑in customer, so a list issued before it is no longer answered from the store.
+   */
+  let staleAt = 0;
 
   // ── session ──
 
@@ -956,63 +1046,152 @@ export function createAlertsModule(ctx) {
     );
   }
 
-  /** @param {number} gen @returns {boolean} whether an answer started at `gen` may still be stored */
-  function isCurrent(gen) {
-    return !destroyed && gen === generation;
-  }
-
-  /** Another user (or nobody) is signed in now: forget what belonged to the previous one. */
-  function onSessionChange() {
-    const next = sessionKey();
-    if (next === owner) return;
-    owner = next;
-    generation += 1;
-    try {
-      ctx.http.abort(TAG, 'session_changed');
-    } catch {
-      // nothing in flight to abort
-    }
-    commit((s) => (deepEqual(s, INITIAL) ? s : INITIAL), 'alerts/session');
-  }
-
-  let owner = sessionKey();
-  const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
-
   // ── plumbing ──
+
+  /** @param {string} reason @returns {AbortError} */
+  function aborted(reason) {
+    return new AbortError(
+      reason === 'destroyed'
+        ? 'The alerts module was destroyed'
+        : 'The signed-in user changed while the alerts request was running',
+      { reason }
+    );
+  }
 
   /** @throws {AbortError} once the module is destroyed */
   function alive() {
-    if (destroyed) {
-      throw new AbortError('The alerts module was destroyed', { reason: 'destroyed' });
+    if (destroyed) throw aborted('destroyed');
+  }
+
+  /**
+   * @param {number} gen  the generation a piece of work started in
+   * @throws {AbortError} when the module was destroyed or the signed‑in user changed since
+   */
+  function current(gen) {
+    alive();
+    if (gen !== generation) throw aborted('session_changed');
+  }
+
+  /** @returns {number} the next issue number */
+  function nextIssue() {
+    issued += 1;
+    return issued;
+  }
+
+  /**
+   * Stamp the request that is about to be sent.
+   * @returns {Stamp}
+   * @throws {AbortError} once the module is destroyed
+   */
+  function begin() {
+    alive();
+    return { gen: generation, seq: nextIssue() };
+  }
+
+  /**
+   * Abort the module's requests in flight (only those of the signed‑in user with `ownedOnly`),
+   * each with an `AbortError` carrying `reason`.
+   * @param {string} reason @param {boolean} ownedOnly
+   */
+  function abortRequests(reason, ownedOnly) {
+    for (const entry of Array.from(inflight)) {
+      if (ownedOnly && !entry.owned) continue;
+      inflight.delete(entry);
+      try {
+        entry.controller.abort(aborted(reason));
+      } catch {
+        // a listener of the signal failed: the request is aborted all the same
+      }
     }
   }
 
   /**
-   * Options of one request: the module tag, then the caller's `RequestOpts`.
+   * Send one request and hand its outcome back only while it still belongs. The request runs under
+   * an abort signal of the module (next to the caller's `opts.signal`), so `destroy()` — and, for
+   * an owned request, a change of the signed‑in user — stops it whatever tag it carries, even
+   * before it reaches the network (it would otherwise leave with the next user's credentials); an
+   * answer or failure that still arrives afterwards is replaced by an `AbortError`.
+   * @template T
+   * @param {boolean} owned  a `/v1/me/…` request (tied to the signed‑in user)
+   * @param {Stamp} at
+   * @param {(options: Record<string, unknown>) => Promise<T>} run
+   * @param {Record<string, unknown>} options
+   * @returns {Promise<T>}
+   * @throws {AbortError}
+   * @throws {ValidationError} when `options.signal` is not an abort signal
+   */
+  async function send(owned, at, run, options) {
+    const given = /** @type {any} */ (options.signal);
+    if (given !== undefined && given !== null && typeof given.aborted !== 'boolean') {
+      throw invalid('signal must be an AbortSignal', [
+        issue('signal', 'type', { expected: 'AbortSignal' }),
+      ]);
+    }
+    const entry = { controller: new AbortController(), owned };
+    const signal = combineSignals(given, entry.controller.signal);
+    inflight.add(entry);
+    const belongs = () => (owned ? current(at.gen) : alive());
+    try {
+      const res = await run({ ...options, signal });
+      belongs();
+      return res;
+    } catch (e) {
+      if (!(e instanceof AbortError)) belongs();
+      throw e;
+    } finally {
+      inflight.delete(entry);
+      // Settled: aborting the handle now only releases what the combined signal holds on the
+      // caller's (a long‑lived `opts.signal` would otherwise collect one listener per request).
+      entry.controller.abort();
+    }
+  }
+
+  /**
+   * Options of one `/v1/me/…` request: the module tag, then the caller's `RequestOpts`, then what
+   * the module fixes. Never cached, whatever the caller asks: the HTTP cache is backed by storage
+   * and keyed by URL, so the alerts of one customer would be answered to the next one. Always
+   * parsed as JSON: the module reads the record out of the answer. A request that carries an abort
+   * signal of the caller is not shared with identical reads in flight (unless the caller asks for
+   * it): `http` hands the outcome of a shared request to every caller, the abort included.
    * @param {RequestOpts|undefined} opts
    * @returns {Record<string, unknown>}
    */
   function requestOpts(opts) {
-    return { tag: TAG, ...(isPlainObject(opts) ? opts : {}) };
+    const given = isPlainObject(opts) ? opts : {};
+    const own = given.signal === undefined || given.signal === null ? {} : { dedupe: false };
+    return { tag: TAG, ...own, ...given, cache: false, responseType: 'json' };
   }
 
   /**
-   * Options of a guest request: its own tag (a session change does not abort it), then the
-   * caller's `RequestOpts`, then what the call fixes.
+   * Options of a guest request: its own tag, then the caller's `RequestOpts`, then what the call
+   * and the module fix. Never cached: a cache entry is keyed by the request body, which holds the
+   * e‑mail address or the token.
    * @param {RequestOpts|undefined} opts @param {Record<string, unknown>} [extra]
    * @returns {Record<string, unknown>}
    */
   function publicOpts(opts, extra) {
-    return { tag: PUBLIC_TAG, ...(isPlainObject(opts) ? opts : {}), ...(extra || {}) };
+    return {
+      tag: PUBLIC_TAG,
+      ...(isPlainObject(opts) ? opts : {}),
+      ...(extra || {}),
+      cache: false,
+      responseType: 'json',
+    };
   }
 
   /**
-   * The first date that may still depart somewhere on Earth: yesterday on the injected clock (the
-   * host can be a day ahead of the departure airport).
+   * The first date that may still depart somewhere on Earth: today in the last time zone (UTC−12),
+   * on the injected clock. A departure date is local to its airport, so the calendar of this device
+   * never decides: a traveler ahead of the origin's zone can still watch its "today", and a date
+   * that is over everywhere is refused whatever zone the device is in (as `search` does).
    * @returns {DateStr}
    */
   function earliestDate() {
-    return addDays(todayIn(undefined, ctx.now()), -1);
+    const clock = ctx.now();
+    let day = new Date((typeof clock === 'number' ? clock : NaN) - LAST_ZONE_LAG_MS);
+    // A clock that tells no time must not turn every alert into a `RangeError`.
+    if (Number.isNaN(day.getTime())) day = new Date(Date.now() - LAST_ZONE_LAG_MS);
+    return day.toISOString().slice(0, 10);
   }
 
   /** @param {AlertsChange} payload */
@@ -1031,36 +1210,210 @@ export function createAlertsModule(ctx) {
     }
   }
 
+  // ── store writes: no slow answer undoes a newer one ──
+
   /**
-   * Store an alert the backend answered and announce the change.
-   * @param {Readonly<PriceAlert>} alert @param {number} gen
-   * @param {AlertsChange['reason']} reason
+   * Write answered records to their collection. Answers do not arrive in the order their requests
+   * were issued, so each record is written only when the answer is the newest word on it:
+   * - a change (`'change'`: the answer of a create or patch) stands against every read that was on
+   *   its way when it arrived, and yields only to a change issued later or to a removal answered
+   *   before it;
+   * - a read (`'read'`: one record, `'list'`: the whole collection) yields to a change answered
+   *   after the read was issued and to a read issued later.
+   * A list replaces everything else — except what such a newer answer wrote — and, for the alerts,
+   * marks the slice loaded. A record the answer repeats unchanged keeps its stored object, and an
+   * answer that changes nothing writes nothing.
+   * @param {Collection} key
+   * @param {ReadonlyArray<Readonly<{ id: string }>>} answered
+   * @param {Stamp} at  stamp of the answered request
+   * @param {string} action
+   * @param {'change'|'read'|'list'} how
+   * @returns {ReadonlyArray<Readonly<{ id: string }>>} the answered records that were written
+   * @throws {AbortError} when the module was destroyed or the signed‑in user changed since `at`
    */
-  function putAlert(alert, gen, reason) {
-    if (!isCurrent(gen)) return;
-    commit((s) => ({ ...s, items: upsert(s.items, alert) }), `alerts/${reason}`);
-    emitChanged({ reason, id: alert.id, alert: clone(alert) });
+  function storeRecords(key, answered, at, action, how) {
+    current(at.gen);
+    const ledger = ledgers[key];
+    const whole = how === 'list';
+    // A list issued later already replaced the collection: this one has nothing to add.
+    if (whole && at.seq < ledger.listAt) return [];
+    /** @type {ReadonlyArray<Readonly<{ id: string }>>} */
+    const stored = slice()[key];
+    const byId = new Map(stored.map((r) => [r.id, r]));
+    /** Whether this answer is the newest word on record `id`. */
+    const applies = (/** @type {string} */ id) => {
+      const change = ledger.changed.get(id);
+      if (how === 'change') {
+        // After a removal only a change issued once the removal was known can bring it back.
+        return !change || at.seq > (change.gone ? change.until : change.seq);
+      }
+      if (change && at.seq < change.until) return false;
+      const readAt = ledger.readAt.get(id);
+      return at.seq > (readAt === undefined ? ledger.listAt : readAt);
+    };
+    const applied = answered.filter((r) => applies(r.id));
+    const fresh = new Set(applied.map((r) => r.id));
+    const settled = (/** @type {Readonly<{ id: string }>} */ r) => {
+      const held = byId.get(r.id);
+      return held && deepEqual(held, r) ? held : r;
+    };
+    /** @type {Readonly<{ id: string }>[]} */
+    let next;
+    if (whole) {
+      const listed = new Set(answered.map((r) => r.id));
+      next = [];
+      for (const r of answered) {
+        // Written since by a newer answer: that version stands. Removed since: it stays out.
+        const kept = fresh.has(r.id) ? settled(r) : byId.get(r.id);
+        if (kept) next.push(kept);
+      }
+      // Not in the list, but written by an answer the list could not know of (created meanwhile).
+      for (const r of stored) if (!listed.has(r.id) && !applies(r.id)) next.push(r);
+    } else {
+      next = stored.slice();
+      for (const r of applied) {
+        const i = next.findIndex((q) => q.id === r.id);
+        if (i >= 0) next[i] = settled(r);
+        else next.push(r);
+      }
+    }
+    if (how === 'change') {
+      const until = nextIssue();
+      for (const r of applied) {
+        ledger.changed.set(r.id, { seq: at.seq, until, gone: false });
+        ledger.readAt.delete(r.id);
+      }
+    } else {
+      // A read issued after a removal was answered shows the record again: it exists after all.
+      for (const r of applied) if (ledger.changed.get(r.id)?.gone) ledger.changed.delete(r.id);
+      if (whole) {
+        // The list speaks for every record as of `at.seq`: older read marks have done their job.
+        ledger.listAt = at.seq;
+        for (const [id, seq] of ledger.readAt) if (seq <= at.seq) ledger.readAt.delete(id);
+      } else {
+        for (const r of applied) ledger.readAt.set(r.id, at.seq);
+      }
+    }
+    const unchanged = next.length === stored.length && next.every((r, i) => r === stored[i]);
+    const loads = whole && key === 'items';
+    commit((s) => {
+      if (unchanged && (!loads || s.loaded)) return s;
+      return {
+        ...s,
+        ...(unchanged ? {} : { [key]: Object.freeze(next) }),
+        ...(loads ? { loaded: true } : {}),
+      };
+    }, action);
+    return applied;
   }
 
   /**
-   * Drop an alert from the store and announce it (nothing happens when the store does not hold it).
-   * @param {string} id @param {number} gen
+   * A record is gone on the backend (deleted, or a request for it answered "not found"): drop it
+   * from its collection and keep the answer of every request issued so far — a list on its way, an
+   * older patch — from bringing it back.
+   * @param {Collection} key @param {string} id @param {Stamp} at @param {string} action
+   * @returns {boolean} whether the store held it
+   * @throws {AbortError} when the module was destroyed or the signed‑in user changed since `at`
    */
-  function dropAlert(id, gen) {
-    if (!isCurrent(gen) || !slice().items.some((a) => a.id === id)) return;
+  function forgetRecord(key, id, at, action) {
+    current(at.gen);
+    const ledger = ledgers[key];
+    const before = ledger.changed.get(id);
+    ledger.changed.set(id, {
+      seq: Math.max(at.seq, before ? before.seq : 0),
+      until: nextIssue(),
+      gone: true,
+    });
+    ledger.readAt.delete(id);
+    /** @type {ReadonlyArray<Readonly<{ id: string }>>} */
+    const stored = slice()[key];
+    if (!stored.some((r) => r.id === id)) return false;
     commit(
-      (s) => ({ ...s, items: Object.freeze(s.items.filter((a) => a.id !== id)) }),
-      'alerts/removed'
+      (s) => ({
+        ...s,
+        [key]: Object.freeze(
+          /** @type {ReadonlyArray<Readonly<{ id: string }>>} */ (s[key]).filter((r) => r.id !== id)
+        ),
+      }),
+      action
     );
-    emitChanged({ reason: 'removed', id });
+    return true;
   }
+
+  /** Forget the order book of every collection (the records it speaks of are gone). */
+  function resetLedgers() {
+    for (const key of COLLECTIONS) {
+      const ledger = ledgers[/** @type {Collection} */ (key)];
+      ledger.listAt = 0;
+      ledger.readAt.clear();
+      ledger.changed.clear();
+    }
+    staleAt = 0;
+  }
+
+  /**
+   * Another user (or nobody) is signed in now: forget what belonged to the previous one and stop
+   * their requests. A sign‑out always counts, and so does a login whose user is unknown: it cannot
+   * be told from another user's.
+   * @param {{ type?: string }} [event]
+   */
+  function onSessionChange(event) {
+    const type = isPlainObject(event) ? event.type : undefined;
+    const next = sessionKey();
+    const replaced =
+      type === 'auth:logout' || next !== owner || (next === '' && type === 'auth:login');
+    if (!replaced) return;
+    owner = next;
+    generation += 1;
+    abortRequests('session_changed', true);
+    resetLedgers();
+    commit((s) => (deepEqual(s, INITIAL) ? s : INITIAL), 'alerts/session');
+  }
+
+  let owner = sessionKey();
+  const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
 
   // ── price alerts ──
 
   /**
+   * Store an alert a create or patch answered and announce the change. An answer that is not the
+   * newest word on the alert — a patch issued later was answered first, or the alert was removed
+   * meanwhile — is neither stored nor announced: what the store holds was announced already.
+   * @param {Readonly<PriceAlert>} alert @param {Stamp} at
+   * @param {AlertsChange['reason']} reason
+   */
+  function putAlert(alert, at, reason) {
+    const written = storeRecords('items', [alert], at, `alerts/${reason}`, 'change');
+    if (written.length > 0) emitChanged({ reason, id: alert.id, alert: clone(alert) });
+  }
+
+  /**
+   * Send a request about one alert. An alert the backend no longer knows is dropped from the store
+   * (and announced as removed when the store held it); the `NotFoundError` still rejects.
+   * @template T
+   * @param {string} id @param {Stamp} at
+   * @param {(options: Record<string, unknown>) => Promise<T>} run
+   * @param {RequestOpts|undefined} opts
+   * @returns {Promise<T>}
+   */
+  async function alertRequest(id, at, run, opts) {
+    try {
+      return await send(true, at, run, requestOpts(opts));
+    } catch (e) {
+      if (e instanceof NotFoundError && forgetRecord('items', id, at, 'alerts/removed')) {
+        emitChanged({ reason: 'removed', id });
+      }
+      throw e;
+    }
+  }
+
+  /**
    * Watch the price of a search (or of a route over a date range) for the signed‑in customer.
-   * `params` may be the current `SearchParams`; they are sent in canonical spelling. Effects: net
-   * `POST /v1/me/alerts` · state `alerts.items` · emit `alerts:changed` · telemetry `alert_create`.
+   * `params` may be the current `SearchParams`; they are sent in canonical spelling, the target
+   * price scaled to the decimals of its currency. The request is not idempotent: it is sent once,
+   * never retried by the module (pass `opts.idempotencyKey` to let `http` retry it safely).
+   * Effects: net `POST /v1/me/alerts` · state `alerts.items` · emit `alerts:changed` · telemetry
+   * `alert_create`.
    * @param {AlertInput} input
    * @param {RequestOpts} [opts]
    * @returns {Promise<PriceAlert>}
@@ -1083,10 +1436,15 @@ export function createAlertsModule(ctx) {
       body.frequency = checkFrequency(i.frequency, issues);
     }
     if (issues.length > 0) throw invalid('The price alert is invalid', issues);
-    const gen = generation;
-    const res = await ctx.http.post(ctx.endpoints.get('alerts.create'), body, requestOpts(opts));
+    const at = begin();
+    const res = await send(
+      true,
+      at,
+      (o) => ctx.http.post(ctx.endpoints.get('alerts.create'), body, o),
+      requestOpts(opts)
+    );
     const alert = asRecord(res.data, 'price alert', toAlert);
-    putAlert(alert, gen, 'created');
+    putAlert(alert, at, 'created');
     const first = watchKind(body.params) === 'route' ? body.params : body.params.slices[0];
     track('alert_create', {
       kind: watchKind(body.params),
@@ -1101,7 +1459,8 @@ export function createAlertsModule(ctx) {
 
   /**
    * E‑mail‑only alert for a visitor without an account; the backend e‑mails a verification link
-   * when `verifyRequired`. Nothing of it is kept client‑side. Effects: net `POST /v1/alerts/guest`.
+   * when `verifyRequired`. Nothing of it is kept client‑side (not in the store, not in the HTTP
+   * cache, not in telemetry). Effects: net `POST /v1/alerts/guest`.
    * @param {{ email: string, params: AlertParams, targetPrice?: Money, consent: true }} input
    * @param {RequestOpts} [opts]
    * @returns {Promise<{ id: string, verifyRequired: boolean }>}
@@ -1124,9 +1483,10 @@ export function createAlertsModule(ctx) {
     }
     if (i.consent !== true) issues.push(issue('consent', 'consent'));
     if (issues.length > 0) throw invalid('The guest price alert is invalid', issues);
-    const res = await ctx.http.post(
-      ctx.endpoints.get('alerts.createGuest'),
-      body,
+    const res = await send(
+      false,
+      begin(),
+      (o) => ctx.http.post(ctx.endpoints.get('alerts.createGuest'), body, o),
       publicOpts(opts)
     );
     const data = /** @type {any} */ (res.data);
@@ -1137,7 +1497,9 @@ export function createAlertsModule(ctx) {
 
   /**
    * Stop an alert through the token of its e‑mail link (works signed out; no credentials are
-   * sent). Effects: net `POST /v1/alerts/unsubscribe`.
+   * sent, the token is never cached). The token may have paused an alert of the signed‑in
+   * customer, so the next `list()` reads the backend again. Effects: net
+   * `POST /v1/alerts/unsubscribe`.
    * @param {string} token
    * @param {RequestOpts} [opts]
    * @returns {Promise<void>}
@@ -1150,16 +1512,20 @@ export function createAlertsModule(ctx) {
     if (value.length > MAX_TOKEN_LENGTH || /\s/.test(value)) {
       throw invalid('token is invalid', [issue('token', 'invalid')]);
     }
-    await ctx.http.post(
-      ctx.endpoints.get('alerts.unsubscribe'),
-      { token: value },
+    await send(
+      false,
+      begin(),
+      (o) => ctx.http.post(ctx.endpoints.get('alerts.unsubscribe'), { token: value }, o),
       publicOpts(opts, { auth: false })
     );
+    staleAt = nextIssue();
   }
 
   /**
-   * The price alerts of the signed‑in customer, from the store once listed (`fresh` refetches).
-   * Effects: net `GET /v1/me/alerts` (first call or `fresh`) · state `alerts.items`.
+   * The price alerts of the signed‑in customer, from the store once listed (`fresh` refetches, and
+   * so does the first call after an `unsubscribe`). Answers what the store holds afterwards: the
+   * list, plus an alert created while it was on its way. Effects: net `GET /v1/me/alerts` (first
+   * call or `fresh`) · state `alerts.items`.
    * @param {{ fresh?: boolean }} [options]
    * @param {RequestOpts} [opts]
    * @returns {Promise<PriceAlert[]>}
@@ -1168,14 +1534,18 @@ export function createAlertsModule(ctx) {
     alive();
     const o = optionalObject(options, 'options');
     const known = slice();
-    if (known.loaded && o.fresh !== true) return known.items.map((a) => clone(a));
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('alerts.list'), requestOpts(opts));
-    const items = asList(res.data, 'price alert', toAlert);
-    if (isCurrent(gen)) {
-      commit((s) => ({ ...s, items: Object.freeze(items.slice()), loaded: true }), 'alerts/list');
+    if (known.loaded && o.fresh !== true && ledgers.items.listAt > staleAt) {
+      return known.items.map((a) => clone(a));
     }
-    return items.map((a) => clone(a));
+    const at = begin();
+    const res = await send(
+      true,
+      at,
+      (ro) => ctx.http.get(ctx.endpoints.get('alerts.list'), ro),
+      requestOpts(opts)
+    );
+    storeRecords('items', asList(res.data, 'price alert', toAlert), at, 'alerts/list', 'list');
+    return slice().items.map((a) => clone(a));
   }
 
   /**
@@ -1189,15 +1559,15 @@ export function createAlertsModule(ctx) {
   async function get(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('alerts.get', { id: key }), requestOpts(opts));
+    const at = begin();
+    const res = await alertRequest(
+      key,
+      at,
+      (o) => ctx.http.get(ctx.endpoints.get('alerts.get', { id: key }), o),
+      opts
+    );
     const alert = asRecord(res.data, 'price alert', toAlert);
-    if (isCurrent(gen)) {
-      commit((s) => {
-        const held = s.items.find((a) => a.id === alert.id);
-        return held && deepEqual(held, alert) ? s : { ...s, items: upsert(s.items, alert) };
-      }, 'alerts/get');
-    }
+    storeRecords('items', [alert], at, 'alerts/get', 'read');
     return clone(alert);
   }
 
@@ -1209,17 +1579,22 @@ export function createAlertsModule(ctx) {
    * @returns {Promise<PriceAlert>}
    */
   async function patchAlert(endpoint, id, body, reason, opts) {
-    const gen = generation;
-    const res = await ctx.http.patch(ctx.endpoints.get(endpoint, { id }), body, requestOpts(opts));
+    const at = begin();
+    const res = await alertRequest(
+      id,
+      at,
+      (o) => ctx.http.patch(ctx.endpoints.get(endpoint, { id }), body, o),
+      opts
+    );
     const alert = asRecord(res.data, 'price alert', toAlert);
-    putAlert(alert, gen, reason);
+    putAlert(alert, at, reason);
     return clone(alert);
   }
 
   /**
    * Change an alert: what it watches, its target price (`null` clears it), channels, frequency or
-   * `active`. Fields the backend owns are dropped. Effects: net `PATCH /v1/me/alerts/{id}` · state
-   * `alerts.items` · emit `alerts:changed`.
+   * `active`. Only these five fields are sent; anything else in `patch` is dropped. Effects: net
+   * `PATCH /v1/me/alerts/{id}` · state `alerts.items` · emit `alerts:changed`.
    * @param {string} id
    * @param {AlertPatch} patch
    * @param {RequestOpts} [opts]
@@ -1229,8 +1604,12 @@ export function createAlertsModule(ctx) {
   async function update(id, patch, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const body = copyWithout(requireObject(patch, 'patch'), ALERT_SERVER_KEYS);
-    for (const field of Object.keys(body)) if (body[field] === undefined) delete body[field];
+    const given = requireObject(patch, 'patch');
+    /** @type {Record<string, any>} */
+    const body = {};
+    for (const field of PATCH_KEYS) {
+      if (hasOwn(given, field) && given[field] !== undefined) body[field] = given[field];
+    }
     if (Object.keys(body).length === 0) {
       throw invalid('patch has nothing to change', [issue('patch', 'required')]);
     }
@@ -1291,16 +1670,16 @@ export function createAlertsModule(ctx) {
   async function remove(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const gen = generation;
-    try {
-      await ctx.http.delete(ctx.endpoints.get('alerts.remove', { id: key }), requestOpts(opts));
-    } catch (e) {
-      if (e instanceof NotFoundError) dropAlert(key, gen);
-      throw e;
-    }
-    if (!isCurrent(gen)) return;
-    if (slice().items.some((a) => a.id === key)) dropAlert(key, gen);
-    else emitChanged({ reason: 'removed', id: key });
+    const at = begin();
+    await alertRequest(
+      key,
+      at,
+      (o) => ctx.http.delete(ctx.endpoints.get('alerts.remove', { id: key }), o),
+      opts
+    );
+    forgetRecord('items', key, at, 'alerts/removed');
+    // Announced whether or not the store held it: the alert is gone.
+    emitChanged({ reason: 'removed', id: key });
   }
 
   /**
@@ -1314,9 +1693,11 @@ export function createAlertsModule(ctx) {
   async function history(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const res = await ctx.http.get(
-      ctx.endpoints.get('alerts.history', { id: key }),
-      requestOpts(opts)
+    const res = await alertRequest(
+      key,
+      begin(),
+      (o) => ctx.http.get(ctx.endpoints.get('alerts.history', { id: key }), o),
+      opts
     );
     return asPricePoints(res.data);
   }
@@ -1374,6 +1755,33 @@ export function createAlertsModule(ctx) {
     return found ? clone(found) : null;
   }
 
+  // ── saved searches and favourites: shared plumbing ──
+
+  /**
+   * `DELETE` a saved search or a favourite and drop it from its collection — also when the backend
+   * no longer knows it (the `NotFoundError` still rejects).
+   * @param {Collection} key
+   * @param {'alerts.savedSearches.remove'|'alerts.favorites.remove'} endpoint
+   * @param {string} id @param {RequestOpts|undefined} opts
+   * @returns {Promise<void>}
+   */
+  async function removeRecord(key, endpoint, id, opts) {
+    const action = `alerts/${key}/remove`;
+    const at = begin();
+    try {
+      await send(
+        true,
+        at,
+        (o) => ctx.http.delete(ctx.endpoints.get(endpoint, { id }), o),
+        requestOpts(opts)
+      );
+    } catch (e) {
+      if (e instanceof NotFoundError) forgetRecord(key, id, at, action);
+      throw e;
+    }
+    forgetRecord(key, id, at, action);
+  }
+
   // ── saved searches ──
 
   /**
@@ -1403,41 +1811,34 @@ export function createAlertsModule(ctx) {
       } else if (o.name.trim() !== '') body.name = o.name.trim();
     }
     if (issues.length > 0) throw invalid('The saved search is invalid', issues);
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('alerts.savedSearches.save'),
-      body,
+    const at = begin();
+    const res = await send(
+      true,
+      at,
+      (ro) => ctx.http.post(ctx.endpoints.get('alerts.savedSearches.save'), body, ro),
       requestOpts(opts)
     );
     const saved = asRecord(res.data, 'saved search', toSavedSearch);
-    if (isCurrent(gen)) {
-      commit(
-        (s) => ({ ...s, savedSearches: upsert(s.savedSearches, saved) }),
-        'alerts/savedSearches/save'
-      );
-    }
+    storeRecords('savedSearches', [saved], at, 'alerts/savedSearches/save', 'change');
     return clone(saved);
   }
 
   /**
    * Fetch the saved searches and store them.
    * @param {RequestOpts|undefined} opts
-   * @returns {Promise<Readonly<SavedSearch>[]>}
+   * @returns {Promise<ReadonlyArray<Readonly<SavedSearch>>>} what the store holds afterwards
    */
   async function fetchSavedSearches(opts) {
-    const gen = generation;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('alerts.savedSearches.list'),
+    const at = begin();
+    const res = await send(
+      true,
+      at,
+      (o) => ctx.http.get(ctx.endpoints.get('alerts.savedSearches.list'), o),
       requestOpts(opts)
     );
     const rows = asList(res.data, 'saved search', toSavedSearch);
-    if (isCurrent(gen)) {
-      commit(
-        (s) => ({ ...s, savedSearches: Object.freeze(rows.slice()) }),
-        'alerts/savedSearches/list'
-      );
-    }
-    return rows;
+    storeRecords('savedSearches', rows, at, 'alerts/savedSearches/list', 'list');
+    return slice().savedSearches;
   }
 
   /**
@@ -1453,7 +1854,8 @@ export function createAlertsModule(ctx) {
   }
 
   /**
-   * Delete a saved search. Effects: net `DELETE /v1/me/saved-searches/{id}` · state
+   * Delete a saved search. One the backend no longer knows is dropped from the store as well, and
+   * the `NotFoundError` still rejects. Effects: net `DELETE /v1/me/saved-searches/{id}` · state
    * `alerts.savedSearches`.
    * @param {string} id
    * @param {RequestOpts} [opts]
@@ -1462,17 +1864,7 @@ export function createAlertsModule(ctx) {
    */
   async function removeSavedSearch(id, opts = {}) {
     alive();
-    const key = requireId(id, 'id');
-    const gen = generation;
-    await ctx.http.delete(
-      ctx.endpoints.get('alerts.savedSearches.remove', { id: key }),
-      requestOpts(opts)
-    );
-    if (!isCurrent(gen)) return;
-    commit((s) => {
-      if (!s.savedSearches.some((r) => r.id === key)) return s;
-      return { ...s, savedSearches: Object.freeze(s.savedSearches.filter((r) => r.id !== key)) };
-    }, 'alerts/savedSearches/remove');
+    return removeRecord('savedSearches', 'alerts.savedSearches.remove', requireId(id, 'id'), opts);
   }
 
   /**
@@ -1486,6 +1878,7 @@ export function createAlertsModule(ctx) {
    * @throws {ValidationError} when `id` is empty
    * @throws {NotFoundError} when no saved search has that id
    * @throws {UnsupportedError} when the client has no `search` module
+   * @throws {AbortError} when the signed‑in user changed while the list was fetched
    */
   async function runSavedSearch(id, opts = {}) {
     alive();
@@ -1496,12 +1889,14 @@ export function createAlertsModule(ctx) {
         feature: 'search.create',
       });
     }
+    const gen = generation;
     let saved = slice().savedSearches.find((r) => r.id === key);
     if (!saved) saved = (await fetchSavedSearches(opts)).find((r) => r.id === key);
     if (!saved) {
       throw new NotFoundError(`Saved search ${key} was not found`, { details: { id: key } });
     }
-    alive();
+    // The search of a previous customer is never run in the session of the next one.
+    current(gen);
     return search.create(clone(saved.params), {}, isPlainObject(opts) ? opts : {});
   }
 
@@ -1534,9 +1929,10 @@ export function createAlertsModule(ctx) {
 
   /**
    * Favourite an offer (by id) or a route (`{ route: { origin, destination } }` or
-   * `{ route: 'DEL-BOM' }`). An offer expires, its route is kept. Effects: net
+   * `{ route: 'DEL-BOM' }`). An offer expires, its route is kept: `{ offerId, route }` names it,
+   * else the route is taken from the offer when the `search` slice still holds it. Effects: net
    * `POST /v1/me/favorites` · state `alerts.favorites`.
-   * @param {string | { route: Route|string } | { offerId: string }} target
+   * @param {string | { route: Route|string } | { offerId: string, route?: Route|string }} target
    * @param {RequestOpts} [opts]
    * @returns {Promise<Favorite>}
    * @throws {ValidationError} before any request: neither an offer id nor a route
@@ -1549,30 +1945,34 @@ export function createAlertsModule(ctx) {
     const body = {};
     /** @type {Record<string, any>|null} */
     const named = isPlainObject(target) ? target : null;
-    if (named && hasOwn(named, 'route')) {
+    const offerGiven = named ? named.offerId : target;
+    const hasOffer = offerGiven !== undefined && offerGiven !== null;
+    const hasRouteKey = named !== null && hasOwn(named, 'route');
+    const hasRoute = named !== null && named.route !== undefined && named.route !== null;
+    if (named !== null && (hasRoute || (hasRouteKey && !hasOffer))) {
       body.route = checkRoute(named.route, 'route', issues);
-    } else {
-      const offerId = idOf(named ? named.offerId : target);
+    }
+    if (hasOffer || !hasRouteKey) {
+      const offerId = idOf(offerGiven);
       if (!offerId) issues.push(issue(named ? 'offerId' : 'target', 'required'));
       else if (offerId.length > MAX_OFFER_ID_LENGTH) {
         issues.push(issue('offerId', 'maxLength', { max: MAX_OFFER_ID_LENGTH }));
       } else {
         body.offerId = offerId;
-        const route = routeOfKnownOffer(offerId);
+        const route = hasRoute ? undefined : routeOfKnownOffer(offerId);
         if (route) body.route = route;
       }
     }
     if (issues.length > 0) throw invalid('The favourite is invalid', issues);
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('alerts.favorites.add'),
-      body,
+    const at = begin();
+    const res = await send(
+      true,
+      at,
+      (o) => ctx.http.post(ctx.endpoints.get('alerts.favorites.add'), body, o),
       requestOpts(opts)
     );
     const favorite = asRecord(res.data, 'favourite', toFavorite);
-    if (isCurrent(gen)) {
-      commit((s) => ({ ...s, favorites: upsert(s.favorites, favorite) }), 'alerts/favorites/add');
-    }
+    storeRecords('favorites', [favorite], at, 'alerts/favorites/add', 'change');
     return clone(favorite);
   }
 
@@ -1584,17 +1984,22 @@ export function createAlertsModule(ctx) {
    */
   async function listFavorites(opts = {}) {
     alive();
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('alerts.favorites.list'), requestOpts(opts));
+    const at = begin();
+    const res = await send(
+      true,
+      at,
+      (o) => ctx.http.get(ctx.endpoints.get('alerts.favorites.list'), o),
+      requestOpts(opts)
+    );
     const rows = asList(res.data, 'favourite', toFavorite);
-    if (isCurrent(gen)) {
-      commit((s) => ({ ...s, favorites: Object.freeze(rows.slice()) }), 'alerts/favorites/list');
-    }
-    return rows.map((r) => clone(r));
+    storeRecords('favorites', rows, at, 'alerts/favorites/list', 'list');
+    return slice().favorites.map((r) => clone(r));
   }
 
   /**
-   * Delete a favourite. Effects: net `DELETE /v1/me/favorites/{id}` · state `alerts.favorites`.
+   * Delete a favourite. One the backend no longer knows is dropped from the store as well, and the
+   * `NotFoundError` still rejects. Effects: net `DELETE /v1/me/favorites/{id}` · state
+   * `alerts.favorites`.
    * @param {string} id
    * @param {RequestOpts} [opts]
    * @returns {Promise<void>}
@@ -1602,38 +2007,45 @@ export function createAlertsModule(ctx) {
    */
   async function removeFavorite(id, opts = {}) {
     alive();
-    const key = requireId(id, 'id');
-    const gen = generation;
-    await ctx.http.delete(
-      ctx.endpoints.get('alerts.favorites.remove', { id: key }),
-      requestOpts(opts)
-    );
-    if (!isCurrent(gen)) return;
-    commit((s) => {
-      if (!s.favorites.some((r) => r.id === key)) return s;
-      return { ...s, favorites: Object.freeze(s.favorites.filter((r) => r.id !== key)) };
-    }, 'alerts/favorites/remove');
+    return removeRecord('favorites', 'alerts.favorites.remove', requireId(id, 'id'), opts);
   }
 
   // ── lifecycle ──
 
   /**
-   * Stop the module: drop the session listener, abort its requests in flight; later calls reject
-   * with `AbortError` (`forSearch` keeps answering from the store) and no late answer reaches the
-   * store. Effects: none besides the aborts.
+   * Stop the module: drop the session listener and abort its requests in flight, whatever tag they
+   * carry. Later calls reject with `AbortError` — before any access check, so nothing is emitted
+   * and no guest session is opened (`forSearch` keeps answering from the store) — and no late
+   * answer reaches the store, the event bus or telemetry. Effects: none besides the aborts.
    */
   function destroy() {
     if (destroyed) return;
     destroyed = true;
     generation += 1;
     offSession();
-    for (const tag of [TAG, PUBLIC_TAG]) {
-      try {
-        ctx.http.abort(tag, 'destroyed');
-      } catch {
-        // the client may be gone already
-      }
+    abortRequests('destroyed', false);
+    resetLedgers();
+  }
+
+  /**
+   * A network function that does nothing at all once the module is destroyed: it rejects with
+   * `AbortError` before the access guard runs, so a late call emits no `auth:required` and opens
+   * no guest session.
+   * @template {(...args: any[]) => Promise<any>} F
+   * @param {F} fn
+   * @returns {F}
+   */
+  function sealed(fn) {
+    /** @this {unknown} @param {...any} args */
+    function whileAlive(...args) {
+      return destroyed ? Promise.reject(aborted('destroyed')) : fn.apply(this, args);
     }
+    try {
+      Object.defineProperty(whileAlive, 'name', { value: fn.name, configurable: true });
+    } catch {
+      // the name is cosmetic
+    }
+    return /** @type {F} */ (/** @type {unknown} */ (whileAlive));
   }
 
   // ── access ──
@@ -1680,12 +2092,31 @@ export function createAlertsModule(ctx) {
       run: runSavedSearch,
     },
     favorites: { add: addFavorite, list: listFavorites, remove: removeFavorite },
-    destroy,
   });
 
   return {
-    ...gated,
-    unsubscribe: open('alerts.unsubscribe', unsubscribe),
+    create: sealed(gated.create),
+    createGuest: sealed(gated.createGuest),
+    unsubscribe: sealed(open('alerts.unsubscribe', unsubscribe)),
+    list: sealed(gated.list),
+    get: sealed(gated.get),
+    update: sealed(gated.update),
+    pause: sealed(gated.pause),
+    resume: sealed(gated.resume),
+    remove: sealed(gated.remove),
+    history: sealed(gated.history),
     forSearch: open('alerts.forSearch', forSearch),
+    savedSearches: {
+      save: sealed(gated.savedSearches.save),
+      list: sealed(gated.savedSearches.list),
+      remove: sealed(gated.savedSearches.remove),
+      run: sealed(gated.savedSearches.run),
+    },
+    favorites: {
+      add: sealed(gated.favorites.add),
+      list: sealed(gated.favorites.list),
+      remove: sealed(gated.favorites.remove),
+    },
+    destroy,
   };
 }

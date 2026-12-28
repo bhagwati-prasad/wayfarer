@@ -578,6 +578,41 @@ describe('guest alerts', () => {
     });
   });
 
+  it('keeps the link of an own alert working: it pauses again after a resume', async () => {
+    let clock = NOW;
+    db = createMockDb({ now: () => clock });
+    server.use(...createHandlers({ db, now: () => clock }));
+    const unsubscribe = () =>
+      call('POST', '/v1/alerts/unsubscribe', { auth: false, body: { token: 'unsub_alr_1' } });
+    expect((await unsubscribe()).status).toBe(204);
+    expect(db.collection('alerts').get('alr_1').active).toBe(false);
+    // followed again while paused: nothing changes, not even the timestamp
+    clock = NOW + MINUTE_MS;
+    expect((await unsubscribe()).status).toBe(204);
+    expect(db.collection('alerts').get('alr_1').updatedAt).toBe('2026-12-14T10:00:00Z');
+    // resumed by the customer, then the old e-mail link is followed once more
+    await call('PATCH', '/v1/me/alerts/alr_1', { body: { active: true } });
+    expect(db.collection('alerts').get('alr_1').active).toBe(true);
+    clock = NOW + 2 * MINUTE_MS;
+    expect((await unsubscribe()).status).toBe(204);
+    expect(db.collection('alerts').get('alr_1')).toMatchObject({
+      active: false,
+      updatedAt: '2026-12-14T10:02:00Z',
+    });
+    // once the alert is deleted, its spent link still answers 204; a link never seen answers 404
+    await call('DELETE', '/v1/me/alerts/alr_1');
+    expect((await unsubscribe()).status).toBe(204);
+    expectProblem(
+      await call('POST', '/v1/alerts/unsubscribe', {
+        auth: false,
+        body: { token: 'unsub_alr_1x' },
+      }),
+      404,
+      'NOT_FOUND'
+    );
+    expect(db.collection('alerts.meta').get('spentTokens')).toEqual(['unsub_alr_1']);
+  });
+
   it('answers 404 for an unknown token and 422 without one', async () => {
     expectProblem(
       await call('POST', '/v1/alerts/unsubscribe', { auth: false, body: { token: 'unsub_nope' } }),
@@ -1121,6 +1156,22 @@ describe('options', () => {
     // a reset db is seeded again on the next request
     shared.reset();
     expect(await ids('https://b.example.test')).toEqual(['alr_1', 'alr_2', 'alr_3']);
+  });
+
+  it('keeps its request id sequence in the db: shared with it and reset with it', async () => {
+    const shared = createMockDb({ now: () => NOW });
+    server.use(...createHandlers({ db: shared, baseUrl: 'https://a.example.test' }));
+    server.use(...createHandlers({ db: shared, baseUrl: 'https://b.example.test' }));
+    const requestId = async (base) => {
+      const res = await call('GET', '/v1/me/alerts/alr_404', { base });
+      expectProblem(res, 404, 'NOT_FOUND');
+      return res.json.requestId;
+    };
+    expect(await requestId('https://a.example.test')).toBe('req_mock_1');
+    expect(await requestId('https://b.example.test')).toBe('req_mock_2');
+    expect(await requestId('https://a.example.test')).toBe('req_mock_3');
+    shared.reset();
+    expect(await requestId('https://b.example.test')).toBe('req_mock_1');
   });
 
   it('ignores malformed options', async () => {

@@ -1,7 +1,9 @@
 // Tests for src/modules/alerts.js: every documented function of `client.alerts` against the MSW
 // handlers of src/mock/handlers/alerts.js — happy paths, local validation, problem documents mapped
 // to SdkError subclasses, events, slice transitions, the forSearch lookup, saved searches handed to
-// a stubbed search module, favourites, access gating, session changes and destroy().
+// a stubbed search module, favourites, access gating, session changes and destroy() — and the
+// risks of a module that mirrors per-user data: answers arriving out of order, requests that
+// outlive their session or the module, the HTTP cache, amounts and dates.
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { http, HttpResponse, delay, getResponse } from 'msw';
 import { server } from '../setup.js';
@@ -151,6 +153,43 @@ function spy(method, path, data, status = 200) {
   return seen;
 }
 
+/** A `503` problem document without `Retry-After` (so a retry waits for the backoff only). */
+function unavailable() {
+  return HttpResponse.json(
+    {
+      type: 'https://api.ota.com/problems/server-unavailable',
+      title: 'Service unavailable',
+      status: 503,
+      detail: 'Down for a moment',
+      code: 'SERVER_UNAVAILABLE',
+    },
+    { status: 503, headers: { 'Content-Type': 'application/problem+json' } }
+  );
+}
+
+/** The records of a db collection as they are now (what a list read at this moment answers). */
+const snapshot = (t, name) => JSON.parse(JSON.stringify([...t.db.collection(name).values()]));
+
+/** Put the mock backend of `t` back in front of the handlers a test installed. */
+function restoreBackend(t) {
+  server.resetHandlers();
+  server.use(...createHandlers({ db: t.db, now: () => NOW }));
+}
+
+/** Run `fn` with the device clock in the IANA zone `zone` (Node re-reads `TZ` when it is set). */
+async function inZone(zone, fn) {
+  const previous = process.env.TZ;
+  process.env.TZ = zone;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+}
+
+const tracked = (t, event) => t.emitted('telemetry:track').filter((e) => e.payload.event === event);
+const EMPTY = Object.freeze({ items: [], savedSearches: [], favorites: [], loaded: false });
 const paths = (error) => error.issues.map((i) => `${i.path}:${i.code}`);
 const ids = (rows) => rows.map((r) => r.id);
 const changes = (t) =>
@@ -198,6 +237,9 @@ describe('createAlertsModule', () => {
     ]);
     await delay(250);
     expect(t.storage.keys().filter((k) => k.includes('alerts'))).toEqual([]);
+    // per-user data: the slice is left out of store snapshots as well
+    expect(t.state().loaded).toBe(true);
+    expect(Object.keys(t.store.snapshot().slices)).not.toContain('alerts');
   });
 });
 
@@ -356,7 +398,7 @@ describe('alerts.create', () => {
           cabin: 'economy',
           directOnly: true,
         },
-        targetPrice: { amount: '6000', currency: 'INR' },
+        targetPrice: { amount: '6000.00', currency: 'INR' },
         channels: ['email', 'push'],
         frequency: 'daily',
       },
@@ -534,6 +576,123 @@ describe('alerts.create', () => {
     expect(t.emitted('alerts:changed')).toEqual([]);
   });
 
+  it('sends the target price scaled to its currency, never a float artefact', async () => {
+    const t = setup();
+    const seen = spy('post', '/v1/me/alerts', { id: 'alr_9', params: ONE_WAY });
+    const target = (amount, currency) =>
+      t.alerts.create({ params: ONE_WAY, targetPrice: { amount, currency } });
+    await target(0.1 + 0.2, 'usd');
+    await target('4500.5', 'JPY');
+    await target(' 6000 ', 'INR');
+    await target('123456789012345678901234567890.129', 'INR');
+    expect(seen.map((r) => r.body.targetPrice)).toEqual([
+      { amount: '0.30', currency: 'USD' },
+      { amount: '4501', currency: 'JPY' },
+      { amount: '6000.00', currency: 'INR' },
+      { amount: '123456789012345678901234567890.13', currency: 'INR' },
+    ]);
+    for (const [amount, code] of [
+      [NaN, 'invalid'],
+      [Infinity, 'invalid'],
+      [-5, 'invalid'],
+      [1e21, 'invalid'],
+      ['1e3', 'invalid'],
+      ['5,000', 'invalid'],
+      [{}, 'invalid'],
+      [0, 'min'],
+      // less than one paisa is no price to wait for
+      ['0.004', 'min'],
+      ['', 'required'],
+      [undefined, 'required'],
+    ]) {
+      const error = await rejection(() => target(amount, 'INR'));
+      expect(error).toBeInstanceOf(ValidationError);
+      expect(paths(error), String(amount)).toEqual([`targetPrice.amount:${code}`]);
+    }
+    expect(seen).toHaveLength(4);
+    // the caller's object is left as it was
+    const input = Object.freeze({
+      params: ONE_WAY,
+      targetPrice: Object.freeze({ amount: 4200, currency: 'inr' }),
+      channels: Object.freeze(['SMS']),
+    });
+    await t.alerts.create(input);
+    expect(input.targetPrice).toEqual({ amount: 4200, currency: 'inr' });
+    expect(seen[4].body).toMatchObject({
+      targetPrice: { amount: '4200.00', currency: 'INR' },
+      channels: ['sms'],
+    });
+  });
+
+  it('judges a departure date by the last time zone on Earth, not by this device', async () => {
+    const yesterday = { slices: [{ origin: 'HNL', destination: 'LAX', date: '2026-12-13' }] };
+    // 11:59 UTC on the 14th: still the 13th in UTC−12
+    const early = setup({ now: Date.parse('2026-12-14T11:59:00Z') });
+    await expect(early.alerts.create({ params: yesterday })).resolves.toMatchObject({
+      id: 'alr_4',
+    });
+    // one minute later the 13th is over everywhere: refused, wherever the device is
+    const late = setup({ now: Date.parse('2026-12-14T12:00:00Z') });
+    const over = await rejection(() => late.alerts.create({ params: yesterday }));
+    expect(over.issues).toEqual([
+      {
+        path: 'params.slices[0].date',
+        code: 'future',
+        message: 'validation.future',
+        params: { min: '2026-12-14' },
+      },
+    ]);
+    const range = { ...ROUTE, dateRange: { from: '2026-12-01', to: '2026-12-13' } };
+    expect(paths(await rejection(() => late.alerts.create({ params: range })))).toEqual([
+      'params.dateRange.to:future',
+    ]);
+    expect(paths(await rejection(() => late.alerts.savedSearches.save(yesterday)))).toEqual([
+      'params.slices[0].date:future',
+    ]);
+    expect(calls(late)).toEqual([]);
+
+    // a device far ahead of UTC (already the 15th there) can still watch the 13th of Honolulu …
+    await inZone('Pacific/Kiritimati', async () => {
+      const ahead = setup();
+      await expect(ahead.alerts.create({ params: yesterday })).resolves.toMatchObject({
+        id: 'alr_4',
+      });
+    });
+    // … and a device far behind it (the 14th has just begun there) cannot watch a day that is over
+    await inZone('Pacific/Pago_Pago', async () => {
+      const behind = setup({ now: Date.parse('2026-12-14T12:00:00Z') });
+      const error = await rejection(() => behind.alerts.create({ params: yesterday }));
+      expect(paths(error)).toEqual(['params.slices[0].date:future']);
+      expect(error.issues[0].params).toEqual({ min: '2026-12-14' });
+    });
+  });
+
+  it('is sent once: a failed create is not retried, a failed read is', async () => {
+    const t = setup({ config: { retries: 2 } });
+    let posts = 0;
+    let gets = 0;
+    server.use(
+      http.post(`${BASE}/v1/me/alerts`, () => {
+        posts += 1;
+        return unavailable();
+      }),
+      http.get(`${BASE}/v1/me/alerts`, () => {
+        gets += 1;
+        return gets === 1 ? unavailable() : undefined;
+      })
+    );
+    const failed = await rejection(() => t.alerts.create({ params: ONE_WAY }));
+    expect(failed).toBeInstanceOf(ApiError);
+    expect(failed.status).toBe(503);
+    expect(posts).toBe(1);
+    expect(t.emitted('http:retry')).toEqual([]);
+    expect(t.db.collection('alerts').size).toBe(3);
+    // the idempotent list is retried by http
+    expect(ids(await t.alerts.list())).toEqual(['alr_1', 'alr_2', 'alr_3']);
+    expect(gets).toBe(2);
+    expect(t.emitted('http:retry')).toHaveLength(1);
+  });
+
   it('maps problem documents to SdkError subclasses and leaves the state alone', async () => {
     const t = setup();
     const duplicate = await rejection(() => t.alerts.create({ params: DEL_BOM }));
@@ -700,6 +859,26 @@ describe('alerts.unsubscribe', () => {
     expect(t.emitted('alerts:changed')).toEqual([]);
   });
 
+  it('reads the alerts again afterwards: the token may have paused one of them', async () => {
+    const t = setup();
+    await t.alerts.list();
+    await t.alerts.list();
+    await t.alerts.unsubscribe('unsub_alr_1');
+    // unsubscribing writes nothing by itself
+    expect(t.state().items[0].active).toBe(true);
+    const list = await t.alerts.list();
+    expect(list[0]).toMatchObject({ id: 'alr_1', active: false });
+    expect(t.state().items[0].active).toBe(false);
+    // listed after the unsubscribe: the store answers again
+    await t.alerts.list();
+    expect(calls(t)).toEqual([
+      'GET /v1/me/alerts',
+      'POST /v1/alerts/unsubscribe',
+      'GET /v1/me/alerts',
+    ]);
+    expect(t.emitted('alerts:changed')).toEqual([]);
+  });
+
   it('rejects an empty or impossible token locally and an unknown one with NotFoundError', async () => {
     const t = setup({ authenticated: false });
     for (const [token, code] of [
@@ -786,6 +965,47 @@ describe('alerts.list', () => {
     expect(malformed).toBeInstanceOf(ApiError);
     expect(malformed.code).toBe('INVALID_RESPONSE');
     expect(ids(t.state().items)).toEqual(['7', 'alr_b']);
+  });
+
+  it('reads every price as Money, or leaves it out', async () => {
+    const t = setup();
+    spy('get', '/v1/me/alerts', [
+      {
+        id: 'a',
+        params: ROUTE,
+        targetPrice: null,
+        lastPrice: { amount: 5120.5, currency: 'inr' },
+        lowestPrice: 'cheap',
+      },
+      {
+        id: 'b',
+        params: ROUTE,
+        targetPrice: { amount: '-1.00', currency: 'INR' },
+        lastPrice: { amount: '5120.50' },
+        lowestPrice: { amount: '4,890.00', currency: 'INR' },
+      },
+      {
+        id: 'c',
+        params: ROUTE,
+        targetPrice: { amount: ' 4500.00 ', currency: 'INR' },
+        lastPrice: { amount: 1e21, currency: 'INR' },
+        lowestPrice: { amount: '4890.00', currency: 'RUPEES' },
+      },
+    ]);
+    const settings = { channels: [], frequency: 'instant', active: true };
+    expect(await t.alerts.list()).toEqual([
+      { id: 'a', params: ROUTE, lastPrice: { amount: '5120.5', currency: 'INR' }, ...settings },
+      { id: 'b', params: ROUTE, ...settings },
+      { id: 'c', params: ROUTE, targetPrice: { amount: '4500.00', currency: 'INR' }, ...settings },
+    ]);
+    spy('get', '/v1/me/favorites', [
+      { id: 'f1', type: 'route', price: { amount: 18450, currency: 'inr' } },
+      { id: 'f2', type: 'route', price: 18450 },
+    ]);
+    expect(await t.alerts.favorites.list()).toEqual([
+      { id: 'f1', type: 'route', price: { amount: '18450', currency: 'INR' } },
+      { id: 'f2', type: 'route' },
+    ]);
   });
 
   it('maps problem documents to SdkError subclasses and leaves the state alone', async () => {
@@ -886,7 +1106,11 @@ describe('alerts.update', () => {
       active: undefined,
     });
     expect(seen).toEqual([
-      { targetPrice: { amount: '4200', currency: 'INR' }, channels: ['sms'], frequency: 'weekly' },
+      {
+        targetPrice: { amount: '4200.00', currency: 'INR' },
+        channels: ['sms'],
+        frequency: 'weekly',
+      },
     ]);
     expect(updated).toMatchObject({
       id: 'alr_1',
@@ -910,6 +1134,29 @@ describe('alerts.update', () => {
     expect(seen[2]).toEqual({ params: ONE_WAY, active: false });
     expect(moved).toMatchObject({ params: ONE_WAY, active: false });
     expect(changes(t)).toEqual(['updated:alr_1', 'updated:alr_1', 'updated:alr_1']);
+  });
+
+  it('sends only the fields a patch may change', async () => {
+    const t = setup();
+    const seen = spy('patch', '/v1/me/alerts/alr_1', { id: 'alr_1', params: DEL_BOM });
+    // as a host would hand on a JSON payload: `__proto__` is an own key here, not the prototype
+    const patch = Object.freeze(
+      JSON.parse(
+        '{"frequency":"daily","userId":"u_victim","verified":true,"note":"not documented",' +
+          '"lastPrice":{"amount":"1.00","currency":"INR"},"__proto__":{"active":false}}'
+      )
+    );
+    await t.alerts.update('alr_1', patch);
+    expect(seen.map((r) => r.body)).toEqual([{ frequency: 'daily' }]);
+    // a field that is only inherited is not a field of the patch
+    const inherited = await rejection(() =>
+      t.alerts.update('alr_1', Object.create({ active: false }))
+    );
+    expect(paths(inherited)).toEqual(['patch:type']);
+    // nothing documented in it: nothing to send
+    const error = await rejection(() => t.alerts.update('alr_1', { userId: 'u_victim' }));
+    expect(paths(error)).toEqual(['patch:required']);
+    expect(seen).toHaveLength(1);
   });
 
   it('rejects an empty id or patch and invalid fields locally', async () => {
@@ -1034,6 +1281,173 @@ describe('alerts.remove', () => {
     expect(ids(t.state().items)).toEqual(['alr_1', 'alr_2']);
     const error = await rejection(() => t.alerts.remove(null));
     expect(paths(error)).toEqual(['id:required']);
+  });
+});
+
+describe('an alert the backend no longer knows', () => {
+  it('is dropped by whatever request finds it gone, and announced once', async () => {
+    const t = setup();
+    await t.alerts.list();
+    const gone = async (id, attempt) => {
+      t.db.collection('alerts').delete(id);
+      expect(await rejection(attempt), id).toBeInstanceOf(NotFoundError);
+    };
+    await gone('alr_1', () => t.alerts.get('alr_1'));
+    expect(ids(t.state().items)).toEqual(['alr_2', 'alr_3']);
+    expect(t.alerts.forSearch(DEL_BOM)).toBeNull();
+    await gone('alr_2', () => t.alerts.pause('alr_2'));
+    await gone('alr_3', () => t.alerts.history('alr_3'));
+    expect(t.state()).toMatchObject({ items: [], loaded: true });
+    expect(changes(t)).toEqual(['removed:alr_1', 'removed:alr_2', 'removed:alr_3']);
+    // an alert the store never held is not announced
+    for (const attempt of [
+      () => t.alerts.get('alr_404'),
+      () => t.alerts.update('alr_404', { active: false }),
+      () => t.alerts.resume('alr_404'),
+      () => t.alerts.history('alr_404'),
+    ]) {
+      expect(await rejection(attempt)).toBeInstanceOf(NotFoundError);
+    }
+    expect(changes(t)).toHaveLength(3);
+  });
+
+  it('holds for saved searches and favourites deleted elsewhere', async () => {
+    const t = setup();
+    await t.alerts.savedSearches.list();
+    await t.alerts.favorites.list();
+    t.db.collection('savedSearches').delete('ssr_1');
+    t.db.collection('favorites').delete('fav_1');
+    expect(await rejection(() => t.alerts.savedSearches.remove('ssr_1'))).toBeInstanceOf(
+      NotFoundError
+    );
+    expect(await rejection(() => t.alerts.favorites.remove('fav_1'))).toBeInstanceOf(NotFoundError);
+    expect(ids(t.state().savedSearches)).toEqual(['ssr_2']);
+    expect(ids(t.state().favorites)).toEqual(['fav_2']);
+    // any other failure leaves them where they are
+    const failed = await rejection(() =>
+      t.alerts.savedSearches.remove('ssr_2', { headers: { 'X-Mock-Scenario': 'server-error' } })
+    );
+    expect(failed.status).toBe(500);
+    expect(ids(t.state().savedSearches)).toEqual(['ssr_2']);
+  });
+});
+
+// ── answers out of order ─────────────────────────────────────────────────────────────────────────
+
+describe('answers that arrive out of order', () => {
+  it('keeps what a create, a patch and a delete answered against a list that was on its way', async () => {
+    const t = setup();
+    // the list is read now, and answered only after the three changes below
+    const release = gated('get', '/v1/me/alerts', snapshot(t, 'alerts'));
+    const listing = t.alerts.list();
+    await until(() => t.http.inflight('alerts') === 1);
+    const created = await t.alerts.create({ params: ONE_WAY });
+    await t.alerts.pause('alr_1');
+    await t.alerts.remove('alr_2');
+    release();
+    const listed = await listing;
+    expect(ids(t.state().items)).toEqual(['alr_1', 'alr_3', created.id]);
+    expect(t.state().items[0].active).toBe(false);
+    expect(t.state().loaded).toBe(true);
+    // the list answers what the store holds now, not the stale answer
+    expect(listed).toEqual(t.state().items);
+    expect(t.alerts.forSearch(ONE_WAY).id).toBe(created.id);
+    expect(changes(t)).toEqual([`created:${created.id}`, 'paused:alr_1', 'removed:alr_2']);
+
+    // a list issued afterwards is the newest word again
+    restoreBackend(t);
+    t.db.collection('alerts').delete(created.id);
+    expect(ids(await t.alerts.list({ fresh: true }))).toEqual(['alr_1', 'alr_3']);
+    expect(ids(t.state().items)).toEqual(['alr_1', 'alr_3']);
+  });
+
+  it('stores a create that is answered after a list issued later', async () => {
+    const t = setup();
+    const release = gated('post', '/v1/me/alerts', { id: 'alr_9', params: ONE_WAY });
+    const creating = t.alerts.create({ params: ONE_WAY });
+    await until(() => t.http.inflight('alerts') === 1);
+    // this list was read before the alert existed
+    expect(ids(await t.alerts.list())).toEqual(['alr_1', 'alr_2', 'alr_3']);
+    release();
+    await expect(creating).resolves.toMatchObject({ id: 'alr_9' });
+    expect(ids(t.state().items)).toEqual(['alr_1', 'alr_2', 'alr_3', 'alr_9']);
+    expect(t.state().loaded).toBe(true);
+    expect(t.alerts.forSearch(ONE_WAY).id).toBe('alr_9');
+    expect(changes(t)).toEqual(['created:alr_9']);
+  });
+
+  it('lets the patch issued last win, whichever is answered last', async () => {
+    const t = setup();
+    await t.alerts.list();
+    const stored = t.state().items[0];
+    let patches = 0;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.patch(`${BASE}/v1/me/alerts/alr_1`, async ({ request }) => {
+        patches += 1;
+        const body = await request.json();
+        if (patches === 1) await gate;
+        return HttpResponse.json({ data: { ...stored, ...body } });
+      })
+    );
+    const first = t.alerts.update('alr_1', { frequency: 'daily' });
+    await until(() => patches === 1);
+    await t.alerts.update('alr_1', { frequency: 'weekly' });
+    release();
+    // the caller of the first patch gets its answer; the store keeps the second one
+    await expect(first).resolves.toMatchObject({ id: 'alr_1', frequency: 'daily' });
+    expect(t.state().items[0].frequency).toBe('weekly');
+    expect(t.emitted('alerts:changed').map((e) => e.payload.alert.frequency)).toEqual(['weekly']);
+  });
+
+  it('ignores a read that a patch overtook, and a patch that a delete overtook', async () => {
+    const t = setup();
+    await t.alerts.list();
+    const [first, second] = t.state().items;
+    const releaseRead = gated('get', '/v1/me/alerts/alr_1', { ...first });
+    const reading = t.alerts.get('alr_1');
+    await until(() => t.http.inflight('alerts') === 1);
+    await t.alerts.pause('alr_1');
+    releaseRead();
+    await expect(reading).resolves.toMatchObject({ id: 'alr_1', active: true });
+    expect(t.state().items[0].active).toBe(false);
+
+    const releasePatch = gated('patch', '/v1/me/alerts/alr_2', { ...second, frequency: 'weekly' });
+    const patching = t.alerts.update('alr_2', { frequency: 'weekly' });
+    await until(() => t.http.inflight('alerts') === 1);
+    await t.alerts.remove('alr_2');
+    releasePatch();
+    await expect(patching).resolves.toMatchObject({ id: 'alr_2', frequency: 'weekly' });
+    // the alert is gone: its late answer neither brings it back nor announces it
+    expect(ids(t.state().items)).toEqual(['alr_1', 'alr_3']);
+    expect(changes(t)).toEqual(['paused:alr_1', 'removed:alr_2']);
+    // a read issued after the changes is the newest word again
+    restoreBackend(t);
+    await t.alerts.resume('alr_1');
+    expect((await t.alerts.get('alr_1')).active).toBe(true);
+    expect(t.state().items[0].active).toBe(true);
+  });
+
+  it('keeps saved searches and favourites in step the same way', async () => {
+    const t = setup();
+    const releaseSaved = gated('get', '/v1/me/saved-searches', snapshot(t, 'savedSearches'));
+    const releaseFavorites = gated('get', '/v1/me/favorites', snapshot(t, 'favorites'));
+    const saved = t.alerts.savedSearches.list();
+    const favorites = t.alerts.favorites.list();
+    await until(() => t.http.inflight('alerts') === 2);
+    const kept = await t.alerts.savedSearches.save(ONE_WAY);
+    await t.alerts.savedSearches.remove('ssr_1');
+    const added = await t.alerts.favorites.add({ route: 'BLR-CCU' });
+    await t.alerts.favorites.remove('fav_1');
+    releaseSaved();
+    releaseFavorites();
+    expect(ids(await saved)).toEqual(['ssr_2', kept.id]);
+    expect(ids(await favorites)).toEqual(['fav_2', added.id]);
+    expect(ids(t.state().savedSearches)).toEqual(['ssr_2', kept.id]);
+    expect(ids(t.state().favorites)).toEqual(['fav_2', added.id]);
   });
 });
 
@@ -1517,6 +1931,40 @@ describe('alerts.favorites', () => {
     expect(t.state().favorites.map((f) => f.type)).toEqual(['offer', 'offer', 'offer']);
   });
 
+  it('names the route of an offer when both are given and ignores an absent one', async () => {
+    const t = setup({
+      backend: { offers: { off_known: { route: { origin: 'DEL', destination: 'DXB' } } } },
+    });
+    const seen = [];
+    server.use(
+      http.post(`${BASE}/v1/me/favorites`, async ({ request }) => {
+        seen.push(await request.clone().json());
+        return undefined;
+      })
+    );
+    const both = await t.alerts.favorites.add({ offerId: 'off_x', route: 'maa-sin' });
+    expect(both).toMatchObject({
+      type: 'offer',
+      offerId: 'off_x',
+      route: { origin: 'MAA', destination: 'SIN' },
+    });
+    const known = await t.alerts.favorites.add({ offerId: 'off_known', route: undefined });
+    expect(known).toMatchObject({ type: 'offer', route: { origin: 'DEL', destination: 'DXB' } });
+    expect(seen).toEqual([
+      { offerId: 'off_x', route: { origin: 'MAA', destination: 'SIN' } },
+      { offerId: 'off_known' },
+    ]);
+    const invalid = async (target) => {
+      const error = await rejection(() => t.alerts.favorites.add(target));
+      expect(error).toBeInstanceOf(ValidationError);
+      return paths(error);
+    };
+    expect(await invalid({ offerId: 'off_x', route: 'nowhere' })).toEqual(['route:invalid']);
+    expect(await invalid({ offerId: '', route: 'DEL-BOM' })).toEqual(['offerId:required']);
+    expect(await invalid({ offerId: null, route: null })).toEqual(['route:required']);
+    expect(seen).toHaveLength(2);
+  });
+
   it('validates before any request and maps backend failures', async () => {
     const t = setup();
     const invalid = async (fn) => {
@@ -1564,6 +2012,96 @@ describe('alerts.favorites', () => {
     spy('get', '/v1/me/favorites', { favorites: [] });
     expect((await rejection(() => favorites.list())).code).toBe('INVALID_RESPONSE');
     expect(ids(t.state().favorites)).toEqual(['f1', 'f2']);
+  });
+});
+
+// ── request options ──────────────────────────────────────────────────────────────────────────────
+
+describe('request options', () => {
+  it('never lets a request be cached: nothing of one customer is answered to the next', async () => {
+    const t = setup();
+    const cached = { cache: { ttlMs: 60_000 } };
+    expect(await t.alerts.list({}, cached)).toHaveLength(3);
+    await t.alerts.get('alr_1', cached);
+    await t.alerts.history('alr_1', cached);
+    await t.alerts.savedSearches.list(cached);
+    await t.alerts.favorites.list(cached);
+    await t.alerts.createGuest(
+      { email: 'visitor@example.com', params: ONE_WAY, consent: true },
+      cached
+    );
+    await t.alerts.unsubscribe('unsub_demo', cached);
+    // the HTTP cache is backed by storage and keyed by URL and body: nothing went there
+    expect(t.storage.keys().filter((k) => k.startsWith('cache:'))).toEqual([]);
+    const stored = JSON.stringify(t.storage.keys().map((k) => [k, t.storage.get(k)]));
+    expect(stored).not.toContain('visitor@example.com');
+    expect(stored).not.toContain('unsub_demo');
+    expect(stored).not.toContain('alr_1');
+    expect(t.emitted('http:request').filter((e) => e.payload.fromCache)).toEqual([]);
+
+    // the next customer on this device reads the backend, not the answers of the previous one
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    spy('get', '/v1/me/alerts', []);
+    expect(await t.alerts.list({}, cached)).toEqual([]);
+    expect(t.state()).toMatchObject({ items: [], loaded: true });
+  });
+
+  it('always reads JSON and forwards the other RequestOpts', async () => {
+    const t = setup();
+    const seen = [];
+    server.use(
+      http.post(`${BASE}/v1/me/alerts`, ({ request }) => {
+        seen.push(request.headers.get('x-trace'));
+        return undefined;
+      })
+    );
+    const created = await t.alerts.create(
+      { params: ONE_WAY },
+      { responseType: 'text', tag: 'mine', headers: { 'X-Trace': 't1' } }
+    );
+    expect(created).toMatchObject({ id: 'alr_4', active: true });
+    expect(t.state().items).toEqual([created]);
+    expect(seen).toEqual(['t1']);
+    expect(t.emitted('http:request').map((e) => e.payload.tag)).toEqual(['mine']);
+    // an abort signal of the caller is honoured, anything else refused before the request
+    const controller = new AbortController();
+    controller.abort();
+    expect(await rejection(() => t.alerts.list({}, { signal: controller.signal }))).toBeInstanceOf(
+      AbortError
+    );
+    const error = await rejection(() => t.alerts.list({}, { signal: 'soon' }));
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(paths(error)).toEqual(['signal:type']);
+    expect(calls(t)).toEqual(['POST /v1/me/alerts']);
+    // options that are no object are ignored
+    expect(await t.alerts.list({}, 'fast')).toHaveLength(4);
+  });
+
+  it('keeps the abort of one caller away from the identical read of another', async () => {
+    const t = setup();
+    let reads = 0;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get(`${BASE}/v1/me/alerts`, async () => {
+        reads += 1;
+        await gate;
+        return undefined;
+      })
+    );
+    // one view lists with its own signal and goes away; another one lists at the same time
+    const controller = new AbortController();
+    const leaving = rejection(() => t.alerts.list({}, { signal: controller.signal }));
+    const staying = t.alerts.list();
+    await until(() => reads === 2);
+    controller.abort();
+    release();
+    expect(await leaving).toBeInstanceOf(AbortError);
+    expect(ids(await staying)).toEqual(['alr_1', 'alr_2', 'alr_3']);
+    expect(t.state()).toMatchObject({ loaded: true });
+    expect(t.http.inflight()).toBe(0);
   });
 });
 
@@ -1615,6 +2153,97 @@ describe('session changes', () => {
     await pending.catch(() => undefined);
     expect(t.state()).toMatchObject({ items: [], loaded: false });
     expect(t.emitted('alerts:changed')).toEqual([]);
+  });
+
+  it('drops everything on a login whose user is unknown: it may be another customer', async () => {
+    const t = setup({ authenticated: false });
+    t.auth.setTokens({ accessToken: 'acc_first' });
+    expect(t.auth.getUser()).toBeNull();
+    await t.alerts.list();
+    await t.alerts.savedSearches.list();
+    expect(t.state()).toMatchObject({ loaded: true });
+    t.auth.setTokens({ accessToken: 'acc_second' });
+    expect(t.state()).toEqual(EMPTY);
+    expect(t.alerts.forSearch(DEL_BOM)).toBeNull();
+  });
+
+  it('aborts a request of the previous user whatever tag it carries', async () => {
+    const t = setup();
+    const release = gated('post', '/v1/me/alerts', { id: 'alr_9', params: ONE_WAY });
+    const creating = rejection(() => t.alerts.create({ params: ONE_WAY }, { tag: 'mine' }));
+    await until(() => t.http.inflight('mine') === 1);
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    release();
+    const error = await creating;
+    expect(error).toBeInstanceOf(AbortError);
+    expect(error.reason).toBe('session_changed');
+    expect(t.http.inflight()).toBe(0);
+    expect(t.state()).toEqual(EMPTY);
+    expect(t.emitted('alerts:changed')).toEqual([]);
+    expect(tracked(t, 'alert_create')).toEqual([]);
+
+    // the saved search of the previous customer is not run in the session of the next one
+    const releaseSaved = gated('get', '/v1/me/saved-searches', [
+      { id: 'ssr_old', params: ONE_WAY },
+    ]);
+    const running = rejection(() => t.alerts.savedSearches.run('ssr_old', { tag: 'mine' }));
+    await until(() => t.http.inflight('mine') === 1);
+    t.authenticateAs(TEST_USER);
+    releaseSaved();
+    expect((await running).reason).toBe('session_changed');
+    expect(t.search.create).not.toHaveBeenCalled();
+    expect(t.state()).toEqual(EMPTY);
+  });
+
+  it('replaces an answer or a failure that still arrives afterwards by an AbortError', async () => {
+    const t = createTestContext({ now: NOW, authenticated: true });
+    open.push(t);
+    // an http that does not hear the abort: its answers arrive whatever happened meanwhile
+    const pending = [];
+    const deaf = () => new Promise((resolve, reject) => pending.push({ resolve, reject }));
+    const alerts = createAlertsModule({
+      ...t.ctx,
+      http: { ...t.ctx.http, get: deaf, post: deaf, patch: deaf, delete: deaf },
+    });
+    const state = () => t.store.get('alerts');
+    const answer = { data: { id: 'alr_9', params: ONE_WAY } };
+
+    const creating = rejection(() => alerts.create({ params: ONE_WAY }));
+    const listing = rejection(() => alerts.list());
+    const removing = rejection(() => alerts.remove('alr_1'));
+    await until(() => pending.length === 3);
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    pending[0].resolve(answer);
+    pending[1].resolve({ data: [answer.data] });
+    pending[2].reject(new NotFoundError('gone'));
+    for (const settled of [creating, listing, removing]) {
+      const error = await settled;
+      expect(error).toBeInstanceOf(AbortError);
+      expect(error.reason).toBe('session_changed');
+    }
+    expect(state()).toEqual(EMPTY);
+
+    // a guest request is not tied to the user, but to the module
+    const guest = alerts.createGuest({ email: 'a@b.co', params: ONE_WAY, consent: true });
+    const again = rejection(() => alerts.create({ params: ONE_WAY }));
+    const late = rejection(() =>
+      alerts.createGuest({ email: 'a@b.co', params: ONE_WAY, consent: true })
+    );
+    await until(() => pending.length === 6);
+    t.authenticateAs(TEST_USER);
+    pending[3].resolve({ data: { id: 'galr_7', verifyRequired: true } });
+    await expect(guest).resolves.toEqual({ id: 'galr_7', verifyRequired: true });
+    alerts.destroy();
+    pending[4].resolve(answer);
+    pending[5].resolve({ data: { id: 'galr_8' } });
+    for (const settled of [again, late]) {
+      const error = await settled;
+      expect(error).toBeInstanceOf(AbortError);
+      expect(error.reason).toBe('destroyed');
+    }
+    expect(state()).toEqual(EMPTY);
+    expect(t.emitted('alerts:changed')).toEqual([]);
+    expect(tracked(t, 'alert_create')).toEqual([]);
   });
 
   it('leaves a guest request alone when the session changes', async () => {
@@ -1730,6 +2359,49 @@ describe('destroy', () => {
 
     t.destroy();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops a request whatever tag it carries and announces nothing afterwards', async () => {
+    const t = setup();
+    const release = gated('post', '/v1/me/alerts', { id: 'alr_9', params: ONE_WAY });
+    const creating = rejection(() => t.alerts.create({ params: ONE_WAY }, { tag: 'mine' }));
+    await until(() => t.http.inflight('mine') === 1);
+    t.alerts.destroy();
+    release();
+    const error = await creating;
+    expect(error).toBeInstanceOf(AbortError);
+    expect(error.reason).toBe('destroyed');
+    expect(t.http.inflight()).toBe(0);
+    expect(t.state()).toEqual(EMPTY);
+    expect(t.emitted('alerts:changed')).toEqual([]);
+    expect(tracked(t, 'alert_create')).toEqual([]);
+  });
+
+  it('asks for no session once destroyed: no auth:required, no guest login', async () => {
+    let guestSessions = 0;
+    server.use(
+      http.post(`${BASE}/v1/sessions/guest`, () => {
+        guestSessions += 1;
+        return HttpResponse.json({ guestId: 'g_new', guestToken: 'gt_new' });
+      })
+    );
+    const t = setup({ authenticated: false });
+    t.alerts.destroy();
+    for (const attempt of [
+      () => t.alerts.list(),
+      () => t.alerts.create({ params: ONE_WAY }),
+      () => t.alerts.createGuest({ email: 'a@b.co', params: ONE_WAY, consent: true }),
+      () => t.alerts.savedSearches.run('ssr_1'),
+      () => t.alerts.favorites.add('off_1'),
+    ]) {
+      const error = await rejection(attempt);
+      expect(error).toBeInstanceOf(AbortError);
+      expect(error.reason).toBe('destroyed');
+    }
+    expect(guestSessions).toBe(0);
+    expect(t.auth.isGuest()).toBe(false);
+    expect(t.emitted('auth:required')).toEqual([]);
+    expect(calls(t)).toEqual([]);
   });
 
   it('aborts what is in flight, guest requests included', async () => {

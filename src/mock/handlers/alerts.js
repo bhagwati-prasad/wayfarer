@@ -14,7 +14,8 @@
  * the offers handlers own; once `offerTtlMs` passed it reads back as an expired route favourite
  * (the offer is gone, the route is kept). The unsubscribe token of an alert is `unsub_<alert id>`
  * (seeded guest alert: `unsub_demo`): it deletes a guest alert, pauses an alert of the customer and
- * may be replayed. URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer
+ * may be replayed (once its alert is gone it still answers `204`; an alert resumed meanwhile is
+ * paused again). URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer
  * `{ data, meta? }` envelopes with the shapes of `src/types.js` (or `204`), failures RFC 9457
  * `application/problem+json` documents `{ type, title, status, detail, code, requestId }`. Error
  * scenarios: `/v1/me/*` without an `Authorization` header answers `401 UNAUTHENTICATED` (unless
@@ -28,7 +29,9 @@
  * `rate-limited` (429 + `Retry-After`), `empty` (an empty list; ignored by routes that answer one
  * record) or `price-drop` (reads of alerts first lower the price of every active alert by 5 % and
  * record the new point; ignored elsewhere). Dev / test only: no module‑level mutable state
- * (everything lives in the db of one `createHandlers()` call), never imported by `src/index.js`.
+ * (everything, the request id sequence included, lives in the db of one `createHandlers()` call),
+ * never imported by `src/index.js`; it must not answer a route of another module, keep a record
+ * outside the db, or compute a price other than in whole units and through `utils/money.js`.
  */
 
 import { http, HttpResponse, delay } from 'msw';
@@ -419,7 +422,6 @@ export function createHandlers(options = {}) {
     Array.isArray(o.verifiedEmails) ? o.verifiedEmails : DEFAULT_VERIFIED_EMAILS
   ).map((e) => String(e).toLowerCase());
   const scenarios = isObject(o.scenarios) ? { ...o.scenarios } : {};
-  let requestSeq = 0;
 
   // ── state: everything in the shared db ──
 
@@ -496,8 +498,7 @@ export function createHandlers(options = {}) {
    * @param {Record<string, string>} [headers]
    */
   function problem(request, status, problemCode, detail, extensions = {}, headers = {}) {
-    requestSeq += 1;
-    const requestId = request.headers.get('x-request-id') || `req_mock_${requestSeq}`;
+    const requestId = request.headers.get('x-request-id') || db.nextId('req_mock');
     return HttpResponse.json(
       {
         type: `${DEFAULT_BASE_URL}/problems/${problemCode.toLowerCase().replace(/_/g, '-')}`,
@@ -825,7 +826,6 @@ export function createHandlers(options = {}) {
     const meta = bag(META);
     /** @type {string[]} */
     const spent = Array.isArray(meta.get('spentTokens')) ? meta.get('spentTokens') : [];
-    if (spent.includes(token)) return noContent();
     const guests = bag(GUEST_ALERTS);
     const guest = [...guests.values()].find((g) => g.token === token);
     const own = token.startsWith(TOKEN_PREFIX)
@@ -833,10 +833,16 @@ export function createHandlers(options = {}) {
       : undefined;
     if (guest) guests.delete(guest.id);
     else if (own) {
-      own.active = false;
-      own.updatedAt = iso(now());
-    } else throw new Reply(404, 'NOT_FOUND', 'This unsubscribe link is not valid');
-    meta.set('spentTokens', [...spent, token]);
+      // The link keeps working: followed again after the alert was resumed, it pauses it again.
+      if (own.active !== false) {
+        own.active = false;
+        own.updatedAt = iso(now());
+      }
+    } else if (!spent.includes(token)) {
+      throw new Reply(404, 'NOT_FOUND', 'This unsubscribe link is not valid');
+    }
+    // A token whose alert is gone by now (the guest alert it deleted) still answers 204.
+    if (!spent.includes(token)) meta.set('spentTokens', [...spent, token]);
     return noContent();
   });
 
