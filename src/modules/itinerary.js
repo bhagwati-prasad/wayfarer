@@ -208,6 +208,12 @@ const UNAVAILABLE_REASONS = Object.freeze({ 34651: 'sold_out', 34107: 'withdrawn
 /** What a pricing diff reports besides amounts: these always count as a change. */
 const STRUCTURAL_REASONS = Object.freeze(['class', 'brandedFare', 'currency', 'warning']);
 const STATUSES = Object.freeze(['active', 'expired', 'booked', 'abandoned']);
+/** Endpoint key of each change to the offers of the cart (one `PATCH` route). */
+const OFFER_KEYS = Object.freeze({
+  replace: 'itinerary.replaceOffer',
+  add: 'itinerary.addOffer',
+  remove: 'itinerary.removeOffer',
+});
 /** `PaxType` → the `PaxCounts` field it is counted under. */
 const COUNT_FIELD = Object.freeze({
   ADT: 'adults',
@@ -536,9 +542,11 @@ function slotsOf(offers) {
       slots.push({ id: ids[i] ?? String(slots.length + 1), type: group.type, index: slots.length });
     }
   }
-  return slots.sort((a, b) => Number(a.id) - Number(b.id) || a.index - b.index).map((slot, i) => {
-    return { ...slot, index: i };
-  });
+  return slots
+    .sort((a, b) => Number(a.id) - Number(b.id) || a.index - b.index)
+    .map((slot, i) => {
+      return { ...slot, index: i };
+    });
 }
 
 /** `PaxCounts` of a list of passenger types. @param {string[]} types @returns {PaxCounts} */
@@ -570,7 +578,8 @@ function mixOf(counts) {
  * @returns {PriceBreakdown|undefined}
  */
 function priceOf(offers) {
-  const sumOf = (key) => total(offers.map((offer) => (isObject(offer.price) ? offer.price[key] : 0)));
+  const sumOf = (key) =>
+    total(offers.map((offer) => (isObject(offer.price) ? offer.price[key] : 0)));
   const sum = sumOf('total');
   if (!sum) return undefined;
   const zero = zeroIn(sum.currency);
@@ -630,7 +639,10 @@ function mergeDocumentRules(a, b) {
 function mergeRuleSets(a, b) {
   /** @type {Record<string, { fields: FieldRule[], documents: DocumentRule[] }>} */
   const out = {};
-  const keys = new Set([...Object.keys(isObject(a) ? a : {}), ...Object.keys(isObject(b) ? b : {})]);
+  const keys = new Set([
+    ...Object.keys(isObject(a) ? a : {}),
+    ...Object.keys(isObject(b) ? b : {}),
+  ]);
   for (const key of keys) {
     if (UNSAFE_KEYS.includes(key)) continue;
     const mine = own(a, key);
@@ -785,10 +797,10 @@ export function createItineraryModule(ctx) {
   let expiryTimer = null;
   /** `<id>|<expiresAt>` of the deadline `itinerary:expiring` was last announced for. */
   let announced = '';
-  /** Requirements of the pricing answer of a cart (never sent to the backend, C‑23). */
-  let pricing = /** @type {{ id: string, requirements: TravelerRequirements }|null} */ (null);
-  /** Cart whose backend requirements were loaded (`requirements()` then answers from state). */
-  let requirementsLoadedFor = '';
+  /** Backend rules of a cart: its own `requirements`, or `GET /itineraries/{id}/requirements`. */
+  let serverRules = /** @type {{ id: string, requirements: TravelerRequirements }|null} */ (null);
+  /** Rules the pricing answer of a cart stated (`bookingRequirements`, C‑23). */
+  let pricingRules = /** @type {{ id: string, requirements: TravelerRequirements }|null} */ (null);
   /** Last pricing of the cart: when, and what was selected then. */
   let priced = /** @type {{ id: string, at: number, selection: string }|null} */ (null);
   /** Bumped by every `create` / `fromLock`: an older one that answers later is dropped. */
@@ -868,6 +880,15 @@ export function createItineraryModule(ctx) {
       if (ctx.storage.get(STORAGE_KEY) !== id) ctx.storage.set(STORAGE_KEY, id);
     } catch (e) {
       ctx.logger.warn('itinerary: could not persist the itinerary id', { error: e });
+    }
+  }
+
+  /** @returns {string|undefined} the cart id kept in storage */
+  function storedId() {
+    try {
+      return str(ctx.storage.get(STORAGE_KEY));
+    } catch {
+      return undefined;
     }
   }
 
@@ -965,7 +986,11 @@ export function createItineraryModule(ctx) {
       }, lead);
     } else if (announced !== key) {
       announced = key;
-      emit('itinerary:expiring', { itineraryId: id, expiresAt: cart.expiresAt, remainingMs: remaining });
+      emit('itinerary:expiring', {
+        itineraryId: id,
+        expiresAt: cart.expiresAt,
+        remainingMs: remaining,
+      });
     }
     expiryTimer = later(() => {
       expiryTimer = null;
@@ -1025,11 +1050,50 @@ export function createItineraryModule(ctx) {
   }
 
   /**
+   * The requirements of a cart: the backend rules merged with those of its pricing (C‑23);
+   * `undefined` while neither is known.
+   * @param {string} id
+   * @returns {TravelerRequirements|undefined}
+   */
+  function rulesOf(id) {
+    return mergeRequirements(
+      serverRules && serverRules.id === id ? serverRules.requirements : undefined,
+      pricingRules && pricingRules.id === id ? pricingRules.requirements : undefined
+    );
+  }
+
+  /** @param {string} id @returns {boolean} whether the backend rules of this cart are known */
+  function hasServerRules(id) {
+    return serverRules !== null && serverRules.id === id;
+  }
+
+  /**
+   * Traveler requirements out of a backend answer: the SDK shape as it is, the provider's
+   * `bookingRequirements` (per‑traveler flags) through the pricing adapter.
+   * @param {unknown} data
+   * @param {Offer[]} offers  the offers the flags refer to (traveler id → passenger type)
+   * @returns {TravelerRequirements|undefined}
+   */
+  function asRequirements(data, offers) {
+    if (!isObject(data)) return undefined;
+    if (isObject(data.perType)) return /** @type {TravelerRequirements} */ (data);
+    const wire =
+      Array.isArray(data.travelerRequirements) ||
+      Object.keys(data).some((key) => /Required$/.test(key));
+    if (!wire) return undefined;
+    const travelerPricings = offers.flatMap((offer) =>
+      rawParts(offer).flatMap((raw) => list(raw.travelerPricings).filter(isObject))
+    );
+    return fromBookingRequirements(data, travelerPricings);
+  }
+
+  /**
    * An `Itinerary` out of a backend cart. Offers given as raw `FlightOffer`s go through the search
    * adapter; an offer that came back without its raw payload gets the one of `known`; passengers,
-   * slots and price fall back to what the offers say. What only this module knows about the same
-   * cart (`prev`) is kept when the backend does not state it: the merged requirements, a pending
-   * price change, the lock id.
+   * slots and price fall back to what the offers say. The cart's `requirements` are the backend
+   * rules merged with those of the pricing (`extra.requirements`, else the `bookingRequirements`
+   * the backend kept with the cart). What only this module knows about the same cart (`prev`) is
+   * kept when the backend does not state it: a pending price change, the lock id.
    * @param {unknown} data
    * @param {unknown} meta  envelope meta (`sessionId`, `expiresAt`, `dictionaries`)
    * @param {{ known?: Offer[], prev?: Itinerary|null, requirements?: TravelerRequirements }} [extra]
@@ -1059,8 +1123,7 @@ export function createItineraryModule(ctx) {
       })
       .filter(isSdkOffer);
     if (offers.length === 0) offers = known;
-    const price =
-      isObject(data.price) && isMoney(data.price.total) ? data.price : priceOf(offers);
+    const price = isObject(data.price) && isMoney(data.price.total) ? data.price : priceOf(offers);
     if (!price) throw malformed('an itinerary without a price');
     const slots = list(data.slots).filter((s) => isObject(s) && str(s.id) && str(s.type));
     /** @type {Record<string, any>} */
@@ -1086,15 +1149,12 @@ export function createItineraryModule(ctx) {
         .sort((a, b) => a.at - b.at)[0]?.value;
     if (expiresAt !== undefined) cart.expiresAt = expiresAt;
 
-    const fromPricing =
-      extra.requirements ?? (pricing && pricing.id === cart.id ? pricing.requirements : undefined);
-    if (isObject(data.requirements)) {
-      cart.requirements = mergeRequirements(data.requirements, fromPricing);
-    } else if (prev && isObject(prev.requirements)) {
-      cart.requirements = prev.requirements;
-    } else if (fromPricing) {
-      cart.requirements = fromPricing;
-    }
+    const stated = asRequirements(data.requirements, offers);
+    if (stated) serverRules = { id: cart.id, requirements: stated };
+    const fromPricing = extra.requirements ?? asRequirements(data.bookingRequirements, offers);
+    if (fromPricing) pricingRules = { id: cart.id, requirements: fromPricing };
+    delete cart.bookingRequirements;
+    cart.requirements = rulesOf(cart.id) ?? (prev ? prev.requirements : undefined);
     if (!isObject(data.priceChange) && prev && isObject(prev.priceChange)) {
       cart.priceChange = prev.priceChange;
     }
@@ -1102,9 +1162,9 @@ export function createItineraryModule(ctx) {
       cart.lockId = prev.lockId;
     }
     for (const key of ['promo', 'contact', 'priceChange', 'requirements']) {
-      if (cart[key] !== undefined && !isObject(cart[key])) delete cart[key];
+      if (!isObject(cart[key])) delete cart[key];
     }
-    if (cart.travelers !== undefined && !Array.isArray(cart.travelers)) delete cart.travelers;
+    if (!Array.isArray(cart.travelers)) delete cart.travelers;
     return /** @type {Itinerary} */ (/** @type {unknown} */ (cart));
   }
 
@@ -1119,13 +1179,21 @@ export function createItineraryModule(ctx) {
    * @param {Itinerary} cart  the cart the request was made for
    * @param {{ data?: unknown, meta?: unknown }} res
    * @param {(data: Record<string, any>, base: Itinerary) => Record<string, any>} [patch]
+   * @param {{ known?: Offer[], requirements?: TravelerRequirements }} [extra]  the offers and the
+   *   pricing rules the change was made with
    * @returns {Itinerary}
    */
-  function answerOf(cart, res, patch) {
+  function answerOf(cart, res, patch, extra = {}) {
     const latest = cartNow();
     const base = latest && latest.id === cart.id ? latest : cart;
     const data = res ? res.data : undefined;
-    if (isCart(data)) return toItinerary(data, res.meta, { known: base.offers, prev: base });
+    if (isCart(data)) {
+      return toItinerary(data, res.meta, {
+        known: extra.known ?? base.offers,
+        prev: base,
+        requirements: extra.requirements,
+      });
+    }
     const changes = patch ? patch(isObject(data) ? data : {}, base) : {};
     /** @type {Record<string, any>} */
     const next = { ...base, ...changes };
@@ -1311,11 +1379,9 @@ export function createItineraryModule(ctx) {
         if (isSdkOffer(found)) offer = found;
       }
       if (!offer) {
-        const at = offerIds.length > 1 || path !== 'offerId' ? `${path}[${i}]` : path;
+        const at = path === 'offerIds' ? `offerIds[${i}]` : path;
         throw invalid(`Offer ${id} is not known`, [
-          issue(at.replace(/^offerId\[/, 'offerIds['), 'not_found', 'Unknown offer id', {
-            offerId: id,
-          }),
+          issue(at, 'not_found', 'Unknown offer id', { offerId: id }),
         ]);
       }
       const deadline = instantOf(offer.expiresAt);
@@ -1511,6 +1577,19 @@ export function createItineraryModule(ctx) {
       : undefined;
   }
 
+  /**
+   * The provider's `bookingRequirements` of a pricing answer, as received: the backend keeps them
+   * with the cart so that a later session can rebuild the rules (C‑23).
+   * @param {PricingResult} result
+   * @returns {Record<string, unknown>|undefined}
+   */
+  function wireRequirements(result) {
+    const data = isObject(result.raw) ? result.raw.data : undefined;
+    return isObject(data) && isObject(data.bookingRequirements)
+      ? data.bookingRequirements
+      : undefined;
+  }
+
   // ── create / get / resume ──
 
   /**
@@ -1596,19 +1675,28 @@ export function createItineraryModule(ctx) {
   }
 
   /**
+   * Refuse the cart a `create` / `fromLock` got back when a newer call (or `clear`) has started
+   * meanwhile: that cart is abandoned and the call rejects with `AbortError{reason:'superseded'}`.
+   * @param {number} mine  generation of the call
+   * @param {unknown} data  the backend's answer
+   * @param {RequestOpts} [opts]
+   */
+  function assertCurrent(mine, data, opts) {
+    if (mine === generation) return;
+    const id = isObject(data) ? str(data.id) : undefined;
+    if (id !== undefined) abandon(id, opts);
+    throw new AbortError('The itinerary was replaced by a newer one', { reason: 'superseded' });
+  }
+
+  /**
    * Install a cart the backend has just created (`create`, `fromLock`): state, storage, timers,
    * the previous active cart abandoned, `itinerary:created`.
    * @param {Itinerary} cart
-   * @param {number} mine  generation of the call
    * @param {RequestOpts} [opts]
    * @param {PriceChange} [change]
    * @returns {Itinerary}
    */
-  function install(cart, mine, opts, change) {
-    if (mine !== generation) {
-      abandon(cart.id, opts);
-      throw new AbortError('The itinerary was replaced by a newer one', { reason: 'superseded' });
-    }
+  function install(cart, opts, change) {
     const previous = cartNow();
     const stored = commit(cart, 'create');
     if (previous && previous.id !== stored.id && previous.status === 'active') {
@@ -1637,7 +1725,8 @@ export function createItineraryModule(ctx) {
     const chosen = await resolveOffers(p.offerIds, 'offerIds', opts);
     assertSameParty(p.passengers, chosen);
     const hadCart = cartNow() !== null;
-    if (!hadCart) ctx.store.set(SLICE, { status: 'loading', error: null }, { action: 'itinerary/creating' });
+    if (!hadCart)
+      ctx.store.set(SLICE, { status: 'loading', error: null }, { action: 'itinerary/creating' });
     try {
       const { result, offers } = await price('itinerary.price', chosen, opts, {
         include: CART_INCLUDE,
@@ -1650,18 +1739,20 @@ export function createItineraryModule(ctx) {
         searchSessionId: str(p.searchSessionId) ?? str(peek('search.sessionId')),
         promoCode: str(p.promoCode)?.trim(),
         metadata: p.metadata ?? undefined,
-        requirements: result.requirements,
+        bookingRequirements: wireRequirements(result),
       });
-      const res = await settled(ctx.http.post(ctx.endpoints.get('itinerary.create'), body, req(opts)));
+      const res = await settled(
+        ctx.http.post(ctx.endpoints.get('itinerary.create'), body, req(opts))
+      );
+      assertCurrent(mine, res.data, opts);
       const change = changeOf(result);
       const answered = toItinerary(res.data, res.meta, {
         known: offers,
         requirements: result.requirements,
       });
-      const cart = change && !isObject(answered.priceChange) ? { ...answered, priceChange: change } : answered;
-      pricing = { id: cart.id, requirements: result.requirements };
-      requirementsLoadedFor = isObject(res.data) && isObject(res.data.requirements) ? cart.id : '';
-      return install(cart, mine, opts, change);
+      const cart =
+        change && !isObject(answered.priceChange) ? { ...answered, priceChange: change } : answered;
+      return install(cart, opts, change);
     } catch (e) {
       if (!destroyed && !hadCart && mine === generation && cartNow() === null) {
         ctx.store.set(
@@ -1678,20 +1769,21 @@ export function createItineraryModule(ctx) {
    * Load a cart by id and make it the state.
    * @param {string} id
    * @param {RequestOpts} [opts]
-   * @param {string} key  endpoint key
    * @returns {Promise<Itinerary>}
    */
-  async function load(id, opts, key) {
+  async function load(id, opts) {
     let res;
     try {
-      res = await settled(ctx.http.get(pathOf(key, id), req(opts)));
+      res = await settled(ctx.http.get(pathOf('itinerary.get', id), req(opts)));
     } catch (e) {
       throw failed(e, cartNow()?.id === id ? id : undefined);
     }
     const prev = cartNow();
-    const cart = toItinerary(res.data, res.meta, { known: prev?.id === id ? prev.offers : [], prev });
-    if (isObject(res.data) && isObject(res.data.requirements)) requirementsLoadedFor = cart.id;
-    return commit(cart, key === 'itinerary.resume' ? 'resume' : 'get');
+    const cart = toItinerary(res.data, res.meta, {
+      known: prev?.id === id ? prev.offers : [],
+      prev,
+    });
+    return commit(cart, 'get');
   }
 
   /**
@@ -1716,7 +1808,7 @@ export function createItineraryModule(ctx) {
       ]);
     }
     if (cart && cart.id === wanted && o.fresh !== true) return cart;
-    return load(/** @type {string} */ (wanted), opts, 'itinerary.get');
+    return load(/** @type {string} */ (wanted), opts);
   }
 
   /** @returns {Itinerary|null} the current itinerary. Effects: none. */
@@ -1729,20 +1821,13 @@ export function createItineraryModule(ctx) {
    * `null` when there is none, or when it is gone, expired, booked or abandoned (the stored id is
    * then removed).
    * Effects: net `GET /v1/itineraries/{id}` · state `itinerary`, `ancillaries` · timer expiry ·
-   * storage remove on miss · emit `itinerary:updated` (`reason: 'resume'`).
+   * storage remove on miss.
    * @param {RequestOpts} [opts]
    * @returns {Promise<Itinerary|null>}
    */
   async function resume(opts) {
     assertAlive();
-    /** @type {unknown} */
-    let stored;
-    try {
-      stored = ctx.storage.get(STORAGE_KEY);
-    } catch {
-      stored = undefined;
-    }
-    const id = str(stored);
+    const id = storedId();
     if (id === undefined) return null;
     /** Drop the stored id and the state of that cart. */
     const drop = () => {
@@ -1756,9 +1841,9 @@ export function createItineraryModule(ctx) {
         });
       }
     };
-    let cart;
+    let res;
     try {
-      cart = await load(id, opts, 'itinerary.resume');
+      res = await settled(ctx.http.get(pathOf('itinerary.resume', id), req(opts)));
     } catch (e) {
       if (e instanceof NotFoundError || e instanceof ItineraryExpiredError) {
         if (!destroyed) drop();
@@ -1766,13 +1851,17 @@ export function createItineraryModule(ctx) {
       }
       throw e;
     }
+    const prev = cartNow();
+    const cart = toItinerary(res.data, res.meta, {
+      known: prev?.id === id ? prev.offers : [],
+      prev,
+    });
     const at = instantOf(cart.expiresAt);
     if (cart.status !== 'active' || (at !== undefined && at <= ctx.now())) {
       drop();
       return null;
     }
-    emit('itinerary:updated', { itinerary: cart, reason: 'resume' });
-    return cart;
+    return commit(cart, 'resume');
   }
 
   // ── offers of the cart ──
@@ -1786,28 +1875,40 @@ export function createItineraryModule(ctx) {
    * @returns {Promise<Itinerary>}
    */
   async function changeOffers(cart, next, change, opts) {
-    const key = { replace: 'itinerary.replaceOffer', add: 'itinerary.addOffer' }[change.op];
-    const { result, offers } = await price('itinerary.price', next, opts, { include: CART_INCLUDE });
-    announcePricing(result, offers, opts);
-    const body = { ...change, offerIds: offers.map((offer) => offer.id), offers };
-    const res = await forCart(cart, () =>
-      ctx.http.patch(pathOf(key ?? 'itinerary.removeOffer', cart.id), body, req(opts))
-    );
-    pricing = { id: cart.id, requirements: result.requirements };
-    let updated = answerOf(cart, res, () => ({ offers, price: priceOf(offers) ?? cart.price }));
-    const base = cartNow()?.id === cart.id ? cartNow() : cart;
-    const merged = mergeRequirements(
-      requirementsLoadedFor === cart.id ? base?.requirements : undefined,
-      result.requirements
-    );
-    updated = defined({
-      ...updated,
-      requirements: isCart(res.data) && isObject(res.data.requirements) ? updated.requirements : merged,
-      priceChange: changeOf(result) ?? (isCart(res.data) ? res.data.priceChange : undefined),
+    const { result, offers } = await price('itinerary.price', next, opts, {
+      include: CART_INCLUDE,
     });
-    const stored = apply(cart, /** @type {Itinerary} */ (updated), 'offers');
+    const body = defined({
+      ...change,
+      offerIds: offers.map((offer) => offer.id),
+      offers,
+      bookingRequirements: wireRequirements(result),
+    });
+    const res = await forCart(cart, () =>
+      ctx.http.patch(pathOf(OFFER_KEYS[change.op], cart.id), body, req(opts))
+    );
+    // The backend rules were made for the previous flights: they are read again on demand unless
+    // the answer states them.
+    if (serverRules && serverRules.id === cart.id) serverRules = null;
+    pricingRules = { id: cart.id, requirements: result.requirements };
+    const answered = answerOf(
+      cart,
+      res,
+      (data) => ({
+        offers,
+        price: isObject(data.price) && isMoney(data.price.total) ? data.price : priceOf(offers),
+        requirements: rulesOf(cart.id),
+      }),
+      { known: offers, requirements: result.requirements }
+    );
+    const found = changeOf(result);
+    const updated = found ? { ...answered, priceChange: found } : answered;
+    const stored = apply(cart, updated, 'offers');
     markPriced(stored);
-    emit('itinerary:updated', { itinerary: stored, reason: 'offers', change: defined(change) });
+    emit(
+      'itinerary:updated',
+      defined({ itinerary: stored, reason: 'offers', change: defined(change), priceChange: found })
+    );
     return stored;
   }
 
@@ -1861,9 +1962,10 @@ export function createItineraryModule(ctx) {
 
   /**
    * Swap one offer of the cart for another (fare family swap, another flight for a leg). The new set
-   * is re‑priced; ancillaries of removed segments are dropped by the backend.
+   * is re‑priced (a fare that moved is recorded as `priceChange`); ancillaries of removed segments
+   * are dropped by the backend.
    * Effects: net `POST /v1/shopping/flight-offers/pricing`, `PATCH /v1/itineraries/{id}/offers` ·
-   * state `itinerary`, `ancillaries` · emit `itinerary:updated`, `offer:priceChanged` (if moved).
+   * state `itinerary`, `ancillaries` · emit `itinerary:updated`.
    * @param {string} offerId
    * @param {{ sliceIndex?: number }} [options]
    * @param {RequestOpts} [opts]
@@ -2017,7 +2119,9 @@ export function createItineraryModule(ctx) {
       try {
         return toAdditionalServices(selections, raw, services.length > 0 ? { services } : {});
       } catch (e) {
-        ctx.logger.warn('itinerary: ancillaries could not be folded into the pricing', { error: e });
+        ctx.logger.warn('itinerary: ancillaries could not be folded into the pricing', {
+          error: e,
+        });
         return raw;
       }
     };
@@ -2043,7 +2147,8 @@ export function createItineraryModule(ctx) {
         (fromFlights && toFlights ? !sameMoney(fromFlights, toFlights) : result.changed);
     }
 
-    const base = cartNow()?.id === cart.id ? /** @type {Itinerary} */ (cartNow()) : cart;
+    const latest = cartNow();
+    const base = latest && latest.id === cart.id ? latest : cart;
     const before = base.price.total;
     /** @type {Record<string, any>} */
     const next = { ...base, offers };
@@ -2052,7 +2157,10 @@ export function createItineraryModule(ctx) {
     if (changed) {
       const delta = minus(toFlights, fromFlights);
       const shifted = (amount, key) => {
-        const moved = minus(total(offers.map((x) => x.price[key])), total(cart.offers.map((x) => x.price[key])));
+        const moved = minus(
+          total(offers.map((x) => x.price[key])),
+          total(cart.offers.map((x) => x.price[key]))
+        );
         return (moved && plus(amount, moved)) ?? amount;
       };
       const after = (delta && plus(before, delta)) ?? priceOf(offers)?.total ?? before;
@@ -2063,7 +2171,9 @@ export function createItineraryModule(ctx) {
         taxes: shifted(base.price.taxes, 'taxes'),
         perPax: shifted(base.price.perPax, 'perPax'),
       };
-      change = { from: before, to: after };
+      // a change the user has not accepted yet keeps the price they last agreed to
+      const open = isObject(base.priceChange) && !base.priceChange.acceptedAt;
+      change = { from: open ? base.priceChange.from : before, to: after };
       next.priceChange = change;
     }
     const stored = apply(cart, /** @type {Itinerary} */ (/** @type {unknown} */ (next)), 'reprice');
@@ -2110,7 +2220,10 @@ export function createItineraryModule(ctx) {
       priceChange: { from: pending.from, to: pending.to, acceptedAt: stamp(data) },
     }));
     if (!next.priceChange || !next.priceChange.acceptedAt) {
-      next = { ...next, priceChange: { from: pending.from, to: pending.to, acceptedAt: iso(ctx.now()) } };
+      next = {
+        ...next,
+        priceChange: { from: pending.from, to: pending.to, acceptedAt: iso(ctx.now()) },
+      };
     }
     const stored = apply(cart, next, 'acceptPriceChange');
     try {
@@ -2149,7 +2262,11 @@ export function createItineraryModule(ctx) {
     const stored = apply(
       cart,
       answerOf(cart, res, (data) => ({
-        promo: isObject(data.promo) ? data.promo : isObject(data) && str(data.code) ? data : undefined,
+        promo: isObject(data.promo)
+          ? data.promo
+          : isObject(data) && str(data.code)
+            ? data
+            : undefined,
         price: isObject(data.price) && isMoney(data.price.total) ? data.price : undefined,
       })),
       'applyPromo'
@@ -2220,16 +2337,19 @@ export function createItineraryModule(ctx) {
     const o = bag(options, 'options');
     const cart = requireCart();
     const known = slice().requirements;
-    if (known && requirementsLoadedFor === cart.id && o.fresh !== true) return known;
+    if (known && hasServerRules(cart.id) && o.fresh !== true) return known;
     const res = await forCart(cart, () =>
       ctx.http.get(pathOf('itinerary.requirements', cart.id), req(opts))
     );
-    if (!isObject(res.data)) throw malformed('traveler requirements', res.requestId);
-    const merged = /** @type {TravelerRequirements} */ (
-      mergeRequirements(res.data, pricing && pricing.id === cart.id ? pricing.requirements : undefined)
+    const stated = asRequirements(res.data, cart.offers);
+    if (!stated) throw malformed('traveler requirements', res.requestId);
+    serverRules = { id: cart.id, requirements: stated };
+    const merged = /** @type {TravelerRequirements} */ (rulesOf(cart.id));
+    const stored = apply(
+      cart,
+      answerOf(cart, {}, () => ({ requirements: merged })),
+      'requirements'
     );
-    requirementsLoadedFor = cart.id;
-    const stored = apply(cart, answerOf(cart, {}, () => ({ requirements: merged })), 'requirements');
     return stored.requirements ?? merged;
   }
 
@@ -2319,8 +2439,9 @@ export function createItineraryModule(ctx) {
 
   /**
    * Validate the travelers and the contact against the requirements (locally), then persist them
-   * to the cart. Slots are matched by `slotId`, else by order and type. An invalid list resolves
-   * `{ valid: false, issues }` and nothing is sent; `validateOnly` never sends.
+   * to the cart. Slots are matched by `slotId`, else by order and type. With `validateOnly` the
+   * outcome is resolved (`{ valid, issues }`) and nothing is persisted; otherwise travelers that do
+   * not pass are rejected with a `ValidationError` carrying the same issues, before any request.
    * Effects: net `GET /v1/itineraries/{id}/requirements` (when not loaded yet), `PUT
    * /v1/itineraries/{id}/travelers` (when valid and not `validateOnly`) · state
    * `itinerary.travelers`, `itinerary.contact` · storage `travelers.drafts` (through the travelers
@@ -2330,7 +2451,7 @@ export function createItineraryModule(ctx) {
    * @param {{ validateOnly?: boolean }} [options]
    * @param {RequestOpts} [opts]
    * @returns {Promise<ValidationResult>}
-   * @throws {ValidationError} for arguments that are no traveler list / options at all
+   * @throws {ValidationError} for travelers / a contact that break the requirements
    * @throws {ApiError} `NAME_MISMATCH` | `DOCUMENT_INVALID` | `DUPLICATE_TRAVELER`
    */
   async function setTravelers(travelers, contact, options, opts) {
@@ -2341,12 +2462,16 @@ export function createItineraryModule(ctx) {
     }
     const cart = activeCart();
     const rules =
-      slice().requirements && requirementsLoadedFor === cart.id
+      slice().requirements && hasServerRules(cart.id)
         ? slice().requirements
         : await requirements({}, opts);
     const checked = checkTravelers(travelers, contact, cart, rules);
-    if (checked.issues.length > 0) return { valid: false, issues: checked.issues };
-    if (o.validateOnly === true) return { valid: true, issues: [] };
+    if (o.validateOnly === true) {
+      return { valid: checked.issues.length === 0, issues: checked.issues };
+    }
+    if (checked.issues.length > 0) {
+      throw invalid('The traveler details are not valid', checked.issues);
+    }
     const body = { travelers: checked.travelers, contact };
     const res = await forCart(cart, () =>
       ctx.http.put(pathOf('itinerary.setTravelers', cart.id), body, req(opts))
@@ -2484,7 +2609,7 @@ export function createItineraryModule(ctx) {
    * @returns {PriceBreakdown}
    */
   function priceBreakdown(options) {
-    const o = bag(options, 'options');
+    const o = isPlainObject(options) ? options : {};
     const cart = cartNow();
     if (!cart || !isObject(cart.price) || !isMoney(cart.price.total)) {
       const zero = zeroIn(fallbackCurrency());
@@ -2521,7 +2646,11 @@ export function createItineraryModule(ctx) {
     };
     /** @type {{ code: string, label: string, amount: Money }[]} */
     const items = [
-      { code: 'flights', label: say('itinerary.breakdown.flights', 'Flights'), amount: share(flights) },
+      {
+        code: 'flights',
+        label: say('itinerary.breakdown.flights', 'Flights'),
+        amount: share(flights),
+      },
     ];
     const line = (code, fallback, amount, negative = false) => {
       if (!nonZero(amount)) return;
@@ -2543,8 +2672,7 @@ export function createItineraryModule(ctx) {
       base: share(isMoney(price.base) ? price.base : flights),
       taxes: share(isMoney(price.taxes) ? price.taxes : zero),
       fees: share(fees),
-      perPax:
-        o.perPax === true ? share(sum) : isMoney(price.perPax) ? price.perPax : share(sum),
+      perPax: o.perPax === true ? share(sum) : isMoney(price.perPax) ? price.perPax : share(sum),
       items,
     };
     if (nonZero(discount)) out.discounts = share(discount);
@@ -2619,7 +2747,9 @@ export function createItineraryModule(ctx) {
         );
       } catch (e) {
         if (!(e instanceof ValidationError)) throw e;
-        issues.push(...(e.issues.length > 0 ? e.issues : [issue('travelers', 'invalid', e.message)]));
+        issues.push(
+          ...(e.issues.length > 0 ? e.issues : [issue('travelers', 'invalid', e.message)])
+        );
       }
     }
     const ancillaries = sibling('ancillaries');
@@ -2689,8 +2819,10 @@ export function createItineraryModule(ctx) {
       ctx.http.post(pathOf('itinerary.extend', cart.id), undefined, req(opts))
     );
     const next = answerOf(cart, res, (data, base) => {
-      const expiresAt = str(data.expiresAt) ?? str(isObject(res.meta) ? res.meta.expiresAt : undefined);
-      const alive = expiresAt !== undefined && /** @type {number} */ (instantOf(expiresAt)) > ctx.now();
+      const expiresAt =
+        str(data.expiresAt) ?? str(isObject(res.meta) ? res.meta.expiresAt : undefined);
+      const alive =
+        expiresAt !== undefined && /** @type {number} */ (instantOf(expiresAt)) > ctx.now();
       return { expiresAt: expiresAt ?? base.expiresAt, status: alive ? 'active' : base.status };
     });
     return apply(cart, next, 'extend');
@@ -2745,11 +2877,20 @@ export function createItineraryModule(ctx) {
       str(booking.lockId) ??
       str(isObject(booking.metadata) ? booking.metadata.lockId : undefined) ??
       booking.id;
-    const stored = apply(cart, answerOf(cart, {}, () => ({ lockId })), 'lock');
+    const stored = apply(
+      cart,
+      answerOf(cart, {}, () => ({ lockId })),
+      'lock'
+    );
     if (!destroyed && ctx.store.hasSlice('booking')) {
       ctx.store.set(
         'booking',
-        (s) => ({ ...(isObject(s) ? s : {}), current: booking, status: booking.status, error: null }),
+        (s) => ({
+          ...(isObject(s) ? s : {}),
+          current: booking,
+          status: booking.status,
+          error: null,
+        }),
         { action: 'itinerary/lock' }
       );
     }
@@ -2777,15 +2918,36 @@ export function createItineraryModule(ctx) {
       ]);
     }
     const mine = ++generation;
-    const res = await settled(ctx.http.post(pathOf('itinerary.fromLock', id), undefined, req(opts)));
+    const res = await settled(
+      ctx.http.post(pathOf('itinerary.fromLock', id), undefined, req(opts))
+    );
+    assertCurrent(mine, res.data, opts);
     const answered = toItinerary(res.data, res.meta, {});
     const cart = str(answered.lockId) ? answered : { ...answered, lockId: id };
-    pricing = null;
-    requirementsLoadedFor = isObject(res.data) && isObject(res.data.requirements) ? cart.id : '';
-    return install(cart, mine, opts);
+    return install(cart, opts);
   }
 
   // ── summary / hold policy ──
+
+  /** @param {Record<string, any>[]} slices @returns {string} `DEL → BOM → DEL` (`''` without legs) */
+  function routeOf(slices) {
+    if (slices.length === 0) return '';
+    try {
+      return formatRoute({ slices });
+    } catch {
+      const code = (place) => (isObject(place) ? (str(place.code) ?? '') : '');
+      return slices.map((s) => `${code(s.origin)} → ${code(s.destination)}`).join(', ');
+    }
+  }
+
+  /** @param {PaxCounts} counts @returns {string} `2 adults, 1 child` in the client's language */
+  function paxTextOf(counts) {
+    try {
+      return formatPaxSummary(counts, ctx.i18n.t);
+    } catch {
+      return '';
+    }
+  }
 
   /**
    * Compact view model of the cart for a summary panel: route, dates, passengers, the price per
@@ -2812,45 +2974,36 @@ export function createItineraryModule(ctx) {
     }
     const trip = tripOf(cart);
     const code = (place) => (isObject(place) ? (str(place.code) ?? '') : '');
-    let route = '';
-    try {
-      route = trip.slices.length > 0 ? formatRoute({ slices: trip.slices }) : '';
-    } catch {
-      route = trip.slices.map((s) => `${code(s.origin)} → ${code(s.destination)}`).join(', ');
-    }
     const counts = isObject(cart.passengers) ? cart.passengers : countsOf([]);
-    let text = '';
-    try {
-      text = formatPaxSummary(counts, ctx.i18n.t);
-    } catch {
-      text = '';
-    }
     const first = dateOf(trip.slices[0]?.departureAt);
     const last = dateOf(trip.slices[trip.slices.length - 1]?.departureAt);
     const deadline = expiry();
     return {
       id: cart.id,
       status: slice().status,
-      route,
-      slices: trip.slices.map((s) =>
-        /** @type {ItinerarySummarySlice} */ (
-          defined({
-            id: s.id,
-            origin: code(s.origin),
-            destination: code(s.destination),
-            departureAt: s.departureAt,
-            arrivalAt: s.arrivalAt,
-            stops: num(s.stops) ?? Math.max(0, list(s.segments).length - 1),
-            durationMinutes: num(s.durationMinutes) ?? 0,
-            carrier: str(list(s.segments)[0]?.marketingCarrier?.code),
-          })
-        )
+      route: routeOf(trip.slices),
+      slices: trip.slices.map(
+        (s) =>
+          /** @type {ItinerarySummarySlice} */ (
+            defined({
+              id: s.id,
+              origin: code(s.origin),
+              destination: code(s.destination),
+              departureAt: s.departureAt,
+              arrivalAt: s.arrivalAt,
+              stops: num(s.stops) ?? Math.max(0, list(s.segments).length - 1),
+              durationMinutes: num(s.durationMinutes) ?? 0,
+              carrier: str(list(s.segments)[0]?.marketingCarrier?.code),
+            })
+          )
       ),
-      dates: first ? defined({ out: first, back: trip.slices.length > 1 ? last : undefined }) : null,
+      dates: first
+        ? defined({ out: first, back: trip.slices.length > 1 ? last : undefined })
+        : null,
       pax: {
         counts,
         total: slotsOfCart(cart).length || Object.values(mixOf(counts)).reduce((a, b) => a + b, 0),
-        text,
+        text: paxTextOf(counts),
       },
       perPax: breakdown.perPax,
       total: breakdown.total,
@@ -2953,9 +3106,9 @@ export function createItineraryModule(ctx) {
     generation += 1;
     disarm();
     announced = '';
-    pricing = null;
+    serverRules = null;
+    pricingRules = null;
     priced = null;
-    requirementsLoadedFor = '';
     if (cart && abandoned) abandon(cart.id, opts);
     ctx.store.batch(() => {
       ctx.store.reset(SLICE);
@@ -3022,7 +3175,3 @@ export function createItineraryModule(ctx) {
   for (const name of UNGUARDED) guarded[name] = api[name];
   return /** @type {ItineraryApi} */ (guarded);
 }
-
-// Kept for the JSDoc of `fromBookingRequirements` consumers: the pricing answer's requirements reach
-// this module through `fromPricingResponse(...).requirements`, which is built by that function.
-void fromBookingRequirements;
