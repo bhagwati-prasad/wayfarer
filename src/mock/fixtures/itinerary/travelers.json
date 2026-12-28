@@ -1,0 +1,48 @@
+{
+  "travelers": [
+    {
+      "slotId": "1",
+      "type": "ADT",
+      "title": "Mr",
+      "firstName": "Arjun",
+      "lastName": "Mehta",
+      "gender": "M",
+      "dob": "1988-04-12",
+      "nationality": "IN",
+      "email": "arjun.mehta@example.com"
+    },
+    {
+      "slotId": "2",
+      "type": "ADT",
+      "title": "Ms",
+      "firstName": "Priya",
+      "lastName": "Mehta",
+      "gender": "F",
+      "dob": "1990-09-30",
+      "nationality": "IN"
+    },
+    {
+      "slotId": "3",
+      "type": "CHD",
+      "firstName": "Kabir",
+      "lastName": "Mehta",
+      "gender": "M",
+      "dob": "2019-05-04",
+      "nationality": "IN"
+    },
+    {
+      "slotId": "4",
+      "type": "INF",
+      "firstName": "Anaya",
+      "lastName": "Mehta",
+      "gender": "F",
+      "dob": "2026-09-01",
+      "nationality": "IN",
+      "associatedAdultId": "1"
+    }
+  ],
+  "contact": {
+    "email": "arjun.mehta@example.com",
+    "phone": { "countryCode": "91", "number": "9876543210", "type": "mobile" }
+  }
+}

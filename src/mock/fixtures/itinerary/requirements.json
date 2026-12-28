@@ -1,0 +1,49 @@
+{
+  "perType": {
+    "ADT": {
+      "fields": [
+        { "path": "firstName", "required": true },
+        { "path": "lastName", "required": true },
+        { "path": "gender", "required": true },
+        { "path": "dob", "required": true },
+        { "path": "nationality", "required": false, "pattern": "^[A-Za-z]{2}$" }
+      ],
+      "documents": [{ "types": ["passport", "national_id"], "required": false }]
+    },
+    "CHD": {
+      "fields": [
+        { "path": "firstName", "required": true },
+        { "path": "lastName", "required": true },
+        { "path": "gender", "required": true },
+        { "path": "dob", "required": true },
+        { "path": "nationality", "required": false, "pattern": "^[A-Za-z]{2}$" }
+      ],
+      "documents": [{ "types": ["passport", "national_id"], "required": false }]
+    },
+    "INF": {
+      "fields": [
+        { "path": "firstName", "required": true },
+        { "path": "lastName", "required": true },
+        { "path": "gender", "required": true },
+        { "path": "dob", "required": true },
+        { "path": "nationality", "required": false, "pattern": "^[A-Za-z]{2}$" }
+      ],
+      "documents": [{ "types": ["passport", "national_id"], "required": false }]
+    }
+  },
+  "contact": [
+    { "path": "email", "required": true },
+    { "path": "phone.countryCode", "required": true },
+    { "path": "phone.number", "required": true }
+  ],
+  "apis": false,
+  "gstAvailable": true,
+  "ageRules": {
+    "infantMax": 2,
+    "childMax": 12,
+    "refDate": "departure",
+    "infantPerAdult": 1,
+    "maxPax": 9
+  },
+  "nameRules": { "maxLength": 30, "charset": "latin", "maxCombinedLength": 59 }
+}

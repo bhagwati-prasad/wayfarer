@@ -1,0 +1,26 @@
+[
+  {
+    "code": "SAVE10",
+    "label": "10% off your flights",
+    "discount": "10%",
+    "validUntil": "2028-12-31T23:59:59Z",
+    "conditions": "Applies to the flight fare, once per booking.",
+    "applicable": true
+  },
+  {
+    "code": "FLAT500",
+    "label": "500 off your booking",
+    "discount": "500.00",
+    "validUntil": "2028-12-31T23:59:59Z",
+    "conditions": "Flat discount in the currency of the booking.",
+    "applicable": true
+  },
+  {
+    "code": "MEMBERS15",
+    "label": "15% off for members",
+    "discount": "15%",
+    "conditions": "Signed-in loyalty members only.",
+    "applicable": false,
+    "reason": "Sign in with a loyalty account to use this code."
+  }
+]
