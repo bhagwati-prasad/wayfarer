@@ -10,28 +10,30 @@
  * `content.banners`, `content.deals`, `content.offers`, `content.faq`, `content.policies`,
  * `content.pages`, `content.destinations`, `content.travelRules`, `content.airlinePolicies`,
  * `content.airports` and `content.announcements` collections of the mock db (`options.db`, else a
- * private one), seeded from the fixtures without overwriting what is there and read on every
- * request — so a test can add, change or remove a record at run time, and the travel requirements
- * resolve an airport they do not know through the `places.catalog` collection when the places
- * handlers share the db. Records carrying `i18n` are answered in the language of the `locale` query
- * parameter, else of `Accept-Language` (`en` and `hi` here; English otherwise), named in
- * `Content-Language`; records carrying `markets` are answered only to those markets (`market`
- * query parameter, else `X-Market`); `startsAt` / `endsAt` and `validFrom` / `validUntil` windows
- * are checked against the clock. Prices are in the currency of the record (`X-Currency` is not
- * applied). URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer
- * `{ data }` envelopes with a `Cache-Control` header per route (travel requirements `no-store`,
- * announcements `no-cache`), failures RFC 9457 `application/problem+json` documents
- * `{ type, title, status, detail, code, requestId }`.
- *
- * Error scenarios: an unknown policy / page / destination / airline / airport (or a destination
- * airport without a known country) answers `404 NOT_FOUND`; a missing or malformed parameter (no
- * `slot`, a bad `limit`, an unknown `page`, a return before the departure, …) answers
+ * private one), seeded from the fixtures without overwriting what is there (again after a
+ * `db.reset()`) and looked up in the db on every request — so a test can add, change or remove a
+ * record at run time (one that is not an object is skipped), and the travel requirements resolve
+ * an airport they do not know through the `places.catalog` collection when the places handlers
+ * share the db. Request ids come from the id sequence of the db, so the file keeps no state of its
+ * own. Records carrying `i18n` are answered in the language of the `locale` query parameter, else
+ * of `Accept-Language` (`en` and `hi` here; English otherwise), named in `Content-Language`;
+ * records carrying `markets` are answered only to those markets (`market` query parameter, else
+ * `X-Market`); `startsAt` / `endsAt` and `validFrom` / `validUntil` windows are checked against the
+ * clock. Prices are in the currency of the record (`X-Currency` is not applied). URLs are `baseUrl`
+ * + the path of `createEndpoints().get(key)`; successes answer `{ data }` envelopes with a
+ * `Cache-Control` header per route (travel requirements `no-store`, announcements `no-cache`),
+ * failures RFC 9457 `application/problem+json` documents `{ type, title, status, detail, code,
+ * requestId }`. Error scenarios: an unknown policy / page / destination / airline / airport (or a
+ * destination airport without a known country) answers `404 NOT_FOUND`; a missing or malformed
+ * parameter (no `slot`, a bad `limit`, an unknown `page`, a return before the departure, …) answers
  * `422 VALIDATION_FAILED` with `fieldErrors`; `options.scenarios` (endpoint key or `'*'` →
  * scenario) or the request header `X-Mock-Scenario` select `server-error` (500), `unavailable`
  * (503 + `Retry-After`), `rate-limited` (429 + `Retry-After`) or `empty` (an empty list, `null` for
- * a single record); `options.cacheControl` (endpoint key or `'*'` → header value, `null` = no
- * header) replaces the `Cache-Control` of a route. Dev / test only: no module‑level mutable state
- * (everything lives in the db of one `createHandlers()` call), never imported by `src/index.js`.
+ * a single record); a resolver that fails on a record it cannot read answers `500 INTERNAL_ERROR`
+ * as a problem document too, never a bare exception; `options.cacheControl` (endpoint key or `'*'`
+ * → header value, `null` = no header) replaces the `Cache-Control` of a route. Dev / test only: no
+ * module‑level mutable state (everything lives in the db of one `createHandlers()` call), never
+ * imported by `src/index.js`, and it must not answer a route of another handlers file.
  */
 
 import { http, HttpResponse, delay } from 'msw';
@@ -87,6 +89,8 @@ const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const LANG_RE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
 const MARKET_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const INTEGER_RE = /^\d{1,9}$/;
+const DIACRITICS_RE = /[\u0300-\u036f]/g;
 
 /** `Cache-Control` of each route. */
 const CACHE_CONTROL = Object.freeze({
@@ -111,6 +115,9 @@ const TITLES = Object.freeze({
   SERVER_UNAVAILABLE: 'Service unavailable',
 });
 
+/** The document every international trip needs, whatever else the rules of a country say. */
+const PASSPORT = Object.freeze({ type: 'passport', title: 'Passport', required: true });
+
 const VISA_LABELS = Object.freeze({
   not_required: 'No visa is required',
   visa_on_arrival: 'A visa is issued on arrival',
@@ -134,6 +141,16 @@ function str(v) {
   return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
 }
 
+/** @param {object} o @param {unknown} key @returns {boolean} an own member, never an inherited one */
+function own(o, key) {
+  return typeof key === 'string' && Object.prototype.hasOwnProperty.call(o, key);
+}
+
+/** @param {unknown} v @returns {any[]} the array itself, `[]` for anything else */
+function arrayOf(v) {
+  return Array.isArray(v) ? v : [];
+}
+
 /** @param {number} ms @returns {string} `YYYY-MM-DD` (UTC) */
 function dateKey(ms) {
   return new Date(ms).toISOString().slice(0, 10);
@@ -150,7 +167,7 @@ function isDate(value) {
 function fold(s) {
   return String(s ?? '')
     .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(DIACRITICS_RE, '')
     .toLowerCase()
     .replace(/<[^>]*>/g, ' ')
     .replace(/\s+/g, ' ')
@@ -177,6 +194,28 @@ function localise(record, lang) {
   return out;
 }
 
+const upper = (/** @type {string} */ s) => s.toUpperCase();
+const same = (/** @type {string} */ s) => s;
+
+/** What each collection is seeded with: `[records, key field, key normaliser]`. */
+const SEEDS = Object.freeze({
+  'content.banners': [bannersFixture, 'id', same],
+  'content.deals': [dealsFixture, 'id', same],
+  'content.offers': [offersFixture, 'id', same],
+  'content.faq': [faqFixture, 'id', same],
+  'content.policies': [policiesFixture, 'key', same],
+  'content.pages': [pagesFixture, 'slug', same],
+  'content.destinations': [destinationsFixture, 'code', upper],
+  'content.airlinePolicies': [airlinePoliciesFixture, 'code', upper],
+  'content.airports': [airportsFixture, 'code', upper],
+  'content.announcements': [announcementsFixture, 'id', same],
+  'content.travelRules': [
+    Object.entries(travelFixture.countries).map(([code, rules]) => ({ code, ...rules })),
+    'code',
+    upper,
+  ],
+});
+
 /**
  * Create the MSW handlers of one in‑memory CMS backend. Effects: seeds the `content.*` collections
  * of the db (once per record); nothing else until a request is handled (a timer when `delayMs` is
@@ -195,44 +234,44 @@ export function createHandlers(options = {}) {
   const cacheControl = isObject(o.cacheControl) ? { ...o.cacheControl } : {};
   const retryAfterSec =
     typeof o.retryAfterSec === 'number' && o.retryAfterSec >= 0 ? o.retryAfterSec : 1;
-  let requestSeq = 0;
 
   // ── state: the CMS records, in the shared db ──
 
   /**
-   * Seed a collection from `records` (keyed by `field`) without replacing what another handlers
-   * file or a test already put there.
+   * Seed a collection from its fixture without replacing what another handlers file or a test
+   * already put there.
    * @param {string} name
-   * @param {Array<Record<string, any>>} records
-   * @param {string} field
-   * @param {(id: string) => string} [keyOf]
+   * @returns {Map<string, any>}
    */
-  function seed(name, records, field, keyOf = (id) => id) {
+  function seed(name) {
+    const [fixture, field, keyOf] = SEEDS[name];
     const collection = db.collection(name);
-    for (const record of records) {
+    for (const record of fixture) {
       const id = isObject(record) ? str(record[field]) : undefined;
       if (id && !collection.has(keyOf(id))) collection.set(keyOf(id), copy(record));
     }
     return collection;
   }
 
-  const upper = (/** @type {string} */ s) => s.toUpperCase();
-  const banners = seed('content.banners', bannersFixture, 'id');
-  const deals = seed('content.deals', dealsFixture, 'id');
-  const promoOffers = seed('content.offers', offersFixture, 'id');
-  const faqEntries = seed('content.faq', faqFixture, 'id');
-  const policies = seed('content.policies', policiesFixture, 'key');
-  const pages = seed('content.pages', pagesFixture, 'slug');
-  const destinations = seed('content.destinations', destinationsFixture, 'code', upper);
-  const airlinePolicies = seed('content.airlinePolicies', airlinePoliciesFixture, 'code', upper);
-  const airports = seed('content.airports', airportsFixture, 'code', upper);
-  const announcements = seed('content.announcements', announcementsFixture, 'id');
-  const travelRules = seed(
-    'content.travelRules',
-    Object.entries(travelFixture.countries).map(([code, rules]) => ({ code, ...rules })),
-    'code',
-    upper
-  );
+  /**
+   * The collection as the db holds it now (never a reference kept from an earlier request), seeded
+   * again when a `db.reset()` dropped it.
+   * @param {string} name
+   * @returns {Map<string, any>}
+   */
+  function collectionOf(name) {
+    return db.has(name) ? db.collection(name) : seed(name);
+  }
+
+  /**
+   * @param {string} name
+   * @returns {Array<Record<string, any>>} the records of a collection (anything else in it skipped)
+   */
+  function recordsOf(name) {
+    return Array.from(collectionOf(name).values()).filter(isObject);
+  }
+
+  for (const name of Object.keys(SEEDS)) seed(name);
 
   // ── responses ──
 
@@ -246,8 +285,7 @@ export function createHandlers(options = {}) {
    * @param {Record<string, string>} [headers]
    */
   function problem(request, status, code, detail, extensions = {}, headers = {}) {
-    requestSeq += 1;
-    const requestId = request.headers.get('x-request-id') || `req_mock_${requestSeq}`;
+    const requestId = request.headers.get('x-request-id') || db.nextId('req_mock');
     return HttpResponse.json(
       {
         type: `${DEFAULT_BASE_URL}/problems/${code.toLowerCase().replace(/_/g, '-')}`,
@@ -322,7 +360,8 @@ export function createHandlers(options = {}) {
   }
 
   /**
-   * Wrap a resolver: optional latency, forced scenario, `Reply` → problem document.
+   * Wrap a resolver: optional latency, forced scenario, `Reply` → problem document; anything else
+   * it throws (a record a test left unreadable) → `500 INTERNAL_ERROR` problem document.
    * @param {string} key  endpoint key of the route
    * @param {(info: { request: Request, params: Record<string, any>, query: URLSearchParams }) => unknown} resolver
    * @param {unknown} [empty]  what the `empty` scenario answers (default `[]`)
@@ -366,7 +405,8 @@ export function createHandlers(options = {}) {
         if (e instanceof Reply) {
           return problem(request, e.status, e.code, e.detail, e.extensions);
         }
-        throw e;
+        const reason = e instanceof Error ? e.message : String(e);
+        return problem(request, 500, 'INTERNAL_ERROR', `The content mock failed: ${reason}`);
       }
     };
   }
@@ -469,8 +509,7 @@ export function createHandlers(options = {}) {
    * @returns {string|undefined} its country: the travel fixture, else the shared places catalogue
    */
   function countryOf(code) {
-    const known = travelFixture.airports[code];
-    if (known) return known;
+    if (own(travelFixture.airports, code)) return travelFixture.airports[code];
     const place = db.has('places.catalog') ? db.collection('places.catalog').get(code) : undefined;
     const country = isObject(place) ? str(place.countryCode) : undefined;
     return country ? country.toUpperCase() : undefined;
@@ -485,7 +524,7 @@ export function createHandlers(options = {}) {
     if (!SLUG_RE.test(slot)) throw invalid('slot', 'must be a slot name');
     const market = marketOf(request, query);
     const lang = languageOf(request, query);
-    const list = Array.from(banners.values())
+    const list = recordsOf('content.banners')
       .filter((b) => b.slot === slot && soldIn(b, market) && live(b.startsAt, b.endsAt))
       .sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99) || (a.id < b.id ? -1 : 1))
       .map((b) => localise(b, lang));
@@ -499,17 +538,21 @@ export function createHandlers(options = {}) {
     const to = codeOf(query, 'to', IATA_RE, iata, false);
     const theme = str(query.get('theme'));
     if (theme && !SLUG_RE.test(theme)) throw invalid('theme', 'must be a theme name');
+    // Decimal digits only: `Number()` alone would also take `0x5`, `1e1` or `5.0`.
     const rawLimit = str(query.get('limit'));
     const limit = rawLimit === undefined ? DEFAULT_DEALS_LIMIT : Number(rawLimit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
+    if ((rawLimit && !INTEGER_RE.test(rawLimit)) || limit < 1 || limit > MAX_LIMIT) {
       throw invalid('limit', `must be an integer between 1 and ${MAX_LIMIT}`);
     }
     const market = marketOf(request, query);
     const lang = languageOf(request, query);
-    const at = (/** @type {Record<string, any>} */ place, /** @type {string} */ code) =>
-      place.code === code || place.cityCode === code;
+    // An end of a deal is a place, or a bare code.
+    const at = (/** @type {unknown} */ place, /** @type {string} */ code) =>
+      isObject(place)
+        ? [place.code, place.cityCode].some((c) => str(c)?.toUpperCase() === code)
+        : str(place)?.toUpperCase() === code;
     const today = now();
-    const list = Array.from(deals.values())
+    const list = recordsOf('content.deals')
       .filter(
         (d) =>
           soldIn(d, market) &&
@@ -544,7 +587,7 @@ export function createHandlers(options = {}) {
     if (method && !SLUG_RE.test(method)) throw invalid('paymentMethod', 'must be a method type');
     const market = marketOf(request, query);
     const lang = languageOf(request, query);
-    const list = Array.from(promoOffers.values())
+    const list = recordsOf('content.offers')
       .filter(
         (p) =>
           soldIn(p, market) &&
@@ -567,7 +610,7 @@ export function createHandlers(options = {}) {
     const words = q.split(' ').filter(Boolean);
     const market = marketOf(request, query);
     const lang = languageOf(request, query);
-    const list = Array.from(faqEntries.values())
+    const list = recordsOf('content.faq')
       .filter((entry) => soldIn(entry, market) && (!category || entry.category === category))
       .map((entry) => ({ entry: localise(entry, lang), source: entry }))
       .filter(({ entry, source }) => {
@@ -578,7 +621,7 @@ export function createHandlers(options = {}) {
             entry.answer,
             source.question,
             source.answer,
-            ...(entry.tags || []),
+            ...arrayOf(entry.tags),
           ].join(' ')
         );
         return words.every((word) => text.includes(word));
@@ -591,18 +634,18 @@ export function createHandlers(options = {}) {
    * A resolver answering one localised record of a collection (looked up by the path parameter of
    * the route), `404` when it is unknown.
    * @param {string} key  endpoint key
-   * @param {Map<string, any>} collection
+   * @param {string} name  collection of the db
    * @param {string} what  how a `404` names the record
    * @param {(id: string) => string} [keyOf]
    */
-  function single(key, collection, what, keyOf = (id) => id) {
+  function single(key, name, what, keyOf = same) {
     return handle(
       key,
       ({ request, params, query }) => {
         // The one path parameter of the route, whatever a host override calls it.
         const id = String(Object.values(params)[0] ?? '');
-        const found = collection.get(keyOf(id));
-        if (!found || !soldIn(found, marketOf(request, query))) throw notFound(what, id);
+        const found = collectionOf(name).get(keyOf(id));
+        if (!isObject(found) || !soldIn(found, marketOf(request, query))) throw notFound(what, id);
         const lang = languageOf(request, query);
         return ok(key, localise(found, lang), lang);
       },
@@ -611,15 +654,20 @@ export function createHandlers(options = {}) {
   }
 
   /** `GET /v1/content/policies/:key` */
-  const policyOne = single('content.policy', policies, 'policy');
+  const policyOne = single('content.policy', 'content.policies', 'policy');
   /** `GET /v1/content/pages/:slug` */
-  const pageOne = single('content.page', pages, 'page');
+  const pageOne = single('content.page', 'content.pages', 'page');
   /** `GET /v1/content/destinations/:code` */
-  const destinationOne = single('content.destination', destinations, 'destination', upper);
+  const destinationOne = single(
+    'content.destination',
+    'content.destinations',
+    'destination',
+    upper
+  );
   /** `GET /v1/content/airlines/:code/policies` */
-  const airlineOne = single('content.airlinePolicies', airlinePolicies, 'airline', upper);
+  const airlineOne = single('content.airlinePolicies', 'content.airlinePolicies', 'airline', upper);
   /** `GET /v1/content/airports/:code` */
-  const airportOne = single('content.airportInfo', airports, 'airport', upper);
+  const airportOne = single('content.airportInfo', 'content.airports', 'airport', upper);
 
   /** `GET /v1/content/travel-requirements?origin=&destination=&nationality=&departureDate=&returnDate=&transitCountries=` */
   const travel = handle(
@@ -650,7 +698,12 @@ export function createHandlers(options = {}) {
 
       const country = countryOf(destination);
       if (!country) throw notFound('destination', destination);
-      const rules = travelRules.get(country);
+      const travelRules = collectionOf('content.travelRules');
+      const found = travelRules.get(country);
+      const rules = isObject(found) ? found : undefined;
+      // The visa rule of the nationality, else the default one of the country, when it has any.
+      const visas = rules && isObject(rules.visa) ? rules.visa : {};
+      const visaRule = own(visas, nationality) ? visas[nationality] : visas.default;
       const domestic = countryOf(origin) === country && nationality === country;
       /** @type {Record<string, any>} */
       const out = {
@@ -668,13 +721,15 @@ export function createHandlers(options = {}) {
         out.visa = { type: 'not_required', required: false };
         out.documents = copy(preset.documents);
         out.summary = preset.summary;
-        if (!domestic && rules) out.health = copy(rules.health || []);
-      } else if (rules) {
-        const visa = copy(rules.visa[nationality] || rules.visa.default);
+        if (!domestic && rules) out.health = copy(arrayOf(rules.health));
+      } else if (rules && isObject(visaRule)) {
+        const visa = copy(visaRule);
+        visa.type = own(VISA_LABELS, visa.type) ? visa.type : 'unknown';
         out.visa = { ...visa, required: visa.type !== 'not_required' };
-        out.health = copy(rules.health || []);
-        out.documents = copy(rules.documents || []);
-        out.summary = `${VISA_LABELS[visa.type]} for ${nationality} passport holders travelling to ${rules.name}.`;
+        out.health = copy(arrayOf(rules.health));
+        out.documents = copy(arrayOf(rules.documents));
+        if (out.documents.length === 0) out.documents = [copy(PASSPORT)];
+        out.summary = `${VISA_LABELS[visa.type]} for ${nationality} passport holders travelling to ${str(rules.name) || country}.`;
         const stayDays = returnDate
           ? Math.round((Date.parse(returnDate) - Date.parse(departureDate)) / DAY_MS)
           : 0;
@@ -687,15 +742,16 @@ export function createHandlers(options = {}) {
           required: true,
           description: 'We have no entry rules for this destination yet; check with the embassy.',
         };
-        out.documents = [{ type: 'passport', title: 'Passport', required: true }];
+        out.documents = [copy(PASSPORT)];
         out.summary = `${VISA_LABELS.unknown} for ${country}.`;
       }
       out.transit = transit
         .filter((c) => c !== nationality && c !== country)
         .map((c) => {
           const via = travelRules.get(c);
-          const rule = via && via.transit ? via.transit[nationality] || via.transit.default : null;
-          return rule
+          const transits = isObject(via) && isObject(via.transit) ? via.transit : {};
+          const rule = own(transits, nationality) ? transits[nationality] : transits.default;
+          return isObject(rule)
             ? { country: c, ...copy(rule) }
             : {
                 country: c,
@@ -712,9 +768,11 @@ export function createHandlers(options = {}) {
   const announcementList = handle('content.announcements', ({ request, query }) => {
     const market = marketOf(request, query);
     const lang = languageOf(request, query);
-    const list = Array.from(announcements.values())
+    const rank = (/** @type {Record<string, any>} */ a) =>
+      own(SEVERITY_ORDER, a.severity) ? SEVERITY_ORDER[a.severity] : 9;
+    const list = recordsOf('content.announcements')
       .filter((a) => soldIn(a, market) && live(a.startsAt, a.endsAt))
-      .sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9))
+      .sort((a, b) => rank(a) - rank(b))
       .map((a) => localise(a, lang));
     return ok('content.announcements', list, lang);
   });

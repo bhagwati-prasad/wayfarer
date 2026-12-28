@@ -3,22 +3,31 @@
  * §2.10): the CMS reads of the OTA backend — promotional banners per slot, fare deals, bank / coupon
  * offer cards, FAQ, versioned legal policies, static pages, destination guides, travel requirements
  * (visa / transit / health / documents), airline policies, airport information and service
- * announcements — plus `invalidate`. Every read is a GET through `ctx.http` (tag `content`, in‑flight
- * dedupe of the client) whose answer is converted to the documented shape (unknown members dropped).
- * `banners`, `deals` and `policy` are kept in the `content` slice (`{ cache: { [key]: { data,
- * expiresAt } } }`, memory only) for the lifetime the server grants (`Cache-Control: max-age`, less
- * `Age`; one hour when it says nothing; never when it says `no-store` / `no-cache` / `max-age=0`);
- * `airlinePolicies` uses the storage‑backed response cache of `http` (one hour, unless the server
- * grants less); the other reads are fresh unless the caller passes `opts.cache`. Logical keys are `<name>[:<id>]:<locale>[:<market>]
- * [:<currency>][:<query>]`, so an answer is never served in another language, market or currency,
- * and `invalidate(key?)` drops everything, one function (`'policy'`) or one record
- * (`'policy:terms'`). It must not keep module‑level mutable state, start timers or listeners, touch
- * `window` / `document` / storage directly, call `fetch` itself, emit events of its own (the store
- * emits `state:change`), log through `console`, or throw anything but the classes of
- * `src/errors/index.js`.
+ * announcements — plus `invalidate`. Every read is a GET through `ctx.http` (tag `content`; the
+ * in‑flight dedupe of the client is used only where sharing a request cannot answer a read wrongly:
+ * not across scopes, not past an invalidation, not for a read carrying the caller's `signal`) whose
+ * answer is converted to the documented shape (unknown members dropped, money kept as decimal
+ * strings). `banners`, `deals` and `policy` are kept in the `content` slice
+ * (`{ cache: { [key]: { data, expiresAt } } }`, memory only) for the lifetime the server grants
+ * (`Cache-Control: max-age`, less `Age`; one hour when it says nothing; never when it says
+ * `no-store` / `no-cache` / `max-age=0`); `airlinePolicies` uses the storage‑backed response cache
+ * of `http` (one hour, unless the server grants less); the other reads are fresh unless the caller
+ * passes `opts.cache`. Logical keys are `<name>[:<id>]:<locale>[:<market>][:<currency>][:<query>]`,
+ * and the locale / market / currency a key names are the ones the request is sent with (pinned as
+ * `Accept-Language` / `X-Market` / `X-Currency` when they come from `prefs`; a caller's own header
+ * wins and is what the key names), so an answer is never kept or served in another language, market
+ * or currency — not even when the prefs change while the request is on its way. `invalidate(key?)`
+ * drops everything, one function (`'policy'`) or one record (`'policy:terms'`); a read it overtakes
+ * still answers its caller but is not kept, and neither is an answer that arrives after the one of
+ * a later read of the same record. It must not keep module‑level mutable state (the reads in flight
+ * are tracked per instance), start timers or listeners, touch `window` / `document` / storage
+ * directly, call `fetch` itself, emit events of its own (the store emits `state:change`), log
+ * through `console`, do float arithmetic on money, convert a timestamp to another zone, or throw
+ * anything but the classes of `src/errors/index.js`.
  */
 
 import { AbortError, NotFoundError, ValidationError } from '../errors/index.js';
+import { money } from '../utils/money.js';
 import { clone, deepEqual, deepFreeze, isPlainObject, stableStringify } from '../utils/object.js';
 import { isIata } from '../utils/validation.js';
 
@@ -256,6 +265,24 @@ import { isIata } from '../utils/validation.js';
  *   the response cache of `http`; `none`: fresh unless the caller passes `opts.cache`
  */
 
+/**
+ * The locale / market / currency one read is sent in.
+ * @typedef {Object} ReadScope
+ * @property {string[]} parts  one key segment per dimension the read varies with (`'-'`: none)
+ * @property {Record<string, string>} headers  headers pinning the dimensions taken from `prefs`
+ */
+
+/**
+ * One read on the wire.
+ * @typedef {Object} Flight
+ * @property {string} path  path of the request (`http` shares in‑flight GETs by URL, headers aside)
+ * @property {string} scope  the scope segments of the read, joined
+ * @property {string} logical  logical key of the read
+ * @property {string} [stored]  key the answer is kept under (slice or response cache), when kept
+ * @property {number} seq  start order within the module
+ * @property {boolean} stale  overtaken by `invalidate`, or by a later read that answered first
+ */
+
 const SLICE = 'content';
 const TAG = 'content';
 /** Prefix of the logical keys handed to the response cache of `http`. */
@@ -263,6 +290,14 @@ const HTTP_CACHE_PREFIX = 'content:';
 const HOUR_MS = 60 * 60 * 1000;
 /** Lifetime of an answer the server gives no `Cache-Control` lifetime for. */
 const DEFAULT_TTL_MS = HOUR_MS;
+/** Longest lifetime taken from a `Cache-Control: max-age` (an absurd one must not pin an entry). */
+const MAX_SERVER_TTL_MS = 365 * 24 * HOUR_MS;
+/** The dimensions an answer may vary with: `vary` flag, pref / query parameter, request header. */
+const SCOPES = Object.freeze([
+  Object.freeze({ flag: 'l', pref: 'locale', param: 'locale', header: 'Accept-Language' }),
+  Object.freeze({ flag: 'm', pref: 'market', param: 'market', header: 'X-Market' }),
+  Object.freeze({ flag: 'c', pref: 'currency', param: '', header: 'X-Currency' }),
+]);
 /** Entries kept in `content.cache`; beyond it the ones expiring first are dropped. */
 const MAX_ENTRIES = 200;
 const MAX_LIMIT = 50;
@@ -289,6 +324,8 @@ const LANG_RE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
 const MARKET_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/;
 const AIRLINE_RE = /^[A-Za-z0-9]{2,3}$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DECIMAL_RE = /^-?\d+(\.\d+)?$/;
+const CURRENCY_RE = /^[A-Za-z]{3}$/;
 const MAX_AGE_RE = /^max-age\s*=\s*"?(\d+)"?$/;
 const REGEXP_SPECIALS_RE = /[.*+?^${}()|[\]\\]/g;
 
@@ -352,8 +389,69 @@ function bag(value, path, issues) {
 }
 
 /**
- * The trailing `RequestOpts` of a network function (never mutated). `cache` is checked here, before
- * any request: `false`, or `{ ttlMs ≥ 1, key? }`.
+ * @param {unknown} v
+ * @returns {boolean} whether `v` reads like a `Headers` (`get` and `forEach`)
+ */
+function isHeadersLike(v) {
+  const h = /** @type {any} */ (v);
+  return (
+    !!h && typeof h === 'object' && typeof h.get === 'function' && typeof h.forEach === 'function'
+  );
+}
+
+/**
+ * The caller's headers as a plain object of their own (a `Headers` is read out, never kept).
+ * @param {unknown} headers  nil, a plain object or a `Headers`
+ * @returns {Record<string, string>}
+ */
+function plainHeaders(headers) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  if (isHeadersLike(headers)) {
+    /** @type {Headers} */ (headers).forEach((value, name) => {
+      out[name] = value;
+    });
+  } else if (isPlainObject(headers)) {
+    for (const [name, value] of Object.entries(headers)) {
+      if (!isNil(value)) out[name] = String(value);
+    }
+  }
+  return out;
+}
+
+/**
+ * Case‑insensitive read of one header.
+ * @param {Record<string, string>} headers
+ * @param {string} name
+ * @returns {string|undefined} its trimmed non‑empty value
+ */
+function headerOf(headers, name) {
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower) return str(value);
+  }
+  return undefined;
+}
+
+/**
+ * `headers` with each of `pinned` set, in place of any header of that name, whatever its case.
+ * @param {Record<string, string>} headers
+ * @param {Record<string, string>} pinned
+ * @returns {Record<string, string>} a new object
+ */
+function withHeaders(headers, pinned) {
+  const out = { ...headers };
+  for (const [name, value] of Object.entries(pinned)) {
+    const lower = name.toLowerCase();
+    for (const key of Object.keys(out)) if (key.toLowerCase() === lower) delete out[key];
+    out[name] = value;
+  }
+  return out;
+}
+
+/**
+ * The trailing `RequestOpts` of a network function (never mutated). `query`, `headers` and `cache`
+ * are checked here, before any request: `cache` is `false`, or `{ ttlMs ≥ 1, key? }`.
  * @param {unknown} opts
  * @returns {RequestOpts}
  * @throws {ValidationError}
@@ -364,6 +462,9 @@ function requestOpts(opts) {
   const o = /** @type {RequestOpts} */ (opts);
   if (!isNil(o.query) && !isPlainObject(o.query)) {
     fail([issue('opts.query', 'type', 'opts.query must be an object')]);
+  }
+  if (!isNil(o.headers) && !isPlainObject(o.headers) && !isHeadersLike(o.headers)) {
+    fail([issue('opts.headers', 'type', 'opts.headers must be an object')]);
   }
   const cache = /** @type {unknown} */ (o.cache);
   if (!isNil(cache) && cache !== false) {
@@ -452,8 +553,9 @@ function defined(o) {
 }
 
 /**
- * Lifetime the server grants an answer: `Cache-Control: max-age` less `Age`, `0` for `no-store` /
- * `no-cache` (it cannot be revalidated here), `undefined` when the server says nothing.
+ * Lifetime the server grants an answer: `Cache-Control: max-age` less `Age` (one year at most),
+ * `0` for `no-store` / `no-cache` (it cannot be revalidated here), `undefined` when the server says
+ * nothing.
  * @param {unknown} headers
  * @returns {number|undefined} ms
  */
@@ -471,17 +573,34 @@ function serverTtlMs(headers) {
   if (!maxAge) return undefined;
   const age = Number(h.get('age'));
   const seconds = Number(maxAge[1]) - (Number.isFinite(age) && age > 0 ? age : 0);
-  return Math.max(0, seconds) * 1000;
+  return Math.min(Math.max(0, seconds) * 1000, MAX_SERVER_TTL_MS);
 }
 
 // ── wire → domain converters (documented members only) ───────────────────────────────────────────
 
-/** @param {unknown} raw @returns {Money|undefined} */
+/**
+ * A wire amount as `Money`: a plain decimal string is kept as the backend wrote it, a JSON number
+ * goes through `utils/money` (exact decimal text at the precision of the currency — never the
+ * float's own `0.30000000000000004` or `1e+21`); anything else, or a currency that is not a
+ * three‑letter code, is no money.
+ * @param {unknown} raw
+ * @returns {Money|undefined}
+ */
 function toMoney(raw) {
   if (!isPlainObject(raw)) return undefined;
-  const amount = typeof raw.amount === 'number' ? String(raw.amount) : str(raw.amount);
   const currency = str(raw.currency);
-  return amount && currency ? { amount, currency: currency.toUpperCase() } : undefined;
+  if (!currency || !CURRENCY_RE.test(currency)) return undefined;
+  if (typeof raw.amount === 'number') {
+    try {
+      return money(raw.amount, currency);
+    } catch {
+      return undefined;
+    }
+  }
+  const amount = str(raw.amount);
+  return amount && DECIMAL_RE.test(amount)
+    ? { amount, currency: currency.toUpperCase() }
+    : undefined;
 }
 
 /** @param {unknown} raw @returns {string[]|undefined} the non‑empty strings of a list */
@@ -934,6 +1053,9 @@ export function createContentModule(ctx) {
   ctx.store.registerSlice(SLICE, { initial: INITIAL });
 
   let destroyed = false;
+  /** The reads on the wire; each leaves the set when its request settles. @type {Set<Flight>} */
+  const flights = new Set();
+  let started = 0;
 
   // ── context reads ──
 
@@ -965,28 +1087,51 @@ export function createContentModule(ctx) {
   // ── cache keys ──
 
   /**
-   * Logical key of one read: `<name>[:<id>][:<locale>][:<market>][:<currency>][:<query>]`. Locale
-   * and market are the ones of the query when it names them, else the client's; `<query>` is the
-   * stable JSON of what is left of the query (omitted when nothing is).
+   * The locale / market / currency one read is sent in, for each dimension it varies with: the
+   * query parameter when the read names one, else the caller's own header, else the pref of the
+   * client. A pref is pinned as the header of the request, so the request and its key cannot part
+   * when the prefs change before the request leaves (the locale interceptor of `http` reads them
+   * later, and leaves a header that is already there alone).
    * @param {ReadSpec} spec
    * @param {Record<string, unknown>} query  final query (the caller's extra one included)
+   * @param {Record<string, string>} sent  the caller's own headers
+   * @returns {ReadScope}
+   */
+  function scopeOf(spec, query, sent) {
+    const p = prefs();
+    /** @type {string[]} */
+    const parts = [];
+    /** @type {Record<string, string>} */
+    const headers = {};
+    for (const dimension of SCOPES) {
+      if (!spec.vary.includes(dimension.flag)) continue;
+      const asked = dimension.param ? str(query[dimension.param]) : undefined;
+      const own = headerOf(sent, dimension.header);
+      const pref = str(p[dimension.pref]);
+      if (!asked && !own && pref) headers[dimension.header] = pref;
+      parts.push(asked || own || pref || '-');
+    }
+    return { parts, headers };
+  }
+
+  /**
+   * Logical key of one read: `<name>[:<id>][:<locale>][:<market>][:<currency>][:<query>]`, the
+   * middle segments being its scope; `<query>` is the stable JSON of what is left of the query
+   * (omitted when nothing is).
+   * @param {ReadSpec} spec
+   * @param {Record<string, unknown>} query  final query (the caller's extra one included)
+   * @param {ReadScope} scope
    * @returns {string}
    */
-  function logicalKey(spec, query) {
-    const p = prefs();
+  function logicalKey(spec, query, scope) {
     const rest = { ...query };
     const parts = [spec.name];
     if (spec.id) parts.push(spec.id);
     if (spec.idParam) delete rest[spec.idParam];
-    if (spec.vary.includes('l')) {
-      parts.push(str(rest.locale) || str(p.locale) || '-');
-      delete rest.locale;
+    for (const dimension of SCOPES) {
+      if (dimension.param && spec.vary.includes(dimension.flag)) delete rest[dimension.param];
     }
-    if (spec.vary.includes('m')) {
-      parts.push(str(rest.market) || str(p.market) || '-');
-      delete rest.market;
-    }
-    if (spec.vary.includes('c')) parts.push(str(p.currency) || '-');
+    parts.push(...scope.parts);
     const identity = stableStringify(defined(rest));
     if (identity !== '{}') parts.push(identity);
     return parts.join(':');
@@ -997,18 +1142,17 @@ export function createContentModule(ctx) {
    * caller disabled it or the read is fresh by default, the caller's own `{ ttlMs, key }` when it
    * names a key, else the TTL (the caller's, or one hour) under `content:<logical key>`.
    * @param {ReadSpec} spec
-   * @param {Record<string, unknown>} query
+   * @param {string} logical  logical key of the read
    * @param {RequestOpts['cache']} given  the caller's `opts.cache`
-   * @returns {RequestOpts['cache']}
+   * @returns {false|{ ttlMs: number, key: string }}
    */
-  function httpCacheOptions(spec, query, given) {
+  function httpCacheOptions(spec, logical, given) {
     if (given === false) return false;
     const custom = isPlainObject(given) ? given : undefined;
     if (!custom && spec.mode !== 'storage') return false;
-    if (custom && str(custom.key)) return { ...custom };
     return {
       ttlMs: custom ? custom.ttlMs : DEFAULT_TTL_MS,
-      key: `${HTTP_CACHE_PREFIX}${logicalKey(spec, query)}`,
+      key: (custom && str(custom.key)) || `${HTTP_CACHE_PREFIX}${logical}`,
     };
   }
 
@@ -1033,8 +1177,13 @@ export function createContentModule(ctx) {
       SLICE,
       (/** @type {ContentState} */ s) => {
         const previous = s && isPlainObject(s.cache) ? s.cache : {};
+        // Only entries that can still be served: a malformed one (no numeric expiry) goes too.
         let kept = Object.entries(previous).filter(
-          ([k, entry]) => k !== key && isPlainObject(entry) && entry.expiresAt > now
+          ([k, entry]) =>
+            k !== key &&
+            isPlainObject(entry) &&
+            num(entry.expiresAt) !== undefined &&
+            entry.expiresAt > now
         );
         if (kept.length >= MAX_ENTRIES) {
           kept = kept.sort((a, b) => b[1].expiresAt - a[1].expiresAt).slice(0, MAX_ENTRIES - 1);
@@ -1070,15 +1219,71 @@ export function createContentModule(ctx) {
   // ── network ──
 
   /**
+   * Remove one entry of the response cache of `http`; a failing cache store is logged, never
+   * thrown. Effects: storage cache.
+   * @param {string} key  logical key of the entry
+   */
+  function dropResponse(key) {
+    try {
+      ctx.http.cache.invalidate(key);
+    } catch (e) {
+      ctx.logger?.debug?.('content: cache invalidation failed', { error: e });
+    }
+  }
+
+  /**
+   * Send the request of one read. `http` shares an in‑flight GET by URL, whatever its headers and
+   * whoever may cancel it, so the read asks for a request of its own (`dedupe: false`) when
+   * sharing could answer it wrongly: while another read of the same path is on its way in another
+   * scope (it would be answered in that one's language, market or currency) or was overtaken by
+   * `invalidate` (it would be answered with what was asked before), and whenever the caller passes
+   * a `signal` — a shared request dies with the caller that started it, so the abort of one caller
+   * would reject the others, and a read started right after an abort would join the dying request.
+   * The read is tracked in `flights` until the request settles. Effects: net.
+   * @param {Flight} flight
+   * @param {RequestOpts} options
+   * @returns {Promise<import('../http/client.js').HttpResult<any>>}
+   */
+  async function send(flight, options) {
+    let alone = !isNil(options.signal);
+    for (const other of flights) {
+      if (other.path === flight.path && (other.scope !== flight.scope || other.stale)) alone = true;
+    }
+    flights.add(flight);
+    try {
+      return await ctx.http.get(flight.path, alone ? { ...options, dedupe: false } : options);
+    } finally {
+      flights.delete(flight);
+    }
+  }
+
+  /**
+   * The answer of `flight` was just kept under `key`: the reads of that key that started earlier
+   * and are still on their way would bring an older answer, which must not replace it. An answer
+   * shared with the request of another read (`deduped`) overtakes nothing — that read does.
+   * @param {Flight} flight
+   * @param {string} key
+   * @param {import('../http/client.js').HttpResult<any>} res
+   */
+  function supersede(flight, key, res) {
+    if (isPlainObject(res.meta) && res.meta.deduped === true) return;
+    for (const other of flights) {
+      if (other.seq < flight.seq && other.stored === key) other.stale = true;
+    }
+  }
+
+  /**
    * One GET of the module: endpoint key → path, the function's query over the caller's extra
-   * `opts.query`, tag `content` unless the caller set one. Mode `state`: a fresh entry of
-   * `content.cache` answers without a request (unless `opts.cache === false`, which forces a fresh
-   * read that replaces the entry); the converted answer is kept for the caller's `opts.cache.ttlMs`,
-   * else the lifetime the server grants, else one hour — and never (an older entry is dropped) when
-   * the server forbids keeping it. Modes `storage` / `none`: the response cache of `http` under
-   * explicit options; that cache takes its lifetime before the answer is known, so an answer the
-   * server forbids keeping, or grants less than the default hour for, is removed from it again.
-   * The caller always receives its own copy.
+   * `opts.query`, the scope headers under the caller's own, tag `content` unless the caller set
+   * one. Mode `state`: a fresh entry of `content.cache` answers without a request (unless
+   * `opts.cache === false`, which forces a fresh read that replaces the entry); the converted
+   * answer is kept for the caller's `opts.cache.ttlMs`, else the lifetime the server grants, else
+   * one hour — and never (an older entry is dropped) when the server forbids keeping it. Modes
+   * `storage` / `none`: the response cache of `http` under explicit options; that cache takes its
+   * lifetime before the answer is known, so an answer the server forbids keeping, or grants less
+   * than the default hour for, or that holds no record, is removed from it again. In every mode an
+   * answer overtaken by `invalidate`, or by the answer of a later read of the same key, still goes
+   * to its caller but is not kept. The caller always receives its own copy.
    * Effects: net · state `content.cache` (mode `state`) · storage cache (other modes).
    * @template T
    * @param {ReadSpec} spec
@@ -1087,34 +1292,56 @@ export function createContentModule(ctx) {
    * @returns {Promise<T>}
    */
   async function read(spec, opts, convert) {
-    const { cache: given, query: extra, ...rest } = opts;
+    const { cache: given, query: extra, headers: sent, ...rest } = opts;
     const query = { ...(isPlainObject(extra) ? extra : {}), ...spec.query };
     const path = ctx.endpoints.get(spec.endpoint, spec.params);
     const custom = isPlainObject(given) ? given : undefined;
+    const own = plainHeaders(sent);
+    const scope = scopeOf(spec, query, own);
+    const logical = logicalKey(spec, query, scope);
+    const headers = withHeaders(own, scope.headers);
+    const request = { tag: TAG, ...rest, headers, query };
+    started += 1;
+    /** @type {Flight} */
+    const flight = { path, scope: scope.parts.join(':'), logical, seq: started, stale: false };
 
     if (spec.mode !== 'state') {
-      const cacheOpts = httpCacheOptions(spec, query, given);
-      const res = await ctx.http.get(path, { tag: TAG, ...rest, query, cache: cacheOpts });
-      if (isPlainObject(cacheOpts) && res.fromCache !== true) {
-        const granted = serverTtlMs(res.headers);
-        if (granted === 0 || (!custom && granted !== undefined && granted < cacheOpts.ttlMs)) {
-          ctx.http.cache.invalidate(/** @type {string} */ (cacheOpts.key));
-        }
+      const cacheOpts = httpCacheOptions(spec, logical, given);
+      const kept = cacheOpts ? cacheOpts.key : undefined;
+      flight.stored = kept;
+      const res = await send(flight, { ...request, cache: cacheOpts });
+      /** @type {T} */
+      let answer;
+      try {
+        answer = convert(res.data, res);
+      } catch (e) {
+        if (kept) dropResponse(kept);
+        throw e;
       }
-      return convert(res.data, res);
+      if (cacheOpts && kept && res.fromCache !== true) {
+        const granted = serverTtlMs(res.headers);
+        const short = !custom && granted !== undefined && granted < cacheOpts.ttlMs;
+        if (flight.stale || granted === 0 || short) dropResponse(kept);
+        else supersede(flight, kept, res);
+      }
+      return answer;
     }
 
-    const key = (custom && str(custom.key)) || logicalKey(spec, query);
+    const key = (custom && str(custom.key)) || logical;
     if (given !== false) {
       const hit = freshEntry(key);
       if (hit) return /** @type {T} */ (clone(hit.data));
     }
-    const res = await ctx.http.get(path, { tag: TAG, ...rest, query, cache: false });
+    flight.stored = key;
+    const res = await send(flight, { ...request, cache: false });
     const data = deepFreeze(convert(res.data, res));
-    const granted = serverTtlMs(res.headers);
-    const ttlMs = granted === 0 ? 0 : custom ? custom.ttlMs : (granted ?? DEFAULT_TTL_MS);
-    if (ttlMs > 0) writeEntry(spec.name, key, data, ctx.now() + ttlMs);
-    else if (!destroyed) removeEntries((k) => k === key, `content/${spec.name}`);
+    if (!destroyed && !flight.stale) {
+      const granted = serverTtlMs(res.headers);
+      const ttlMs = granted === 0 ? 0 : custom ? custom.ttlMs : (granted ?? DEFAULT_TTL_MS);
+      if (ttlMs > 0) writeEntry(spec.name, key, data, ctx.now() + ttlMs);
+      else removeEntries((k) => k === key, `content/${spec.name}`);
+      supersede(flight, key, res);
+    }
     return clone(data);
   }
 
@@ -1598,7 +1825,9 @@ export function createContentModule(ctx) {
    * Forget cached content: everything without a key, else the entries whose logical key is `key`
    * or starts with `key:` — `'banners'`, `'banners:home_hero'`, `'policy:terms'`,
    * `'airlinePolicies:AI'`, a function name for reads cached through `opts.cache`, or the caller's
-   * own `opts.cache.key` (a leading `content:` is accepted). The next read goes to the network.
+   * own `opts.cache.key` (a leading `content:` is accepted). The next read goes to the network,
+   * with a request of its own; a read of a forgotten key that is still on its way answers its
+   * caller but is not kept (it was asked before the invalidation).
    * Effects: state `content.cache` · storage cache.
    * @param {string} [key]
    * @returns {void}
@@ -1606,6 +1835,7 @@ export function createContentModule(ctx) {
    */
   function invalidate(key) {
     if (isNil(key)) {
+      overtake(() => true);
       removeEntries(() => true, 'content/invalidate');
       clearHttpCache(new RegExp(`^${HTTP_CACHE_PREFIX}`));
       return;
@@ -1618,9 +1848,23 @@ export function createContentModule(ctx) {
       : given;
     const matches = (/** @type {string} */ k) =>
       k === given || k === logical || k.startsWith(`${logical}:`);
+    overtake(matches);
     removeEntries(matches, 'content/invalidate');
     const escaped = logical.replace(REGEXP_SPECIALS_RE, '\\$&');
     clearHttpCache(new RegExp(`^${HTTP_CACHE_PREFIX}${escaped}(:|$)`), given);
+  }
+
+  /**
+   * Mark the reads on the wire whose logical key, or the key their answer is kept under, satisfies
+   * `matches`: what they bring was asked before the invalidation.
+   * @param {(key: string) => boolean} matches
+   */
+  function overtake(matches) {
+    for (const flight of flights) {
+      if (matches(flight.logical) || (flight.stored !== undefined && matches(flight.stored))) {
+        flight.stale = true;
+      }
+    }
   }
 
   /**
@@ -1631,10 +1875,10 @@ export function createContentModule(ctx) {
   function clearHttpCache(pattern, exact) {
     try {
       ctx.http.cache.clear(pattern);
-      if (exact) ctx.http.cache.invalidate(exact);
     } catch (e) {
       ctx.logger?.debug?.('content: cache invalidation failed', { error: e });
     }
+    if (exact) dropResponse(exact);
   }
 
   // ── lifecycle ──

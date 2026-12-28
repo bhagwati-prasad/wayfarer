@@ -1,8 +1,9 @@
 // Tests for src/modules/content.js (docs/api/04-reference-data.md §2): every documented function
 // against the mock CMS of src/mock/handlers/content.js (through the MSW server of test/setup.js),
 // plus inline handlers where the answer of the backend matters (conversion, cache headers) and a
-// controllable fake fetch where the timing of a request does (destroy). Each context and module is
-// destroyed after its test.
+// controllable fake fetch where the timing of a request does (prefs changing, invalidate() or a
+// later read overtaking a read on its way, destroy). Each context and module is destroyed after its
+// test.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { http as msw, HttpResponse } from 'msw';
 import { server } from '../setup.js';
@@ -189,6 +190,7 @@ function fakeBackend(auto) {
       new Promise((resolve, reject) => {
         const call = {
           url: String(url).replace(BASE, ''),
+          headers: new Headers(init.headers || {}),
           aborted: false,
           reason: undefined,
           respond: (data, headers = {}) =>
@@ -435,6 +437,17 @@ describe('content.banners', () => {
     expect(cached(t)['banners:private:en-IN:IN'].expiresAt).toBe(NOW + HOUR);
   });
 
+  it('caps an absurd max-age at one year', async () => {
+    const { t, content } = setup({}, false);
+    route('/v1/content/banners', [{ id: 'b1', title: 'One' }], {
+      'Cache-Control': `max-age=${'9'.repeat(400)}`,
+    });
+    await content.banners('checkout');
+    expect(cached(t)['banners:checkout:en-IN:IN'].expiresAt).toBe(NOW + 365 * DAY);
+    await content.banners('checkout');
+    expect(network(t)).toHaveLength(1);
+  });
+
   it.each([['no-store'], ['private, no-cache'], ['max-age=0'], ['max-age=60']])(
     'does not keep an answer the server forbids keeping (%s) and drops the older entry',
     async (cacheControl) => {
@@ -520,6 +533,9 @@ describe('content.banners', () => {
     await expectInvalid(t, () => content.banners('home_hero', {}, 'fast'), ['opts']);
     await expectInvalid(t, () => content.banners('home_hero', {}, { query: 'a=1' }), [
       'opts.query',
+    ]);
+    await expectInvalid(t, () => content.banners('home_hero', {}, { headers: 'X-Trace: 1' }), [
+      'opts.headers',
     ]);
     await expectInvalid(t, () => content.banners('home_hero', {}, { cache: true }), ['opts.cache']);
     await expectInvalid(t, () => content.banners('home_hero', {}, { cache: { ttlMs: 0 } }), [
@@ -671,12 +687,39 @@ describe('content.deals', () => {
         id: 'DEL-DXB-2027-03-05',
         origin: { code: 'DEL', type: 'airport' },
         destination: { code: 'DXB', type: 'city', name: 'Dubai', lat: 25.25 },
-        price: { amount: '18450.5', currency: 'INR' },
+        price: { amount: '18450.50', currency: 'INR' },
         returnDate: '2027-03-05',
         cabin: 'business',
         airline: 'EK',
         bookBy: '2027-02-01T00:00:00Z',
       },
+    ]);
+  });
+
+  it('keeps money as decimal strings: no float artefact, no malformed amount or currency', async () => {
+    const { content } = setup();
+    const deal = (to, price) => ({ origin: 'DEL', destination: to, price });
+    route('/v1/content/deals', [
+      deal('BOM', { amount: 0.1 + 0.2, currency: 'usd' }),
+      deal('GOI', { amount: 1e21, currency: 'INR' }),
+      deal('SIN', { amount: 4999, currency: 'JPY' }),
+      deal('DXB', { amount: ' 18450.00 ', currency: 'INR' }),
+      deal('BKK', { amount: '12.345', currency: 'inr' }),
+      deal('LHR', { amount: 'abc', currency: 'INR' }),
+      deal('JFK', { amount: '1e3', currency: 'INR' }),
+      deal('DOH', { amount: '1,000.00', currency: 'INR' }),
+      deal('CDG', { amount: 10, currency: 'rupees' }),
+      deal('FRA', { amount: null, currency: 'INR' }),
+      deal('KUL', { amount: true, currency: 'INR' }),
+    ]);
+    const list = await content.deals();
+    expect(list.map((d) => [d.destination.code, d.price])).toEqual([
+      ['BOM', { amount: '0.30', currency: 'USD' }],
+      ['GOI', { amount: '1000000000000000000000.00', currency: 'INR' }],
+      ['SIN', { amount: '4999', currency: 'JPY' }],
+      // A decimal string is kept as the backend wrote it.
+      ['DXB', { amount: '18450.00', currency: 'INR' }],
+      ['BKK', { amount: '12.345', currency: 'INR' }],
     ]);
   });
 
@@ -1397,6 +1440,18 @@ describe('content.airlinePolicies', () => {
     expect(network(t)).toHaveLength(2);
   });
 
+  it('does not keep an answer without a record in the response cache', async () => {
+    const { t, content } = setup({}, false);
+    const seen = route('/v1/content/airlines/:code/policies', (_request, n) =>
+      n === 1 ? null : { baggage: { summary: '7 kg' } }
+    );
+    expect(await rejection(content.airlinePolicies('AI'))).toBeInstanceOf(NotFoundError);
+    expect(t.storage.keys('cache:')).toEqual([]);
+    expect((await content.airlinePolicies('AI')).baggage).toEqual({ summary: '7 kg' });
+    expect(seen).toHaveLength(2);
+    expect(t.storage.keys('cache:')).toHaveLength(1);
+  });
+
   it('rejects with NotFoundError for an unknown airline and ValidationError for a bad code', async () => {
     const { t, content } = setup();
     const error = await rejection(content.airlinePolicies('ZZ'));
@@ -1435,7 +1490,7 @@ describe('content.airportInfo', () => {
     });
     expect(await content.airportInfo('XYZ')).toEqual({
       terminals: [{ code: 'T1', name: 'Terminal 1', airlines: ['AI'] }],
-      transfers: [{ type: 'bus', name: 'Bus 4', price: { amount: '2', currency: 'EUR' } }],
+      transfers: [{ type: 'bus', name: 'Bus 4', price: { amount: '2.00', currency: 'EUR' } }],
       lounges: [],
       tips: [],
     });
@@ -1677,15 +1732,20 @@ describe('content: request options', () => {
   it("does not mutate the caller's arguments", async () => {
     const { content } = setup();
     const options = Object.freeze({ from: 'del', limit: 2 });
+    const headers = new Headers({ 'X-Trace': 'abc' });
     const opts = Object.freeze({
       query: Object.freeze({ a: 1 }),
       cache: Object.freeze({ ttlMs: 5 }),
+      headers: Object.freeze({ 'X-Trace': 'abc' }),
     });
     await content.deals(options, opts);
     const query = Object.freeze({ ...TRIP, transitCountries: Object.freeze(['ae']) });
     await content.travelRequirements(query, opts);
+    await content.policy('terms', { headers });
     expect(options).toEqual({ from: 'del', limit: 2 });
     expect(query.transitCountries).toEqual(['ae']);
+    // The scope headers the module pins go on a copy, never on the caller's own Headers.
+    expect(Array.from(headers.keys())).toEqual(['x-trace']);
   });
 });
 
@@ -1821,14 +1881,245 @@ describe('content: cache housekeeping', () => {
       cache: {
         'policy:terms:en-IN:IN': { data: { version: 'stale' } },
         'policy:privacy:en-IN:IN': 'nonsense',
+        'policy:cookie:en-IN:IN': { data: { version: 'stale' }, expiresAt: '99999999999999' },
       },
     });
     expect((await content.policy('terms')).version).toBe('2026-09-01');
     expect((await content.policy('privacy')).version).toBe('2026-05-20');
+    // The entry with a text expiry is never served, and the first write swept it away.
+    expect(Object.keys(cached(t))).toEqual(['policy:terms:en-IN:IN', 'policy:privacy:en-IN:IN']);
     t.store.set('content', { cache: null });
     expect((await content.policy('refund')).version).toBe('2026-03-10');
     expect(Object.keys(cached(t))).toEqual(['policy:refund:en-IN:IN']);
     expect(() => content.invalidate()).not.toThrow();
+  });
+});
+
+// ── reads on their way: scope, invalidation, order of the answers ────────────────────────────────
+
+describe('content: reads on their way', () => {
+  const POLICY = (version, title = 'Terms') => ({ version, title, html: '<p>x</p>' });
+  const scopeOf = (headers) =>
+    ['accept-language', 'x-market', 'x-currency'].map((name) => headers.get(name));
+  /** The response cache of http: logical key → cached data. */
+  const stored = (t) =>
+    Object.fromEntries(
+      t.storage.keys('cache:').map((k) => [t.storage.get(k).key, t.storage.get(k).data])
+    );
+
+  it('sends a read in the scope its key names, even when the prefs change right after the call', async () => {
+    const { t, content } = setup();
+    const pending = content.policy('terms');
+    t.store.set('prefs', { locale: 'hi-IN' });
+    expect((await pending).title).toBe('Terms of use');
+    expect(cached(t)['policy:terms:en-IN:IN'].data.title).toBe('Terms of use');
+    expect((await content.policy('terms')).title).toBe('उपयोग की शर्तें');
+    expect(Object.keys(cached(t))).toEqual(['policy:terms:en-IN:IN', 'policy:terms:hi-IN:IN']);
+  });
+
+  it('pins the locale, market and currency of the key as the headers of the request', async () => {
+    const { t, content } = setup({}, false);
+    const seen = route('/v1/content/deals', []);
+    const pending = content.deals();
+    t.store.set('prefs', { locale: 'hi-IN', market: 'AE', currency: 'AED' });
+    await pending;
+    expect(scopeOf(seen[0].headers)).toEqual(['en-IN', 'IN', 'INR']);
+    expect(Object.keys(cached(t))).toEqual(['deals:en-IN:IN:INR']);
+    await content.deals();
+    expect(scopeOf(seen[1].headers)).toEqual(['hi-IN', 'AE', 'AED']);
+    expect(Object.keys(cached(t))).toEqual(['deals:en-IN:IN:INR', 'deals:hi-IN:AE:AED']);
+  });
+
+  it('never shares the request of a read sent in another language (slice)', async () => {
+    const backend = fakeBackend();
+    const { t, content } = setup({ fetch: backend.fetch }, false);
+    const english = content.policy('terms');
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(1));
+    t.store.set('prefs', { locale: 'hi-IN' });
+    const hindi = content.policy('terms');
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(2));
+    expect(backend.calls.map((c) => c.headers.get('accept-language'))).toEqual(['en-IN', 'hi-IN']);
+    backend.calls[1].respond(POLICY('1', 'शर्तें'));
+    backend.calls[0].respond(POLICY('1', 'Terms'));
+    expect((await english).title).toBe('Terms');
+    expect((await hindi).title).toBe('शर्तें');
+    expect(cached(t)['policy:terms:en-IN:IN'].data.title).toBe('Terms');
+    expect(cached(t)['policy:terms:hi-IN:IN'].data.title).toBe('शर्तें');
+  });
+
+  it('never shares the request of a read sent in another language (response cache)', async () => {
+    const backend = fakeBackend();
+    const { t, content } = setup({ fetch: backend.fetch }, false);
+    const english = content.airlinePolicies('AI');
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(1));
+    t.store.set('prefs', { locale: 'hi-IN' });
+    const hindi = content.airlinePolicies('AI');
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(2));
+    backend.calls[0].respond({ baggage: { summary: 'Seven kilos' } });
+    backend.calls[1].respond({ baggage: { summary: 'सात किलो' } });
+    expect((await english).baggage.summary).toBe('Seven kilos');
+    expect((await hindi).baggage.summary).toBe('सात किलो');
+    expect(stored(t)).toEqual({
+      'content:airlinePolicies:AI:en-IN': { baggage: { summary: 'Seven kilos' } },
+      'content:airlinePolicies:AI:hi-IN': { baggage: { summary: 'सात किलो' } },
+    });
+  });
+
+  it('still shares one request between identical reads in one scope', async () => {
+    const backend = fakeBackend();
+    const { t, content } = setup({ fetch: backend.fetch }, false);
+    const reads = [content.faq(), content.faq(), content.policy('terms'), content.policy('terms')];
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(2));
+    backend.calls[0].respond([]);
+    backend.calls[1].respond(POLICY('1'));
+    await Promise.all(reads);
+    expect(backend.calls.map((c) => c.url)).toEqual([
+      '/v1/content/faq',
+      '/v1/content/policies/terms',
+    ]);
+    expect(t.http.inflight()).toBe(0);
+  });
+
+  it("does not let one caller's abort reject the identical read of another caller", async () => {
+    const backend = fakeBackend();
+    const { t, content } = setup({ fetch: backend.fetch }, false);
+    const controller = new AbortController();
+    const cancelled = rejection(content.banners('checkout', {}, { signal: controller.signal }));
+    const kept = content.banners('checkout');
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(2));
+    controller.abort();
+    const error = await cancelled;
+    expect(error).toBeInstanceOf(AbortError);
+    expect(backend.calls.map((c) => c.aborted)).toEqual([true, false]);
+    backend.calls[1].respond([{ id: 'b1', title: 'One' }]);
+    expect(await kept).toEqual([{ id: 'b1', slot: 'checkout', title: 'One' }]);
+    expect(Object.keys(cached(t))).toEqual(['banners:checkout:en-IN:IN']);
+  });
+
+  it('gives a read started right after an abort (unmount, then mount) a request that lives', async () => {
+    const backend = fakeBackend();
+    const { content } = setup({ fetch: backend.fetch }, false);
+    const first = new AbortController();
+    const second = new AbortController();
+    const unmounted = rejection(content.policy('terms', { signal: first.signal }));
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(1));
+    first.abort();
+    // Same tick: the aborted request has not settled yet.
+    const mounted = content.policy('terms', { signal: second.signal });
+    expect(await unmounted).toBeInstanceOf(AbortError);
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(2));
+    backend.calls[1].respond(POLICY('1'));
+    expect((await mounted).version).toBe('1');
+  });
+
+  it("keys a read by the caller's own Accept-Language / X-Market / X-Currency header", async () => {
+    const { t, content } = setup();
+    const hindi = await content.policy('terms', { headers: { 'accept-language': 'hi' } });
+    expect(hindi.title).toBe('उपयोग की शर्तें');
+    expect((await content.policy('terms')).title).toBe('Terms of use');
+    expect(Object.keys(cached(t))).toEqual(['policy:terms:hi:IN', 'policy:terms:en-IN:IN']);
+
+    const seen = route('/v1/content/deals', []);
+    await content.deals({}, { headers: new Headers({ 'X-Market': 'AE', 'X-Currency': 'AED' }) });
+    expect(scopeOf(seen[0].headers)).toEqual(['en-IN', 'AE', 'AED']);
+    expect(Object.keys(cached(t))).toContain('deals:en-IN:AE:AED');
+    // A blank header of the caller names no scope: the one of the client is sent instead.
+    await content.deals({}, { headers: { 'accept-language': ' ', 'X-Trace': 'abc' } });
+    expect(scopeOf(seen[1].headers)).toEqual(['en-IN', 'IN', 'INR']);
+    expect(seen[1].headers.get('x-trace')).toBe('abc');
+  });
+
+  it('does not keep an answer invalidate() overtook; the next read gets a request of its own', async () => {
+    const backend = fakeBackend();
+    const { t, content } = setup({ fetch: backend.fetch }, false);
+    const before = content.policy('terms');
+    const untouched = content.policy('privacy');
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(2));
+    content.invalidate('policy:terms');
+    const after = content.policy('terms');
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(3));
+
+    backend.calls[0].respond(POLICY('old'));
+    backend.calls[1].respond(POLICY('p1', 'Privacy'));
+    // The overtaken read still answers its caller, but only the other one is kept.
+    expect((await before).version).toBe('old');
+    expect((await untouched).version).toBe('p1');
+    expect(Object.keys(cached(t))).toEqual(['policy:privacy:en-IN:IN']);
+
+    backend.calls[2].respond(POLICY('new'));
+    expect((await after).version).toBe('new');
+    expect(cached(t)['policy:terms:en-IN:IN'].data.version).toBe('new');
+    await tick();
+    expect(commits(t)).toEqual(['content/policy', 'content/policy']);
+  });
+
+  it('invalidate() without a key overtakes every read on its way', async () => {
+    const backend = fakeBackend();
+    const { t, content } = setup({ fetch: backend.fetch }, false);
+    const reads = [content.banners('checkout'), content.deals(), content.policy('terms')];
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(3));
+    content.invalidate();
+    backend.calls[0].respond([{ id: 'b1', title: 'One' }]);
+    backend.calls[1].respond([]);
+    backend.calls[2].respond(POLICY('1'));
+    const [banners, , policy] = await Promise.all(reads);
+    expect(banners).toEqual([{ id: 'b1', slot: 'checkout', title: 'One' }]);
+    expect(policy.version).toBe('1');
+    await tick();
+    expect(cached(t)).toEqual({});
+    expect(commits(t)).toEqual([]);
+  });
+
+  it('drops from the response cache of http an answer invalidate() overtook', async () => {
+    const backend = fakeBackend();
+    const { t, content } = setup({ fetch: backend.fetch }, false);
+    const before = content.airlinePolicies('AI');
+    const untouched = content.airlinePolicies('EK');
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(2));
+    content.invalidate('airlinePolicies:AI');
+    const after = content.airlinePolicies('AI');
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(3));
+    backend.calls[0].respond({ baggage: { summary: 'old' } });
+    backend.calls[1].respond({ baggage: { summary: 'ek' } });
+    expect((await before).baggage.summary).toBe('old');
+    await untouched;
+    expect(Object.keys(stored(t))).toEqual(['content:airlinePolicies:EK:en-IN']);
+    backend.calls[2].respond({ baggage: { summary: 'new' } });
+    expect((await after).baggage.summary).toBe('new');
+    expect(stored(t)['content:airlinePolicies:AI:en-IN']).toEqual({ baggage: { summary: 'new' } });
+  });
+
+  it('does not let a late answer replace the one of a later read (slice)', async () => {
+    const backend = fakeBackend();
+    const { t, content } = setup({ fetch: backend.fetch }, false);
+    const opts = { cache: false, dedupe: false };
+    const first = content.policy('terms', opts);
+    const second = content.policy('terms', opts);
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(2));
+    backend.calls[1].respond(POLICY('2'));
+    expect((await second).version).toBe('2');
+    backend.calls[0].respond(POLICY('1'));
+    expect((await first).version).toBe('1');
+    expect(cached(t)['policy:terms:en-IN:IN'].data.version).toBe('2');
+    await tick();
+    expect(commits(t)).toEqual(['content/policy']);
+  });
+
+  it('never serves from the response cache a late answer that a later read overtook', async () => {
+    const backend = fakeBackend();
+    const { t, content } = setup({ fetch: backend.fetch }, false);
+    const first = content.airlinePolicies('AI', { dedupe: false });
+    const second = content.airlinePolicies('AI', { dedupe: false });
+    await vi.waitFor(() => expect(backend.calls).toHaveLength(2));
+    backend.calls[1].respond({ baggage: { summary: 'newer' } });
+    await second;
+    expect(stored(t)['content:airlinePolicies:AI:en-IN']).toEqual({
+      baggage: { summary: 'newer' },
+    });
+    backend.calls[0].respond({ baggage: { summary: 'older' } });
+    expect((await first).baggage.summary).toBe('older');
+    // http stored the late answer over the newer one: the entry goes, rather than serve it.
+    expect(stored(t)).toEqual({});
   });
 });
 

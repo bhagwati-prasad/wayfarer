@@ -1,8 +1,9 @@
 // Tests for src/mock/handlers/content.js: every route of the in-memory CMS backend answers with the
 // shapes the content module documents ({ data } envelopes on success, RFC 9457 problem documents on
 // failure), the fixtures match those shapes, answers follow the locale / market / clock as the file
-// header says, the records are shared through options.db and the error scenarios are selectable.
-// Requests go through the MSW server of test/setup.js with plain fetch (no SDK code in between).
+// header says, the records are shared through options.db (looked up on every request, seeded again
+// after a reset, unreadable ones tolerated) and the error scenarios are selectable. Requests go
+// through the MSW server of test/setup.js with plain fetch (no SDK code in between).
 import { describe, it, expect, beforeEach } from 'vitest';
 import { server } from '../setup.js';
 import { createHandlers, handlers } from '../../src/mock/handlers/content.js';
@@ -662,6 +663,12 @@ describe('content handlers: deals', () => {
     expectInvalid(await call('/v1/content/deals?limit=0'), 'limit');
     expectInvalid(await call('/v1/content/deals?limit=51'), 'limit');
     expectInvalid(await call('/v1/content/deals?limit=two'), 'limit');
+    // Decimal digits only, whatever Number() would make of the text.
+    for (const limit of ['0x5', '1e1', '5.0', '-3', '%2B5']) {
+      expectInvalid(await call(`/v1/content/deals?limit=${limit}`), 'limit');
+    }
+    expect(await data('/v1/content/deals?limit=%205&market=IN')).toHaveLength(5);
+    expect((await data('/v1/content/deals?limit=&market=IN')).length).toBeGreaterThan(5);
     expectInvalid(await call('/v1/content/deals?theme=a%20b'), 'theme');
   });
 });
@@ -1155,6 +1162,116 @@ describe('content handlers: state', () => {
     expect(policiesFixture[0].i18n.hi.title).toBe('उपयोग की शर्तें');
   });
 
+  it('follows a db.reset(): the fixtures are seeded again and later changes still show', async () => {
+    const db = createMockDb({ now: () => NOW });
+    use({ db });
+    db.collection('content.policies').set('gdpr', { key: 'gdpr', version: '1', title: 'GDPR' });
+    db.collection('content.policies').delete('terms');
+    db.reset();
+    expect(db.has('content.policies')).toBe(false);
+
+    // Back to the fixtures, in the collections the db holds now.
+    expect((await data('/v1/content/policies/terms')).version).toBe(policiesFixture[0].version);
+    expectProblem(await call('/v1/content/policies/gdpr'), 404, 'NOT_FOUND');
+    expect(db.collection('content.policies').size).toBe(policiesFixture.length);
+    for (const [key, path] of Object.entries(SAMPLE)) {
+      expect((await call(path, { headers: { 'X-Market': 'IN' } })).status, key).toBe(200);
+    }
+    expect((await data('/v1/content/banners?slot=checkout&market=IN')).map((b) => b.id)).toEqual([
+      'bnr_checkout_protect',
+    ]);
+
+    // A record added after the reset is served; a collection a test emptied stays empty.
+    db.collection('content.policies').set('gdpr', { key: 'gdpr', version: '2', title: 'GDPR' });
+    expect((await data('/v1/content/policies/gdpr')).version).toBe('2');
+    db.collection('content.faq').clear();
+    expect(await data('/v1/content/faq')).toEqual([]);
+  });
+
+  it('skips a record that is not an object and reads loosely written ones', async () => {
+    const db = createMockDb({ now: () => NOW });
+    use({ db });
+    for (const name of ['banners', 'deals', 'offers', 'faq', 'announcements']) {
+      db.collection(`content.${name}`).set('broken', null);
+      db.collection(`content.${name}`).set('text', 'not a record');
+    }
+    db.collection('content.policies').set('broken', 'not a record');
+    db.collection('content.deals').set('bare', {
+      id: 'bare',
+      origin: 'del',
+      destination: null,
+      price: { amount: '100.00', currency: 'INR' },
+    });
+    db.collection('content.faq').set('untagged', {
+      id: 'untagged',
+      question: 'Q?',
+      answer: 'A',
+      tags: 7,
+    });
+    db.collection('content.announcements').set('odd', {
+      id: 'odd',
+      severity: 'constructor',
+      title: 'Odd severity',
+      message: 'Sorted last.',
+    });
+
+    const market = { headers: { 'X-Market': 'IN' } };
+    expect((await data('/v1/content/banners?slot=home_hero', market)).length).toBeGreaterThan(0);
+    expect((await data('/v1/content/offers', market)).length).toBeGreaterThan(0);
+    expect((await data('/v1/content/deals?from=DEL&limit=50', market)).map((d) => d.id)).toContain(
+      'bare'
+    );
+    expect(await data('/v1/content/deals?to=GOI&limit=50', market)).not.toContainEqual(
+      expect.objectContaining({ id: 'bare' })
+    );
+    expect((await data('/v1/content/faq?q=q')).map((f) => f.id)).toContain('untagged');
+    const notices = await data('/v1/content/announcements', market);
+    expect(notices[notices.length - 1].id).toBe('odd');
+    expectProblem(await call('/v1/content/policies/broken'), 404, 'NOT_FOUND');
+  });
+
+  it('answers unknown visa rules for a country whose rule record is incomplete', async () => {
+    const db = createMockDb({ now: () => NOW });
+    use({ db });
+    const rules = db.collection('content.travelRules');
+    rules.set('AE', { name: 'United Arab Emirates' });
+    let answer = await data(`${TRAVEL}?${TRIP}&transitCountries=QA`);
+    expectTravelRequirements(answer);
+    expect(answer.visa).toMatchObject({ type: 'unknown', required: true });
+
+    rules.set('AE', { visa: { default: { type: 'on_request', maxStayDays: 14 } }, health: 'none' });
+    rules.set('QA', { name: 'Qatar', transit: 'none' });
+    answer = await data(`${TRAVEL}?${TRIP}&transitCountries=QA`);
+    expectTravelRequirements(answer);
+    expect(answer.visa).toEqual({ type: 'unknown', maxStayDays: 14, required: true });
+    expect(answer.summary).toBe(
+      'Visa rules are not on file for IN passport holders travelling to AE.'
+    );
+    expect(answer.health).toEqual([]);
+    expect(answer.transit).toEqual([
+      { country: 'QA', visaRequired: false, description: expect.any(String) },
+    ]);
+
+    rules.set('AE', 'not a record');
+    answer = await data(`${TRAVEL}?${TRIP}`);
+    expect(answer.visa.type).toBe('unknown');
+  });
+
+  it('answers a problem document, not a bare exception, when a record cannot be read', async () => {
+    const db = createMockDb({ now: () => NOW });
+    use({ db });
+    db.collection('content.banners').set('trap', {
+      get slot() {
+        throw new Error('unreadable record');
+      },
+    });
+    const res = await call('/v1/content/banners?slot=home_hero');
+    expectProblem(res, 500, 'INTERNAL_ERROR');
+    expect(res.body.detail).toBe('The content mock failed: unreadable record');
+    // The other routes are unaffected.
+    expect((await call('/v1/content/faq')).status).toBe(200);
+  });
+
   it('resolves an airport it does not know through the shared places catalogue', async () => {
     const db = createMockDb({ now: () => NOW });
     use({ db });
@@ -1229,8 +1346,18 @@ describe('content handlers: error scenarios', () => {
     expect(echoed.body.requestId).toBe('req_abc');
     const first = await call('/v1/content/pages/nope');
     const second = await call('/v1/content/pages/nope');
-    expect(first.body.requestId).toBe('req_mock_2');
-    expect(second.body.requestId).toBe('req_mock_3');
+    expect(first.body.requestId).toBe('req_mock_1');
+    expect(second.body.requestId).toBe('req_mock_2');
+  });
+
+  it('takes the request ids from the id sequence of the db (no counter of its own)', async () => {
+    const db = createMockDb({ now: () => NOW });
+    use({ db });
+    expect((await call('/v1/content/pages/nope')).body.requestId).toBe('req_mock_1');
+    expect(db.nextId('req_mock')).toBe('req_mock_2');
+    expect((await call('/v1/content/pages/nope')).body.requestId).toBe('req_mock_3');
+    db.reset();
+    expect((await call('/v1/content/pages/nope')).body.requestId).toBe('req_mock_1');
   });
 });
 
