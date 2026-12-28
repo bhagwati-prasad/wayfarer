@@ -18,6 +18,7 @@ import {
   ConfigError,
   ConflictError,
   PaymentError,
+  StorageError,
   TimeoutError,
   UnsupportedError,
   ValidationError,
@@ -1348,23 +1349,37 @@ describe('redirect round trip', () => {
       current: {
         id: BOOKING,
         reference: 'WF7Q2K',
-        documents: [{ type: 'eticket', label: 'E-ticket', available: false }],
-        // Things that are not plain data never reach storage.
-        loadedAt: new Date(0),
-        index: new Map([['a', 1]]),
-        onChange: () => {},
-        score: Number.NaN,
-        tags: ['direct', undefined, () => {}],
-        travelers: [
-          {
-            firstName: 'Asha',
-            lastName: 'Rao',
-            knownTravelerNumber: 'KTN998877',
-            documents: [{ type: 'passport', number: 'P1234567' }],
-          },
-        ],
+        travelers: [{ firstName: 'Asha', lastName: 'Rao', dateOfBirth: '1990-04-12' }],
+        contact: { email: 'asha.rao@example.com', phone: '+919800000001' },
       },
       status: 'pending_payment',
+    });
+    t.store.registerSlice('offers', {
+      initial: { selection: { offerId: null, bySlice: {} }, byId: {} },
+    });
+    t.store.set('offers', {
+      selection: { offerId: 'off_1', bySlice: {} },
+      byId: {
+        off_1: {
+          id: 'off_1',
+          price: { total: { amount: '12500.00', currency: 'INR' } },
+          // Things that are not plain data never reach storage.
+          loadedAt: new Date(0),
+          index: new Map([['a', 1]]),
+          onChange: () => {},
+          score: Number.NaN,
+          tags: ['direct', undefined, () => {}],
+          // A traveler record loses its documents wherever it sits.
+          passengers: [
+            {
+              firstName: 'Asha',
+              lastName: 'Rao',
+              knownTravelerNumber: 'KTN998877',
+              documents: [{ type: 'passport', number: 'P1234567' }],
+            },
+          ],
+        },
+      },
     });
     const order = [];
     t.events.on('payment:redirecting', () => {
@@ -1387,10 +1402,9 @@ describe('redirect round trip', () => {
       'payment:actionRequired',
       'payment:redirecting',
     ]);
-    expect(t.emitted('payment:redirecting')[0].payload).toMatchObject({
-      url,
-      intent: result.intent,
-    });
+    const redirecting = t.emitted('payment:redirecting')[0].payload;
+    expect(redirecting).toMatchObject({ url, intent: result.intent, persisted: true });
+    expect(redirecting).not.toHaveProperty('error');
 
     expect(t.storage.get('payment.intent.id')).toBe('pi_0001');
     const saved = t.storage.get('payment.returnState');
@@ -1399,29 +1413,34 @@ describe('redirect round trip', () => {
       bookingId: BOOKING,
       slices: {
         payment: { status: 'requires_action', action: { type: 'redirect' } },
-        booking: { current: { id: BOOKING, reference: 'WF7Q2K' }, status: 'pending_payment' },
+        offers: { selection: { offerId: 'off_1', bySlice: {} } },
       },
     });
-    // No travel document, no gateway secret; booking documents (e-tickets) are kept.
+    // The booking itself carries traveler data: its id travels, the record is fetched again.
+    expect(Object.keys(saved.slices).sort()).toEqual(['offers', 'payment']);
     const text = JSON.stringify(saved);
+    for (const personal of ['WF7Q2K', '1990-04-12', 'asha.rao@example.com', '+919800000001']) {
+      expect(text).not.toContain(personal);
+    }
+    // No travel document, no gateway secret.
     expect(text).not.toContain('P1234567');
     expect(text).not.toContain('KTN998877');
     expect(text).not.toContain('cs_pi_0001');
-    expect(saved.slices.booking.current.documents).toHaveLength(1);
-    expect(saved.slices.booking.current).not.toHaveProperty('loadedAt');
-    expect(saved.slices.booking.current).not.toHaveProperty('index');
-    expect(saved.slices.booking.current).not.toHaveProperty('onChange');
-    expect(saved.slices.booking.current.score).toBeNull();
-    expect(saved.slices.booking.current.tags).toEqual(['direct', null, null]);
-    expect(saved.slices.booking.current.travelers[0]).toEqual({
-      firstName: 'Asha',
-      lastName: 'Rao',
-    });
+    const kept = saved.slices.offers.byId.off_1;
+    expect(kept).not.toHaveProperty('loadedAt');
+    expect(kept).not.toHaveProperty('index');
+    expect(kept).not.toHaveProperty('onChange');
+    expect(kept.score).toBeNull();
+    expect(kept.tags).toEqual(['direct', null, null]);
+    expect(kept.passengers[0]).toEqual({ firstName: 'Asha', lastName: 'Rao' });
 
     // ── the customer comes back: a new page, a new store, a new port, the same storage ──
     port.destroy();
     const t2 = makeContext({ guest: true });
     t2.store.registerSlice('booking', { initial: { current: null, status: null } });
+    t2.store.registerSlice('offers', {
+      initial: { selection: { offerId: null, bySlice: {} }, byId: {}, detailsById: {} },
+    });
     const onPaid = vi.fn(async (intent) => ({ id: intent.bookingId, status: 'ticketed' }));
     const port2 = createPayments({ gateways: [fakeGateway()], onPaid });
     cleanup.push(port2);
@@ -1435,9 +1454,12 @@ describe('redirect round trip', () => {
     expect(onPaid).toHaveBeenCalledWith(resumed.intent);
     expect(resumed.state).toEqual(saved.slices);
     expect(polls).toHaveLength(1);
-    // The snapshot was restored into the new store, then the fresh intent took over.
-    expect(t2.store.get('booking.current.reference')).toBe('WF7Q2K');
-    expect(t2.store.get('booking.status')).toBe('pending_payment');
+    // The snapshot was restored into the new store (tables it does not carry keep their initial
+    // value), then the fresh intent took over. The booking comes from `onPaid`, not from storage.
+    expect(t2.store.get('offers.selection')).toEqual({ offerId: 'off_1', bySlice: {} });
+    expect(t2.store.get('offers.byId.off_1.price.total.amount')).toBe('12500.00');
+    expect(t2.store.get('offers.detailsById')).toEqual({});
+    expect(t2.store.get('booking.current')).toBeNull();
     expect(port2.intent()).toBe(resumed.intent);
     expect(port2.status()).toBe('succeeded');
     expect(t2.store.get('payment.action')).toBeNull();
@@ -1447,6 +1469,161 @@ describe('redirect round trip', () => {
     expect(t.storage.get('payment.intent.id')).toBeUndefined();
     expect(await port2.resumeAfterRedirect()).toBeNull();
     expect(polls).toHaveLength(1);
+  });
+
+  it('saves the minimum: ids, the pick and the offers of the cart, never a catalogue', async () => {
+    const { t, port } = setup({ context: { authenticated: true } });
+    const offer = (id) => ({
+      id,
+      price: { total: { amount: '12500.00', currency: 'INR' } },
+      raw: { id, type: 'flight-offer', blob: 'x'.repeat(4000) },
+    });
+    const many = Object.fromEntries(
+      Array.from({ length: 200 }, (_, i) => [`off_${i}`, offer(`off_${i}`)])
+    );
+    const empty = { selection: { offerId: null, bySlice: {} }, byId: {} };
+    t.store.registerSlice('offers', {
+      initial: { ...empty, detailsById: {}, fareFamiliesById: {}, repriceById: {} },
+    });
+    t.store.set('offers', {
+      selection: { offerId: 'off_7', bySlice: { 0: 'off_3', 1: 'off_4' } },
+      byId: many,
+      detailsById: Object.fromEntries(Object.keys(many).map((id) => [id, { offer: many[id] }])),
+      fareFamiliesById: { off_7: [{ id: 'ff_1', offer: many.off_7 }] },
+      repriceById: { off_7: { offer: many.off_7, changed: false, at: 1 } },
+    });
+    t.store.registerSlice('search', { initial: { offers: { byId: {}, allIds: [] } } });
+    t.store.set('search', { offers: { byId: many, allIds: Object.keys(many) } });
+    t.store.registerSlice('itinerary', {
+      initial: { current: null, travelers: [], contact: null },
+    });
+    t.store.set('itinerary', {
+      // The cart was priced into an offer of its own.
+      current: { id: 'itn_1', offers: [{ id: 'off_9' }, { id: 'off_gone' }] },
+      travelers: [{ firstName: 'Asha', lastName: 'Rao', dateOfBirth: '1990-04-12' }],
+      contact: { email: 'asha.rao@example.com' },
+    });
+    t.store.registerSlice('booking', { initial: { current: null } });
+    t.store.set('booking', { current: { id: BOOKING, reference: 'WF7Q2K' } });
+    t.store.registerSlice('ancillaries', {
+      initial: { context: null, catalog: null, seatMapsBySegment: {}, selected: [], total: null },
+    });
+    t.store.set('ancillaries', {
+      context: { type: 'itinerary', id: 'itn_1' },
+      catalog: { services: Array.from({ length: 50 }, (_, i) => ({ id: `svc_${i}` })) },
+      seatMapsBySegment: { seg_1: { rows: Array.from({ length: 40 }, (_, i) => ({ row: i })) } },
+      selected: [{ id: 'sel_1', type: 'seat', seat: '12A', segmentId: 'seg_1' }],
+      total: { amount: '450.00', currency: 'INR' },
+    });
+    await port.methods(BOOKING);
+    await port.savedMethods.list();
+    expect(t.store.get('payment.savedMethods').length).toBeGreaterThan(0);
+
+    await port.pay(BOOKING, { method: 'netbanking', bankCode: 'HDFC' });
+
+    const saved = t.storage.get('payment.returnState');
+    expect(saved).toMatchObject({ intentId: 'pi_0001', bookingId: BOOKING });
+    expect(Object.keys(saved.slices).sort()).toEqual(['ancillaries', 'offers', 'payment']);
+    // payment: the intent and what was quoted; methods and saved instruments are fetched again.
+    expect(Object.keys(saved.slices.payment).sort()).toEqual([
+      'action',
+      'credits',
+      'intent',
+      'quote',
+      'status',
+    ]);
+    // offers: the pick, and the offers of the pick and of the cart — not the other 196.
+    expect(saved.slices.offers).toEqual({
+      selection: { offerId: 'off_7', bySlice: { 0: 'off_3', 1: 'off_4' } },
+      byId: { off_3: many.off_3, off_4: many.off_4, off_7: many.off_7, off_9: many.off_9 },
+    });
+    // ancillaries: what was chosen, not the catalogue or the seat maps.
+    expect(saved.slices.ancillaries).toEqual({
+      context: { type: 'itinerary', id: 'itn_1' },
+      selected: [{ id: 'sel_1', type: 'seat', seat: '12A', segmentId: 'seg_1' }],
+      total: { amount: '450.00', currency: 'INR' },
+    });
+    const text = JSON.stringify(saved);
+    // Four offers of ~4 kB each, where the whole slice is past 1.5 MB.
+    expect(text.length).toBeLessThan(25000);
+    expect(JSON.stringify(t.store.get('offers')).length).toBeGreaterThan(1500000);
+    for (const absent of ['Asha', 'asha.rao@example.com', 'WF7Q2K', 'svc_1', 'sm_']) {
+      expect(text).not.toContain(absent);
+    }
+  });
+
+  it('tells the caller before it navigates when the state could not be saved', async () => {
+    const { createStorage } = await import('../../src/storage/adapters.js');
+    const quota = () => {
+      const data = new Map();
+      return {
+        name: 'tiny',
+        getItem: (key) => (data.has(key) ? data.get(key) : null),
+        setItem: (key, value) => {
+          // Room for the intent id, not for the snapshot.
+          if (String(value).length > 120) {
+            throw Object.assign(new Error('The quota has been exceeded'), {
+              name: 'QuotaExceededError',
+            });
+          }
+          data.set(key, String(value));
+        },
+        removeItem: (key) => data.delete(key),
+        keys: () => [...data.keys()],
+      };
+    };
+    const cases = {
+      // A plain storage that throws when it is full.
+      throwing: () => {
+        const kept = new Map();
+        return {
+          get: (key) => kept.get(key),
+          set: (key, value) => {
+            if (key.endsWith('returnState')) throw new Error('QuotaExceededError');
+            kept.set(key, value);
+          },
+          remove: (key) => kept.delete(key),
+        };
+      },
+      // The SDK facade never throws: it falls back to memory, which the navigation wipes.
+      degraded: () => createStorage({ driver: quota(), namespace: 'wf' }),
+      // A storage that drops the write without a word.
+      silent: () => ({ get: () => undefined, set: () => {}, remove: () => {} }),
+    };
+    for (const [name, make] of Object.entries(cases)) {
+      const log = capture();
+      const storage = make();
+      const { t, port, navigate } = setup({ deps: { storage, logger: log.logger } });
+      const seen = [];
+      const onRedirect = vi.fn((_url, info) => {
+        seen.push(info);
+        // The host warns the customer and keeps the page instead of leaving without a way back.
+        return info.persisted;
+      });
+      const pending = port.pay(BOOKING, { method: 'netbanking', bankCode: 'HDFC' }, { onRedirect });
+      for (let i = 0; i < 2000 && seen.length === 0; i += 1) await pause(1);
+      expect(seen, name).toEqual([{ persisted: false }]);
+      expect(navigate, name).not.toHaveBeenCalled();
+      const event = t.emitted('payment:redirecting')[0].payload;
+      expect(event.persisted, name).toBe(false);
+      expect(event.error, name).toBeInstanceOf(StorageError);
+      expect(event.error.message, name).toMatch(/could not be saved/);
+      expect(
+        log.entries.filter((e) => e.level === 'warn').map((e) => e.message),
+        name
+      ).toContainEqual(expect.stringMatching(/could not persist/));
+      // The page stayed, so the port watched the payment to its end.
+      expect((await pending).intent.status, name).toBe('succeeded');
+    }
+
+    // Left alone, the port still navigates: a payment is not refused because storage is full.
+    const { t, port, navigate } = setup({ deps: { storage: cases.throwing() } });
+    const result = await port.pay(BOOKING, { method: 'netbanking', bankCode: 'HDFC' });
+    expect(result.intent.status).toBe('requires_action');
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(t.emitted('payment:redirecting')[0].payload.persisted).toBe(false);
+    // The intent id is small enough to have made it: the payment can still be resumed.
+    expect(await port.resumeAfterRedirect()).not.toBeNull();
   });
 
   it('onRedirect returning false suppresses the navigation and keeps polling', async () => {
@@ -1459,6 +1636,7 @@ describe('redirect round trip', () => {
     );
     expect(onRedirect).toHaveBeenCalledTimes(1);
     expect(onRedirect.mock.calls[0][0]).toMatch(/bank=ICIC/);
+    expect(onRedirect.mock.calls[0][1]).toEqual({ persisted: true });
     expect(navigate).not.toHaveBeenCalled();
     expect(result.intent.status).toBe('succeeded');
     expect(types(t)).toEqual([
@@ -2588,7 +2766,7 @@ describe('handleAction — other actions', () => {
     expect(t.emitted('payment:actionRequired')[0].payload.action).toEqual({ type: 'poll' });
   });
 
-  it('renders an HTML challenge with srcdoc and a QR image, and skips an unsafe deep link', async () => {
+  it('isolates an HTML challenge in a data: frame by default: opaque origin, no srcdoc', async () => {
     const { port } = setup({ port: { pollIntervalMs: 5 }, gateway: null });
     const host = domHost();
     const seen = [];
@@ -2599,20 +2777,116 @@ describe('handleAction — other actions', () => {
     );
     const card = await port.createIntent(BOOKING, { method: 'card' });
     const challenged = await port.confirm(card.id, { token: 'tok_ok' });
-    const html = '<form id="acs" method="post"></form>';
+    // Markup that would script the host page if it ran in a frame of the page's origin.
+    const html =
+      '<form id="acs" method="post" action="https://acs.example/creq"><input name="creq" value="é ✓ 100%"></form>' +
+      '<script>parent.document.title = "pwned"; document.forms.acs.submit()</script>';
     const paid = await port.handleAction(
       { ...challenged, action: { type: 'iframe', html } },
       { container: host }
     );
     expect(paid.status).toBe('succeeded');
     const frame = new JSDOM(seen[0]).window.document.querySelector('iframe');
-    expect(frame.getAttribute('srcdoc')).toBe(html);
-    expect(frame.hasAttribute('src')).toBe(false);
+    // A data: document has an opaque origin: it cannot reach the page that embeds it.
+    expect(frame.hasAttribute('srcdoc')).toBe(false);
+    expect(frame.hasAttribute('sandbox')).toBe(false);
+    const src = frame.getAttribute('src');
+    expect(src.startsWith('data:text/html;charset=utf-8,')).toBe(true);
+    expect(decodeURIComponent(src.slice('data:text/html;charset=utf-8,'.length))).toBe(html);
+    expect(src).not.toMatch(/[<>"\s]/);
+    expect(frame.getAttribute('title')).toBe('Payment authentication');
+    expect(frame.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(frame.getAttribute('allow')).toBe('payment *; publickey-credentials-get *');
+    expect(frame.className).toBe('wf-payment-action__frame');
     expect(host.innerHTML).toBe('');
+  });
 
+  it('actionHtmlMode: sandbox keeps srcdoc without allow-same-origin, srcdoc is the explicit opt-in', async () => {
+    const html = '<form id="acs" method="post"></form>';
+    const render = async (mode) => {
+      const { port } = setup({
+        port: { pollIntervalMs: 5, ...(mode ? { actionHtmlMode: mode } : {}) },
+        gateway: null,
+      });
+      const host = domHost();
+      const seen = [];
+      server.use(
+        msw.get(`${BASE}/v1/payments/:id`, () => {
+          seen.push(host.innerHTML);
+        })
+      );
+      const card = await port.createIntent(BOOKING, { method: 'card' });
+      const challenged = await port.confirm(card.id, { token: 'tok_ok' });
+      await port.handleAction(
+        { ...challenged, action: { type: 'iframe', html } },
+        { container: host }
+      );
+      expect(host.innerHTML).toBe('');
+      return new JSDOM(seen[0]).window.document.querySelector('iframe');
+    };
+
+    const sandboxed = await render('sandbox');
+    expect(sandboxed.getAttribute('srcdoc')).toBe(html);
+    expect(sandboxed.hasAttribute('src')).toBe(false);
+    const tokens = sandboxed.getAttribute('sandbox').split(' ');
+    expect(tokens).toEqual(['allow-forms', 'allow-scripts', 'allow-popups']);
+    expect(tokens).not.toContain('allow-same-origin');
+    expect(tokens).not.toContain('allow-top-navigation');
+
+    const trusted = await render('srcdoc');
+    expect(trusted.getAttribute('srcdoc')).toBe(html);
+    expect(trusted.hasAttribute('src')).toBe(false);
+    expect(trusted.hasAttribute('sandbox')).toBe(false);
+
+    for (const frame of [sandboxed, trusted]) {
+      expect(frame.getAttribute('title')).toBe('Payment authentication');
+      expect(frame.getAttribute('referrerpolicy')).toBe('no-referrer');
+      expect(frame.getAttribute('allow')).toBe('payment *; publickey-credentials-get *');
+    }
+
+    for (const bad of ['blob', 'SRCDOC', '', 1, true]) {
+      expect(() => createPayments({ actionHtmlMode: bad }), String(bad)).toThrow(ConfigError);
+    }
+  });
+
+  it('prefers the URL of a challenge over its markup and never sandboxes the issuer page', async () => {
+    const { port } = setup({ port: { pollIntervalMs: 5 }, gateway: null });
+    const host = domHost();
+    const seen = [];
+    server.use(
+      msw.get(`${BASE}/v1/payments/:id`, () => {
+        seen.push(host.innerHTML);
+      })
+    );
+    const card = await port.createIntent(BOOKING, { method: 'card' });
+    const challenged = await port.confirm(card.id, { token: 'tok_ok' });
+    await port.handleAction(
+      {
+        ...challenged,
+        action: { type: 'iframe', url: 'https://acs.example/challenge?id=1', html: '<p>x</p>' },
+      },
+      { container: host }
+    );
+    const frame = new JSDOM(seen[0]).window.document.querySelector('iframe');
+    expect(frame.getAttribute('src')).toBe('https://acs.example/challenge?id=1');
+    expect(frame.hasAttribute('srcdoc')).toBe(false);
+    expect(frame.hasAttribute('sandbox')).toBe(false);
+    expect(frame.getAttribute('title')).toBe('Payment authentication');
+    expect(frame.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(frame.getAttribute('allow')).toBe('payment *; publickey-credentials-get *');
+  });
+
+  it('renders a QR image for a UPI intent and skips an unsafe deep link', async () => {
+    const { port } = setup({ port: { pollIntervalMs: 5 }, gateway: null });
+    const host = domHost();
+    const seen = [];
+    server.use(
+      msw.get(`${BASE}/v1/payments/:id`, () => {
+        seen.push(host.innerHTML);
+      })
+    );
     const upi = await port.createIntent('bkg_2002', { method: 'upi' });
     const pending = await port.confirm(upi.id, { upiFlow: 'intent' });
-    seen.length = 0;
     const qr = 'data:image/png;base64,iVBORw0KGgo=';
     const done = await port.handleAction(
       { ...pending, action: { ...pending.action, qr, deepLink: 'javascript:alert(1)' } },
@@ -3649,27 +3923,32 @@ describe('sessions', () => {
 
   it('never persists a secret, however its key is spelled', async () => {
     const { t, port } = setup();
-    t.store.registerSlice('booking', { initial: { current: null } });
-    t.store.set('booking', {
-      current: {
-        id: BOOKING,
-        gateway: {
-          client_secret: 'cs_snake_1',
-          'Access-Token': 'at_dash_2',
-          sessionTokens: ['st_3'],
-          apiSecret: 'sec_4',
-          PASSWORD: 'pw_5',
-          orderId: 'order_keep',
-        },
-        travelers: [
-          {
-            firstName: 'Asha',
-            lastName: 'Rao',
-            discountEligibility: [
-              { subType: 'resident', certificateNumber: 'CERT-6', cardNumber: 'CARD-7' },
-            ],
+    t.store.registerSlice('offers', {
+      initial: { selection: { offerId: null, bySlice: {} }, byId: {} },
+    });
+    t.store.set('offers', {
+      selection: { offerId: 'off_1', bySlice: {} },
+      byId: {
+        off_1: {
+          id: 'off_1',
+          gateway: {
+            client_secret: 'cs_snake_1',
+            'Access-Token': 'at_dash_2',
+            sessionTokens: ['st_3'],
+            apiSecret: 'sec_4',
+            PASSWORD: 'pw_5',
+            orderId: 'order_keep',
           },
-        ],
+          travelers: [
+            {
+              firstName: 'Asha',
+              lastName: 'Rao',
+              discountEligibility: [
+                { subType: 'resident', certificateNumber: 'CERT-6', cardNumber: 'CARD-7' },
+              ],
+            },
+          ],
+        },
       },
     });
     await port.createIntent(BOOKING, { method: 'card' });
@@ -3728,14 +4007,19 @@ describe('sessions', () => {
 describe('resumeAfterRedirect — reloads and returns', () => {
   it('hands back an intent that was never confirmed at once, consuming the saved state once', async () => {
     const { t, port } = setup();
-    t.store.registerSlice('booking', { initial: { current: null } });
-    t.store.set('booking', { current: { id: BOOKING, reference: 'WF7Q2K' } });
+    const picked = {
+      selection: { offerId: 'off_1', bySlice: {} },
+      byId: { off_1: { id: 'off_1' } },
+    };
+    const unpicked = { selection: { offerId: null, bySlice: {} }, byId: {} };
+    t.store.registerSlice('offers', { initial: unpicked });
+    t.store.set('offers', picked);
     const intent = await port.createIntent(BOOKING, { method: 'card' });
     port.destroy();
 
     // The page is reloaded before the customer paid.
     const t2 = makeContext({ guest: true });
-    t2.store.registerSlice('booking', { initial: { current: null } });
+    t2.store.registerSlice('offers', { initial: unpicked });
     const onPaid = vi.fn();
     const port2 = createPayments({ gateways: [fakeGateway()], onPaid, pollIntervalMs: 5 });
     cleanup.push(port2);
@@ -3748,10 +4032,10 @@ describe('resumeAfterRedirect — reloads and returns', () => {
       clientSecret: 'cs_pi_0001',
     });
     expect(resumed.booking).toBeNull();
-    expect(resumed.state.booking.current.reference).toBe('WF7Q2K');
+    expect(resumed.state.offers).toEqual(picked);
     expect(onPaid).not.toHaveBeenCalled();
     expect(port2.intent()).toBe(resumed.intent);
-    expect(t2.store.get('booking.current.reference')).toBe('WF7Q2K');
+    expect(t2.store.get('offers')).toEqual(picked);
     expect(types(t2)).toEqual([]);
     // There is no result to wait for: one fetch, no poller.
     await pause(30);
@@ -3770,17 +4054,29 @@ describe('resumeAfterRedirect — reloads and returns', () => {
     expect(await port2.resumeAfterRedirect()).toBeNull();
   });
 
-  it('restores only its own slices from storage, and never a snapshot past its age', async () => {
+  it('restores only what it saves from storage, and never a snapshot past its age', async () => {
     const { t, port } = setup();
     const intent = await port.createIntent(BOOKING, { method: 'netbanking' });
     await port.confirm(intent.id, { bankCode: 'HDFC' });
     port.destroy();
+    // Storage is not trusted: whatever else sits in the record stays there.
     const tampered = t.storage.get('payment.returnState');
     t.storage.set('payment.returnState', {
       ...tampered,
       slices: {
-        ...tampered.slices,
+        payment: {
+          ...tampered.slices.payment,
+          methods: [{ id: 'pm_x', type: 'card', label: 'Free card', available: true }],
+          savedMethods: [{ id: 'sm_x', type: 'card', last4: '0000' }],
+          error: { message: 'planted' },
+        },
+        offers: {
+          selection: { offerId: 'off_1', bySlice: {} },
+          byId: { off_1: { id: 'off_1' } },
+          detailsById: { off_1: { planted: true } },
+        },
         booking: { current: { id: BOOKING, reference: 'WF7Q2K' } },
+        itinerary: { current: { id: 'itn_x' } },
         prefs: { currency: 'XXX' },
         bootstrap: { flags: { freeFlights: true } },
       },
@@ -3788,13 +4084,25 @@ describe('resumeAfterRedirect — reloads and returns', () => {
 
     const t2 = makeContext({ guest: true, config: { currency: 'INR' } });
     t2.store.registerSlice('booking', { initial: { current: null } });
+    t2.store.registerSlice('itinerary', { initial: { current: null } });
+    t2.store.registerSlice('offers', {
+      initial: { selection: { offerId: null, bySlice: {} }, byId: {}, detailsById: {} },
+    });
     const port2 = createPayments({ pollIntervalMs: 5 });
     cleanup.push(port2);
     port2.attach(depsOf(t2, { storage: t.storage }));
     const resumed = await port2.resumeAfterRedirect();
     expect(resumed.intent.status).toBe('succeeded');
-    expect(Object.keys(resumed.state).sort()).toEqual(['booking', 'payment']);
-    expect(t2.store.get('booking.current.reference')).toBe('WF7Q2K');
+    expect(Object.keys(resumed.state).sort()).toEqual(['offers', 'payment']);
+    expect(Object.keys(resumed.state.offers).sort()).toEqual(['byId', 'selection']);
+    expect(resumed.state.payment).not.toHaveProperty('methods');
+    expect(t2.store.get('offers.selection.offerId')).toBe('off_1');
+    expect(t2.store.get('offers.detailsById')).toEqual({});
+    expect(t2.store.get('payment.methods')).toBeNull();
+    expect(t2.store.get('payment.savedMethods')).toBeNull();
+    expect(t2.store.get('payment.error')).toBeNull();
+    expect(t2.store.get('booking.current')).toBeNull();
+    expect(t2.store.get('itinerary.current')).toBeNull();
     expect(t2.store.get('prefs.currency')).toBe('INR');
     expect(t2.store.get('bootstrap.flags')).not.toHaveProperty('freeFlights');
 
@@ -3807,7 +4115,7 @@ describe('resumeAfterRedirect — reloads and returns', () => {
           v: 1,
           at: Date.now() - 25 * 60 * 60 * 1000,
           intentId: 'pi_old',
-          slices: { booking: { current: { id: 'bkg_old', reference: 'OLD123' } } },
+          slices: { offers: { selection: { offerId: 'off_old', bySlice: {} } } },
         },
       ],
     ]);
@@ -3817,12 +4125,14 @@ describe('resumeAfterRedirect — reloads and returns', () => {
       remove: (key) => kept.delete(key),
     };
     const t3 = makeContext({ guest: true });
-    t3.store.registerSlice('booking', { initial: { current: null } });
+    t3.store.registerSlice('offers', {
+      initial: { selection: { offerId: null, bySlice: {} }, byId: {} },
+    });
     const port3 = createPayments();
     cleanup.push(port3);
     port3.attach(depsOf(t3, { storage }));
     expect(await port3.resumeAfterRedirect()).toBeNull();
-    expect(t3.store.get('booking.current')).toBeNull();
+    expect(t3.store.get('offers.selection.offerId')).toBeNull();
     expect([...kept.keys()]).toEqual([]);
   });
 
@@ -3890,6 +4200,87 @@ describe('resumeAfterRedirect — reloads and returns', () => {
     });
     // No result was waited for.
     expect(polls).toBe(1);
+  });
+
+  it('hands the return parameters to the gateway for an intent the backend never saw confirmed', async () => {
+    // A gateway-driven redirect: the vendor script left the page before the port could post the
+    // confirmation, so the backend intent is still `requires_confirmation` on return.
+    const adapter = fakeGateway({
+      handleAction: vi.fn(async () => ({
+        status: 'succeeded',
+        payload: { paymentIntentId: 'gw_9' },
+      })),
+    });
+    const { t, port } = setup({ gateway: adapter });
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    expect(intent.status).toBe('requires_confirmation');
+    port.destroy();
+
+    const t2 = makeContext({ guest: true });
+    const onPaid = vi.fn(async (paid) => ({ id: paid.bookingId, status: 'ticketed' }));
+    const port2 = createPayments({ gateways: [adapter], onPaid, pollIntervalMs: 5 });
+    cleanup.push(port2);
+    port2.attach(depsOf(t2, { storage: t.storage }));
+    const confirms = spy('post', '/v1/payments/:id/confirm');
+    const polls = spy('get', '/v1/payments/:id');
+    const resumed = await port2.resumeAfterRedirect({
+      url: `${RETURN_URL}?payment_intent=gw_9&redirect_status=succeeded&wf_intent=${intent.id}`,
+    });
+
+    expect(resumed.intent).toMatchObject({ id: intent.id, status: 'succeeded' });
+    expect(resumed.booking).toEqual({ id: BOOKING, status: 'ticketed' });
+    expect(adapter.handleAction).toHaveBeenCalledTimes(1);
+    // The return is handed over as the redirect it was, with the client secret of the intent.
+    expect(adapter.handleAction).toHaveBeenCalledWith(
+      {
+        type: 'redirect',
+        params: {
+          returnParams: { payment_intent: 'gw_9', redirect_status: 'succeeded' },
+          clientSecret: 'cs_pi_0001',
+        },
+      },
+      null
+    );
+    // The proof is posted; the result does not depend on polling.
+    expect(confirms.map((c) => c.body)).toEqual([{ gatewayPayload: { paymentIntentId: 'gw_9' } }]);
+    expect(polls).toHaveLength(1);
+    expect(types(t2)).toEqual(['payment:succeeded']);
+    expect(t.storage.get('payment.intent.id')).toBeUndefined();
+  });
+
+  it('keeps an unconfirmed intent open when the gateway has no proof: a reload is not a failure', async () => {
+    const unpaid = new PaymentError('Payment failed', { reason: 'declined' });
+    const adapter = fakeGateway({
+      handleAction: vi
+        .fn()
+        .mockResolvedValueOnce({
+          status: 'failed',
+          payload: { paymentIntentId: 'gw_1', error: unpaid },
+        })
+        .mockResolvedValueOnce({ status: 'cancelled' })
+        .mockRejectedValueOnce(new Error('vendor script unavailable')),
+    });
+    const { t, port } = setup({ gateway: adapter });
+    const intent = await port.createIntent(BOOKING, { method: 'card' });
+    const confirms = spy('post', '/v1/payments/:id/confirm');
+    const cancels = spy('post', '/v1/payments/:id/cancel');
+    for (let i = 0; i < 3; i += 1) {
+      // The page was reloaded with query parameters of its own: nothing happened at the gateway.
+      const resumed = await port.resumeAfterRedirect({ url: `${RETURN_URL}?step=payment` });
+      expect(resumed.intent).toMatchObject({ id: intent.id, status: 'requires_confirmation' });
+      expect(resumed.booking).toBeNull();
+    }
+    expect(adapter.handleAction).toHaveBeenCalledTimes(3);
+    expect(confirms).toEqual([]);
+    expect(cancels).toEqual([]);
+    expect(port.status()).toBe('requires_confirmation');
+    expect(t.store.get('payment.error')).toBeNull();
+    expect(types(t)).toEqual(['payment:intentCreated']);
+    // Without return parameters the adapter is not asked at all.
+    await port.resumeAfterRedirect({ url: RETURN_URL });
+    expect(adapter.handleAction).toHaveBeenCalledTimes(3);
+    // The checkout goes on with the same intent.
+    expect((await port.confirm(intent.id, { token: 'tok_frictionless' })).status).toBe('succeeded');
   });
 });
 

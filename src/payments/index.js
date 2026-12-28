@@ -28,6 +28,7 @@ import {
   NetworkError,
   NotFoundError,
   PaymentError,
+  StorageError,
   TimeoutError,
   UnsupportedError,
   ValidationError,
@@ -118,6 +119,14 @@ import { cardBrand as detectCardBrand, schemas, validate } from '../utils/valida
  *   `payment.intent.id` and `payment.returnState`).
  * @property {OnPaid} [onPaid]  Default booking step after a successful payment (`ui.onPaid` wins).
  * @property {number} [pollIntervalMs]  Delay between two status polls (default `2000`).
+ * @property {'data'|'sandbox'|'srcdoc'} [actionHtmlMode]  How the markup of a challenge
+ *   (`action.html`) is framed when no gateway adapter drives it. `'data'` (default): a `data:` URL
+ *   document — an opaque origin that cannot reach the page, while the issuer page it posts to loads
+ *   as an ordinary third‑party frame with its own cookies (the page's CSP needs `frame-src data:`).
+ *   `'sandbox'`: `srcdoc` in a sandbox without `allow-same-origin`, for a CSP that cannot allow
+ *   `data:` frames (the issuer page then runs without cookies or storage, which some issuers need).
+ *   `'srcdoc'`: plain `srcdoc`, a frame of the page's own origin — the markup can script the page,
+ *   so only for a host that trusts the backend's markup as its own code.
  * @property {PaymentsAttachment['http']} [http]  Stand‑alone use: with `http`, `store` and `events`
  *   the port attaches itself at creation (any other `PaymentsAttachment` member may be given too).
  * @property {PaymentsAttachment['store']} [store]
@@ -153,6 +162,22 @@ const COUNTDOWN_STEP_MS = 1000;
 const MAX_TIMER_MS = 2147483647;
 /** The persisted redirect state is useless after a day. */
 const RETURN_STATE_TTL_MS = 24 * 60 * 60 * 1000;
+/** How `action.html` is framed (`createPayments({ actionHtmlMode })`); the first is the default. */
+const ACTION_HTML_MODES = Object.freeze(['data', 'sandbox', 'srcdoc']);
+/** Accessible name of a challenge frame. */
+const FRAME_TITLE = 'Payment authentication';
+/** Nothing about the checkout page is sent to the issuer with the frame's request. */
+const FRAME_REFERRER_POLICY = 'no-referrer';
+/**
+ * Permissions delegated to a challenge frame: what an issuer may use to authenticate the customer
+ * (Secure Payment Confirmation, WebAuthn); every other powerful feature stays with the page.
+ */
+const FRAME_ALLOW = 'payment *; publickey-credentials-get *';
+/**
+ * Sandbox of an `actionHtmlMode: 'sandbox'` frame: what a challenge needs (its script, its form
+ * post, a help link) and neither the page's origin nor a navigation of the page itself.
+ */
+const FRAME_SANDBOX = 'allow-forms allow-scripts allow-popups';
 /** Nested `requires_action` rounds one `handleAction` call may drive. */
 const MAX_ACTION_ROUNDS = 3;
 /** Intents whose last announced status is remembered (one event per status change, per intent). */
@@ -264,8 +289,18 @@ const INTENT_PARAMS = Object.freeze([
   'wf_intent',
 ]);
 
-/** Slices saved for the redirect round trip (the search result set is too large and re‑fetchable). */
-const SNAPSHOT_SLICES = Object.freeze(['payment', 'booking', 'itinerary', 'ancillaries', 'offers']);
+/**
+ * What the redirect round trip saves of the store, slice by slice: the minimum a returning page
+ * needs to go on. Never a record that carries traveler data (the booking and the cart: their ids
+ * travel, the records are fetched again) and never a catalogue that can be fetched again (search
+ * results, payment methods, saved instruments, seat maps, cached details and fare families). Of
+ * `offers.byId` only the offers of the pick and of the current cart are kept (`offersToKeep`).
+ */
+const SNAPSHOT_KEYS = Object.freeze({
+  payment: Object.freeze(['intent', 'status', 'action', 'quote', 'credits']),
+  ancillaries: Object.freeze(['context', 'selected', 'insurance', 'protections', 'total']),
+  offers: Object.freeze(['selection', 'byId']),
+});
 
 /**
  * Keys that are never written to storage, wherever they sit in the snapshot. Compared without case
@@ -657,6 +692,20 @@ function safeWebUrl(url) {
   return /^https?:\/\//i.test(u) || (/^\//.test(u) && !/^\/\//.test(u)) ? u : undefined;
 }
 
+/**
+ * Markup as a `data:` URL document. A lone surrogate (which no URL can carry) becomes U+FFFD, as an
+ * HTML parser would read it.
+ * @param {string} html
+ * @returns {string}
+ */
+function htmlDataUrl(html) {
+  const text = html.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    '\uFFFD'
+  );
+  return `data:text/html;charset=utf-8,${encodeURIComponent(text)}`;
+}
+
 /** @param {unknown} url @returns {string|undefined} an app deep link (`upi://…`), never a script URL */
 function safeDeepLink(url) {
   const u = str(url);
@@ -865,12 +914,19 @@ export function createPayments(options = {}) {
     });
   }
 
+  if (o.actionHtmlMode !== undefined && !ACTION_HTML_MODES.includes(o.actionHtmlMode)) {
+    throw new ConfigError("createPayments: actionHtmlMode must be 'data', 'sandbox' or 'srcdoc'", {
+      details: { path: 'actionHtmlMode' },
+    });
+  }
+
   const prefix = str(o.storageKey) || DEFAULT_STORAGE_KEY;
   const KEYS = Object.freeze({
     intentId: `${prefix}.intent.id`,
     returnState: `${prefix}.returnState`,
   });
   const pollIntervalMs = o.pollIntervalMs || DEFAULT_POLL_INTERVAL_MS;
+  const actionHtmlMode = o.actionHtmlMode || ACTION_HTML_MODES[0];
 
   /** Registered adapters by name. @type {Map<string, GatewayAdapter>} */
   const registry = new Map();
@@ -987,15 +1043,6 @@ export function createPayments(options = {}) {
     return safe(() => at.storage.get(key));
   }
 
-  /** @param {NonNullable<typeof a>} at @param {string} key @param {unknown} value */
-  function write(at, key, value) {
-    try {
-      at.storage.set(key, value, { ttlMs: RETURN_STATE_TTL_MS });
-    } catch (e) {
-      log(at, 'warn', `payments: could not persist '${key}'`, { error: e });
-    }
-  }
-
   /**
    * Remove the persisted intent id and return state: all of it, or — given an intent id — only
    * when it is that intent's (the round trip of another payment must survive).
@@ -1012,31 +1059,107 @@ export function createPayments(options = {}) {
   }
 
   /**
-   * Persist the intent id and a scrubbed snapshot of the checkout slices, so a full‑page redirect
-   * can be resumed (`resumeAfterRedirect`). Storage failures are logged, never thrown.
+   * The offers a returning page needs: those of the pick (`offers.selection`) and those of the
+   * current cart, out of the up to 200 the `offers` slice keeps.
+   * @param {NonNullable<typeof a>} at
+   * @param {Record<string, any>} slice  the `offers` slice
+   * @returns {Record<string, unknown>}
+   */
+  function offersToKeep(at, slice) {
+    /** @type {Set<string>} */
+    const ids = new Set();
+    const pick = isPlainObject(slice.selection) ? slice.selection : {};
+    for (const id of [
+      pick.offerId,
+      ...Object.values(isPlainObject(pick.bySlice) ? pick.bySlice : {}),
+    ]) {
+      if (str(id)) ids.add(/** @type {string} */ (str(id)));
+    }
+    const cart = safe(() => at.store.get('itinerary.current'));
+    for (const offer of isPlainObject(cart) && Array.isArray(cart.offers) ? cart.offers : []) {
+      if (isPlainObject(offer) && str(offer.id)) ids.add(/** @type {string} */ (str(offer.id)));
+    }
+    const table = isPlainObject(slice.byId) ? slice.byId : {};
+    /** @type {Record<string, unknown>} */
+    const kept = {};
+    for (const id of [...ids].sort()) {
+      if (Object.prototype.hasOwnProperty.call(table, id)) kept[id] = table[id];
+    }
+    return kept;
+  }
+
+  /**
+   * The part of one slice that travels through storage (`SNAPSHOT_KEYS`): the listed keys, with
+   * the offer table cut down when the slice comes from the store (`at` given) rather than from
+   * storage.
+   * @param {string} name
+   * @param {unknown} slice
+   * @param {NonNullable<typeof a>} [at]
+   * @returns {Record<string, unknown>|undefined} `undefined` when the slice has nothing to keep
+   */
+  function sliceToKeep(name, slice, at) {
+    if (!isPlainObject(slice)) return undefined;
+    const kept = pickDefined(slice, SNAPSHOT_KEYS[name]);
+    if (at && name === 'offers') kept.byId = offersToKeep(at, slice);
+    return Object.keys(kept).length > 0 ? kept : undefined;
+  }
+
+  /**
+   * Persist the intent id and a scrubbed snapshot of what the checkout needs after a full‑page
+   * redirect (`SNAPSHOT_KEYS`; `resumeAfterRedirect` reads it back). A storage failure is logged
+   * and reported, never thrown: the id is written first, so a payment whose snapshot did not fit
+   * can still be resumed.
    * @param {NonNullable<typeof a>} at
    * @param {PaymentIntent} intent
+   * @returns {StorageError|null} why the state will not be there after a navigation, `null` when
+   *   it was saved
    */
   function persist(at, intent) {
-    if (!live(at) || !str(intent.id)) return;
+    if (!live(at) || !str(intent.id)) return null;
     /** @type {Record<string, unknown>} */
     const slices = {};
     const snapshot = safe(() => at.store.snapshot());
     if (isObjectLike(snapshot) && isPlainObject(snapshot.slices)) {
-      for (const name of SNAPSHOT_SLICES) {
+      for (const name of Object.keys(SNAPSHOT_KEYS)) {
         if (!Object.prototype.hasOwnProperty.call(snapshot.slices, name)) continue;
-        const clean = scrub(snapshot.slices[name]);
+        const clean = scrub(sliceToKeep(name, snapshot.slices[name], at));
         if (clean !== undefined) slices[name] = clean;
       }
     }
-    write(at, KEYS.intentId, intent.id);
-    write(at, KEYS.returnState, {
-      v: 1,
-      at: at.now(),
-      intentId: intent.id,
-      bookingId: intent.bookingId,
-      slices,
-    });
+    /** @type {unknown} */
+    let cause;
+    /** @type {string|null} */
+    let lost = null;
+    try {
+      lost = KEYS.intentId;
+      at.storage.set(KEYS.intentId, intent.id, { ttlMs: RETURN_STATE_TTL_MS });
+      lost = KEYS.returnState;
+      at.storage.set(
+        KEYS.returnState,
+        { v: 1, at: at.now(), intentId: intent.id, bookingId: intent.bookingId, slices },
+        { ttlMs: RETURN_STATE_TTL_MS }
+      );
+      lost = null;
+    } catch (e) {
+      cause = e;
+    }
+    if (lost === null) {
+      // A storage that does not throw may still have lost the write: the SDK facade falls back to
+      // memory when its driver fails (quota, private mode), and memory does not survive the page.
+      const back = read(at, KEYS.returnState);
+      if (read(at, KEYS.intentId) !== intent.id) lost = KEYS.intentId;
+      else if (!isPlainObject(back) || back.intentId !== intent.id) lost = KEYS.returnState;
+      else if (isFn(at.storage.isAvailable) && safe(() => at.storage.isAvailable()) === false) {
+        lost = KEYS.returnState;
+      }
+    }
+    if (lost === null) return null;
+    const error = new StorageError(
+      'The payment state could not be saved: it will not be there after a page navigation',
+      { cause, details: { key: lost, intentId: intent.id } }
+    );
+    log(at, 'warn', `payments: could not persist '${lost}'`, { error: cause || error });
+    return error;
   }
 
   // ── intent bookkeeping ──
@@ -1859,8 +1982,16 @@ export function createPayments(options = {}) {
       at.announced.delete(intent.id);
       if (body.saveMethod === true) at.saving.add(intent.id);
       track(at, intent, 'intent/created');
-      if (!TERMINAL.has(intent.status)) persist(at, intent);
-      emit(at, 'payment:intentCreated', { intent });
+      /** @type {Record<string, unknown>} */
+      const created = { intent };
+      if (!TERMINAL.has(intent.status)) {
+        // A gateway may take the customer away by itself: the host learns here, before anything
+        // is mounted, whether the checkout would be there on the way back.
+        const lost = persist(at, intent);
+        created.persisted = lost === null;
+        if (lost) created.error = lost;
+      }
+      emit(at, 'payment:intentCreated', created);
       // An idempotent replay may hand back an intent that already failed or was cancelled.
       if (intent.status === 'failed' || intent.status === 'cancelled') {
         return settle(at, intent, 'intent/created');
@@ -2261,7 +2392,10 @@ export function createPayments(options = {}) {
   // ── customer actions ──
 
   /**
-   * Render a 3‑DS challenge (`url` or `html`) as an iframe into the host.
+   * Render a 3‑DS challenge as an iframe into the host: `action.url` (http(s) only) as an ordinary
+   * frame, else `action.html` framed as `actionHtmlMode` says — by default a `data:` document,
+   * whose opaque origin keeps the markup away from the page that embeds it. Every frame gets a
+   * title, sends no referrer and is delegated only what an issuer needs (`FRAME_ALLOW`).
    * @param {NonNullable<typeof a>} at
    * @param {any} host
    * @param {PaymentAction} action
@@ -2279,10 +2413,18 @@ export function createPayments(options = {}) {
     }
     const frame = doc.createElement('iframe');
     frame.className = 'wf-payment-action__frame';
-    frame.setAttribute('title', 'Payment authentication');
+    frame.setAttribute('title', FRAME_TITLE);
+    frame.setAttribute('referrerpolicy', FRAME_REFERRER_POLICY);
+    frame.setAttribute('allow', FRAME_ALLOW);
     frame.setAttribute('data-wf-payment-action', String(action.type));
-    if (url) frame.setAttribute('src', url);
-    else frame.setAttribute('srcdoc', /** @type {string} */ (html));
+    if (url) {
+      frame.setAttribute('src', url);
+    } else if (actionHtmlMode === 'data') {
+      frame.setAttribute('src', htmlDataUrl(/** @type {string} */ (html)));
+    } else {
+      if (actionHtmlMode === 'sandbox') frame.setAttribute('sandbox', FRAME_SANDBOX);
+      frame.setAttribute('srcdoc', /** @type {string} */ (html));
+    }
     host.appendChild(frame);
     const remove = () => {
       detachNode(frame);
@@ -2418,8 +2560,9 @@ export function createPayments(options = {}) {
    * the gateway adapter's `handleAction(action, container|null)` — its proof is handed to the
    * backend, its failure rejects with the gateway's own `PaymentError`, and a customer who backed
    * out cancels the intent (`payment:cancelled`) — or, for an iframe without such an adapter, are
-   * rendered into `container` (`action.html` is trusted backend markup: it runs in an iframe of
-   * the page's origin); `upi_collect` / `upi_intent` / `otp` / `poll` are watched by the SDK with
+   * rendered into `container` (`action.url` as it is; `action.html` isolated from the page as
+   * `actionHtmlMode` says, a `data:` frame by default); `upi_collect` / `upi_intent` / `otp` /
+   * `poll` are watched by the SDK with
    * a countdown from `action.expiresAt` (`payment.action.remainingMs`; a UPI intent is rendered
    * into `container`, or its deep link opened). A step still open when the action expires rejects
    * with `PaymentError{reason:'expired'}`. Effects: dom (iframe / QR) · nav · storage
@@ -2461,10 +2604,14 @@ export function createPayments(options = {}) {
           true
         );
       }
-      persist(at, current);
-      emit(at, 'payment:redirecting', { intent: current, url });
-      if (isFn(u.onRedirect) && u.onRedirect(url) === false) {
-        // The host opened the page itself (popup, webview): keep watching the result.
+      const lost = persist(at, current);
+      /** @type {Record<string, unknown>} */
+      const leaving = { intent: current, url, persisted: lost === null };
+      if (lost) leaving.error = lost;
+      emit(at, 'payment:redirecting', leaving);
+      if (isFn(u.onRedirect) && u.onRedirect(url, { persisted: lost === null }) === false) {
+        // The host opened the page itself (popup, webview) or will not leave without a way back:
+        // keep watching the result.
         return waitForAction(at, current, action);
       }
       navigateTo(url);
@@ -2765,13 +2912,13 @@ export function createPayments(options = {}) {
       // A storage without expiry must not bring back a checkout from days ago.
       !(typeof record.at === 'number' && at.now() - record.at > RETURN_STATE_TTL_MS)
     ) {
-      // Storage is not trusted: only the slices `persist` saves are ever put back.
+      // Storage is not trusted: only what `persist` saves is ever put back.
       /** @type {Record<string, unknown>} */
       const slices = {};
-      for (const name of SNAPSHOT_SLICES) {
-        if (Object.prototype.hasOwnProperty.call(record.slices, name)) {
-          slices[name] = record.slices[name];
-        }
+      for (const name of Object.keys(SNAPSHOT_KEYS)) {
+        if (!Object.prototype.hasOwnProperty.call(record.slices, name)) continue;
+        const kept = sliceToKeep(name, record.slices[name]);
+        if (kept) slices[name] = kept;
       }
       try {
         at.store.restore({ slices });
@@ -2805,13 +2952,19 @@ export function createPayments(options = {}) {
       if (!INTENT_PARAMS.includes(name)) returned[name] = value;
     }
     const adapter = adapterOf(intent);
+    const awaited = intent.status === 'requires_action' && isPlainObject(intent.action);
+    // Never confirmed as far as the backend knows: the gateway's own script may have taken the
+    // customer away before the port could post the confirmation (a redirect‑only method).
+    const unconfirmed =
+      intent.status === 'requires_confirmation' || intent.status === 'requires_method';
     if (
-      intent.status === 'requires_action' &&
-      isPlainObject(intent.action) &&
+      (awaited || unconfirmed) &&
       adapter &&
       isFn(adapter.handleAction) &&
       Object.keys(returned).length > 0
     ) {
+      /** @type {Record<string, any>} */
+      const step = awaited ? /** @type {PaymentAction} */ (intent.action) : { type: 'redirect' };
       /** @type {ReturnType<typeof gatewayOutcome>|null} */
       let outcome = null;
       try {
@@ -2820,9 +2973,9 @@ export function createPayments(options = {}) {
           forGateway(
             intent,
             /** @type {PaymentAction} */ ({
-              ...intent.action,
+              ...step,
               params: {
-                ...(isPlainObject(intent.action.params) ? intent.action.params : {}),
+                ...(isPlainObject(step.params) ? step.params : {}),
                 returnParams: returned,
               },
             })
@@ -2841,6 +2994,19 @@ export function createPayments(options = {}) {
           gateway: adapter.name,
           error: e,
         });
+      }
+      if (
+        unconfirmed &&
+        outcome &&
+        (outcome.status === 'failed' || outcome.status === 'cancelled')
+      ) {
+        // Only a proof moves an intent nobody confirmed: an unpaid gateway session is also what a
+        // page that was merely reloaded finds, so the intent stays open and is handed back.
+        log(at, 'debug', 'payments: the gateway holds no payment for the unconfirmed intent', {
+          gateway: adapter.name,
+          intentId: id,
+        });
+        outcome = null;
       }
       if (outcome && outcome.payload) {
         try {
