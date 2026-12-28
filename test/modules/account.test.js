@@ -1,7 +1,8 @@
 // Tests for src/modules/account.js: every documented function of `client.account` against the MSW
 // handlers of src/mock/handlers/account.js — happy paths, local validation, problem documents mapped
 // to SdkError subclasses, events, slice transitions, the client preferences mirror (store, i18n,
-// storage through fake timers), telemetry consent, access gating, session changes and destroy().
+// storage through fake timers), telemetry consent, access gating, session changes, answers that
+// come back out of order, requests that must never be cached or shared, and destroy().
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { http, HttpResponse, delay, getResponse } from 'msw';
 import { server } from '../setup.js';
@@ -179,6 +180,15 @@ function gated(path, data) {
   return release;
 }
 
+/** A promise and the function that resolves it: what a handler awaits to hold its answer back. */
+function gate() {
+  let open;
+  const closed = new Promise((resolve) => {
+    open = resolve;
+  });
+  return { closed, open };
+}
+
 /** Answer `METHOD path` once with a bare JSON body. */
 function answer(method, path, body, status = 200) {
   server.use(http[method](`${BASE}${path}`, () => HttpResponse.json(body, { status })));
@@ -243,6 +253,24 @@ describe('createAccountModule', () => {
       delete: 'fn',
       destroy: 'fn',
     });
+  });
+
+  it('starts from the session as it is, whatever an earlier module left in the slice', async () => {
+    const t = setup();
+    await t.account.addresses.list();
+    await t.account.consents.get();
+    t.account.destroy();
+    // `auth` writes `account.user` on its own; the lists of the previous user are still there.
+    t.authenticateAs(OTHER);
+    expect(t.state().addresses).toHaveLength(2);
+
+    const next = createAccountModule(t.ctx);
+    expect(t.state()).toEqual({ ...INITIAL, user: OTHER });
+    next.destroy();
+    t.auth.clearTokens();
+    const anonymous = createAccountModule(t.ctx);
+    expect(t.state()).toEqual(INITIAL);
+    anonymous.destroy();
   });
 });
 
@@ -450,6 +478,45 @@ describe('me', () => {
   });
 });
 
+describe('a user stored by auth', () => {
+  const RAW = Object.freeze({ id: 'usr_1', email: 'rohan.sharma@example.com' });
+  const SHAPED = { ...RAW, verified: { email: false, phone: false }, providers: [] };
+
+  it('is read in the documented shape, however the backend sent it at login', async () => {
+    const t = setup({ user: RAW });
+    expect(t.state().user).toEqual(SHAPED);
+    // The same user signs in again: `auth` writes its own copy into `account.user`.
+    t.authenticateAs({ ...RAW, firstName: 'Rohan' });
+    expect(t.state().user).toEqual({ ...SHAPED, firstName: 'Rohan' });
+    expect(await t.account.me()).toEqual({ ...SHAPED, firstName: 'Rohan' });
+    expect(calls()).toEqual([]);
+  });
+
+  it('never breaks a call that derives from it', async () => {
+    const t = setup({ user: RAW });
+    t.authenticateAs({ ...RAW });
+    server.use(
+      http.post(`${BASE}/v1/me/providers/facebook`, () => new HttpResponse(null, { status: 204 })),
+      http.delete(`${BASE}/v1/me/providers/facebook`, () => new HttpResponse(null, { status: 204 }))
+    );
+    expect(await t.account.providers.link('facebook', { idToken: 'tok' })).toEqual(['facebook']);
+    expect(t.state().user).toEqual({ ...SHAPED, providers: ['facebook'] });
+    expect(await t.account.providers.unlink('facebook')).toEqual([]);
+    await expectInvalid(() => t.account.changeEmail({ email: RAW.email }), ['email:same']);
+  });
+
+  it('is put into shape when a token refresh carries it', async () => {
+    const t = setup();
+    server.use(
+      http.post(/\/auth\/refresh$/, () =>
+        HttpResponse.json({ accessToken: 'acc_2', user: { ...RAW, firstName: 'Fresh' } })
+      )
+    );
+    await t.auth.refresh();
+    expect(t.state().user).toEqual({ ...SHAPED, firstName: 'Fresh' });
+  });
+});
+
 describe('update', () => {
   it('patches the profile, stores it and emits account:updated', async () => {
     const t = setup();
@@ -533,6 +600,28 @@ describe('update', () => {
   it('treats identifiers as read-only while the user is unknown', async () => {
     const t = setup({ user: null });
     await expectInvalid(() => t.account.update({ email: USER.email }), ['email:readonly']);
+  });
+
+  it('takes an undefined member as not given', async () => {
+    const t = setup();
+    await expectInvalid(() => t.account.update({ firstName: undefined }), ['patch:required']);
+    await t.account.update({ firstName: 'Ro', lastName: undefined, dob: undefined });
+    expect((await requests()).at(-1).body).toEqual({ firstName: 'Ro' });
+    expect(t.emitted('account:updated')[0].payload.changed).toEqual(['firstName']);
+    expect(t.state().user.lastName).toBe('Sharma');
+  });
+
+  it('does not put an older read of the profile over an update made meanwhile', async () => {
+    const t = setup();
+    const release = gated('/v1/me', { ...USER, firstName: 'Stale' });
+    const reading = t.account.me({ fresh: true });
+    await until(() => t.http.inflight('account') === 1);
+    const updated = await t.account.update({ firstName: 'Rohan K' });
+    release();
+    // The caller gets what the backend answered; the store keeps the later word.
+    expect((await reading).firstName).toBe('Stale');
+    expect(t.state().user).toEqual(updated);
+    expect(t.store.get('session').user).toEqual(updated);
   });
 
   it('maps a 422 of the backend to UnprocessableError and keeps the state', async () => {
@@ -740,7 +829,68 @@ describe('changePassword', () => {
   });
 });
 
+describe('requests that carry a secret', () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+  it('never derive an idempotency key from their body', async () => {
+    const t = setup();
+    const attempt = { current: 'not-it', next: 'N3wPassword' };
+    await rejection(() => t.account.changePassword(attempt, { idempotencyKey: true }));
+    await rejection(() => t.account.changePassword(attempt, { idempotencyKey: true }));
+    await rejection(() =>
+      t.account.resetPassword(
+        { token: 'rst_nope', password: 'Fr3shPassword' },
+        { idempotencyKey: true }
+      )
+    );
+    await rejection(() =>
+      t.account.verifyChange({ challengeId: 'chl_nope', code: OTP }, { idempotencyKey: true })
+    );
+    const keys = (await requests()).map((r) => r.headers['idempotency-key']);
+    expect(keys).toHaveLength(4);
+    // A key derived from the payload would be the same for the same password; these are random.
+    for (const key of keys) expect(key).toMatch(UUID);
+    expect(new Set(keys).size).toBe(4);
+
+    // A key the caller chose is sent as it is.
+    await rejection(() => t.account.changePassword(attempt, { idempotencyKey: 'mine-1' }));
+    expect((await requests()).at(-1).headers['idempotency-key']).toBe('mine-1');
+  });
+
+  it('leave the derived key to requests without one', async () => {
+    const t = setup();
+    const derived = async () => {
+      await t.account.addresses.create(ADDRESS, { idempotencyKey: true });
+      return (await requests()).at(-1).headers['idempotency-key'];
+    };
+    const first = await derived();
+    expect(first).toBeTruthy();
+    expect(first).not.toMatch(UUID);
+    expect(await derived()).toBe(first);
+  });
+});
+
 describe('requestPasswordReset / resetPassword', () => {
+  it('takes a phone number the way people type it', async () => {
+    const t = setup({ authenticated: false });
+    const challenges = t.db.collection('account.challenges');
+    const before = challenges.size;
+    // No dial code: still the number of the account.
+    await t.account.requestPasswordReset({ identifier: ' 98110 12345 ' });
+    expect((await requests()).at(-1).body).toEqual({ identifier: '98110 12345' });
+    expect(challenges.size).toBe(before + 1);
+    await t.account.requestPasswordReset({ identifier: '+91 (98110) 12345' });
+    expect(challenges.size).toBe(before + 2);
+    await expectInvalid(
+      () => t.account.requestPasswordReset({ identifier: '12345' }),
+      ['identifier:format']
+    );
+    await expectInvalid(
+      () => t.account.requestPasswordReset({ identifier: '98110 12345 ext 4' }),
+      ['identifier:format']
+    );
+  });
+
   it('works for a signed-in user as well, still without credentials', async () => {
     const t = setup();
     await t.account.requestPasswordReset(
@@ -1005,6 +1155,38 @@ describe('preferences', () => {
     expect(t.emitted('account:updated')).toEqual([]);
   });
 
+  it('lets the client follow the choice made last when two answers cross', async () => {
+    const t = setup();
+    const hold = gate();
+    server.use(
+      http.patch(`${BASE}/v1/me/preferences`, async ({ request }) => {
+        const body = await request.json();
+        if (body.currency === 'USD') await hold.closed;
+        return HttpResponse.json({ data: { ...preferencesFixture, ...body } });
+      })
+    );
+    const first = t.account.preferences.set({ currency: 'USD', homeAirport: 'BOM' });
+    await until(() => seen.length === 1);
+    await t.account.preferences.set({ currency: 'EUR' });
+    expect(t.store.get('prefs').currency).toBe('EUR');
+    hold.open();
+    await first;
+    // The late answer of the first call does not flip the currency back, yet what only it
+    // decided (the home airport) is applied.
+    expect(t.store.get('prefs')).toMatchObject({ currency: 'EUR', homeAirport: 'BOM' });
+    expect(t.state().preferences).toMatchObject({ currency: 'EUR', homeAirport: 'BOM' });
+    expect(t.emitted('prefs:change').map((e) => e.payload.changed)).toEqual([
+      ['currency'],
+      ['homeAirport'],
+    ]);
+    expect(t.emitted('account:updated')).toHaveLength(2);
+
+    // In order, the later answer simply replaces the earlier one.
+    await t.account.preferences.set({ currency: 'GBP' });
+    expect(t.state().preferences.currency).toBe('GBP');
+    expect(t.store.get('prefs').currency).toBe('GBP');
+  });
+
   it('keeps the client preferences when the backend fails', async () => {
     const t = setup();
     const error = await rejection(() =>
@@ -1131,6 +1313,71 @@ describe('addresses', () => {
     );
     await expectInvalid(() => t.account.addresses.remove(), ['id:required']);
     await expectInvalid(() => t.account.addresses.setDefault(' '), ['id:required']);
+  });
+
+  it('never lets an id rewrite the path of a request', async () => {
+    const t = setup();
+    const list = await t.account.addresses.list();
+    for (const id of ['.', '..', ' .. ']) {
+      await expectInvalid(() => t.account.addresses.update(id, { city: 'Pune' }), ['id:format']);
+      await expectInvalid(() => t.account.addresses.remove(id), ['id:format']);
+      await expectInvalid(() => t.account.addresses.setDefault(id), ['id:format']);
+      await expectInvalid(() => t.account.billingProfiles.remove(id), ['id:format']);
+      await expectInvalid(() => t.account.sessions.revoke(id), ['id:format']);
+      await expectInvalid(() => t.account.exportStatus(id), ['requestId:format']);
+    }
+    // `PATCH /v1/me/addresses/..` is `PATCH /v1/me/`: the profile was never reached.
+    expect(t.db.collection('account.users').get('me')).not.toHaveProperty('city');
+    expect(t.state().addresses).toEqual(list);
+    // Anything else is encoded into its own segment.
+    expect(await rejection(() => t.account.addresses.remove('../me'))).toBeInstanceOf(
+      NotFoundError
+    );
+    expect(calls().at(-1)).toBe('DELETE /v1/me/addresses/..%2Fme');
+  });
+
+  it('takes an undefined member of a patch as not given', async () => {
+    const t = setup();
+    await expectInvalid(
+      () => t.account.addresses.update('adr_home', { city: undefined }),
+      ['patch:required']
+    );
+    await t.account.addresses.update('adr_home', { line2: 'Gate 3', city: undefined });
+    expect((await requests()).at(-1).body).toEqual({ line2: 'Gate 3' });
+  });
+
+  it('stores a list that comes back late with the writes made meanwhile on top', async () => {
+    const t = setup();
+    // Read by the backend before the address was created, answered after.
+    let release = gated('/v1/me/addresses', [{ ...ADDRESS, id: 'adr_old', isDefault: true }]);
+    let listing = t.account.addresses.list();
+    await until(() => t.http.inflight('account') === 1);
+    const created = await t.account.addresses.create({ ...ADDRESS, isDefault: true });
+    // Nothing is cached yet, so there was nowhere to put it.
+    expect(t.state().addresses).toBeNull();
+    release();
+    expect((await listing).map((a) => a.id)).toEqual(['adr_old']);
+    expect(t.state().addresses.map((a) => `${a.id}:${a.isDefault}`)).toEqual([
+      'adr_old:false',
+      `${created.id}:true`,
+    ]);
+
+    // The same for a removal: the late list does not bring the address back.
+    release = gated('/v1/me/addresses', [
+      { ...ADDRESS, id: 'adr_old' },
+      { ...ADDRESS, id: created.id, isDefault: true },
+    ]);
+    listing = t.account.addresses.list();
+    await until(() => t.http.inflight('account') === 1);
+    await t.account.addresses.remove(created.id);
+    release();
+    await listing;
+    expect(t.state().addresses.map((a) => a.id)).toEqual(['adr_old']);
+
+    // A list asked for after the write is taken as it is.
+    answer('get', '/v1/me/addresses', { data: [{ ...ADDRESS, id: 'adr_new' }] });
+    await t.account.addresses.list();
+    expect(t.state().addresses.map((a) => a.id)).toEqual(['adr_new']);
   });
 
   it('maps the failures of the backend and keeps the store', async () => {
@@ -1389,6 +1636,76 @@ describe('notifications', () => {
     expect(t.state().notifications.unread).toBe(1);
   });
 
+  it('keeps the view asked for last, whichever answer arrives last', async () => {
+    const t = setup();
+    const hold = gate();
+    server.use(
+      http.get(`${BASE}/v1/me/notifications`, async ({ request }) => {
+        const unreadOnly = new URL(request.url).searchParams.get('unreadOnly') === 'true';
+        if (unreadOnly) await hold.closed;
+        const all = [
+          { id: 'n_2', title: 'Two', read: false, createdAt: '2026-12-14T08:00:00Z' },
+          { id: 'n_1', title: 'One', read: true, createdAt: '2026-12-13T08:00:00Z' },
+        ];
+        const data = unreadOnly ? all.slice(0, 1) : all;
+        return HttpResponse.json({ data, meta: { hasMore: false, total: data.length, unread: 1 } });
+      })
+    );
+    const older = t.account.notifications.list({ unreadOnly: true });
+    await until(() => seen.length === 1);
+    await t.account.notifications.list();
+    hold.open();
+    // The caller of the older read gets its page; the store keeps the view asked for last.
+    expect((await older).items.map((n) => n.id)).toEqual(['n_2']);
+    expect(t.state().notifications).toMatchObject({ unreadOnly: false, total: 2, unread: 1 });
+    expect(t.state().notifications.items.map((n) => n.id)).toEqual(['n_2', 'n_1']);
+  });
+
+  it('does not let a count asked for before a read mark bring the badge back', async () => {
+    const t = setup();
+    await t.account.notifications.list();
+    expect(t.state().notifications.unread).toBe(3);
+    const hold = gate();
+    server.use(
+      http.get(`${BASE}/v1/me/notifications`, async () => {
+        await hold.closed;
+        return HttpResponse.json({ data: [], meta: { hasMore: true, total: 3, unread: 3 } });
+      })
+    );
+    const counting = t.account.notifications.unreadCount();
+    await until(() => t.http.inflight('account') === 1);
+    await t.account.notifications.markRead('all');
+    expect(t.state().notifications.unread).toBe(0);
+    hold.open();
+    // What the backend counted then is what the caller gets, not what the store keeps.
+    expect(await counting).toBe(3);
+    expect(t.state().notifications.unread).toBe(0);
+    expect(t.state().notifications.items.every((n) => n.read)).toBe(true);
+  });
+
+  it('keeps a page and a count apart: the badge poll never drops a page asked for earlier', async () => {
+    const t = setup();
+    const hold = gate();
+    server.use(
+      http.get(`${BASE}/v1/me/notifications`, async ({ request }) => {
+        const badge = new URL(request.url).searchParams.get('limit') === '1';
+        if (!badge) await hold.closed;
+        return HttpResponse.json({
+          data: [{ id: 'n_1', title: 'One', read: false, createdAt: '2026-12-13T08:00:00Z' }],
+          meta: { hasMore: false, total: 1, unread: badge ? 7 : 1 },
+        });
+      })
+    );
+    const page = t.account.notifications.list();
+    await until(() => seen.length === 1);
+    expect(await t.account.notifications.unreadCount()).toBe(7);
+    hold.open();
+    await page;
+    // The page is stored; its own (older) count does not replace the one read later.
+    expect(t.state().notifications).toMatchObject({ loaded: true, total: 1, unread: 7 });
+    expect(t.state().notifications.items.map((n) => n.id)).toEqual(['n_1']);
+  });
+
   it('registers and unregisters a push token, never in the URL', async () => {
     const t = setup();
     expect(
@@ -1553,6 +1870,49 @@ describe('mfa', () => {
     expect(t.state().mfa.enabled).toBe(false);
   });
 
+  it('is on once the backend confirmed, even when the answer carries no recovery codes', async () => {
+    const t = setup();
+    const { challengeId } = await t.account.mfa.enable({ method: 'sms' });
+    server.use(
+      http.post(`${BASE}/v1/me/mfa/confirm`, () => new HttpResponse(null, { status: 204 }))
+    );
+    const error = await rejection(() => t.account.mfa.confirm({ challengeId, code: OTP }));
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe('INVALID_RESPONSE');
+    // Not stuck on the pending enrolment: the store says what the backend did.
+    expect(t.state().mfa).toEqual({ enabled: true, methods: ['sms'], pending: null });
+  });
+
+  it('stops waiting for a challenge the backend no longer knows', async () => {
+    const clock = { ms: NOW };
+    const t = setup({ backend: { now: () => clock.ms } });
+    const { challengeId } = await t.account.mfa.enable({ method: 'totp' });
+    // A wrong code leaves the challenge alive, and the enrolment pending.
+    await rejection(() => t.account.mfa.confirm({ challengeId, code: '000000' }));
+    expect(t.state().mfa.pending).toEqual({ challengeId, method: 'totp' });
+
+    clock.ms += 11 * 60 * 1000;
+    const expired = await rejection(() => t.account.mfa.confirm({ challengeId, code: OTP }));
+    expect(expired).toBeInstanceOf(AuthError);
+    expect(expired.reason).toBe('otp_expired');
+    expect(t.state().mfa).toEqual({ enabled: false, methods: [], pending: null });
+
+    // The same when the challenge is unknown altogether.
+    const again = await t.account.mfa.enable({ method: 'totp' });
+    t.db.collection('account.challenges').delete(again.challengeId);
+    expect(
+      await rejection(() => t.account.mfa.confirm({ challengeId: again.challengeId, code: OTP }))
+    ).toBeInstanceOf(NotFoundError);
+    expect(t.state().mfa.pending).toBeNull();
+  });
+
+  it('keeps an enrolment under way across a status read', async () => {
+    const t = setup();
+    const { challengeId } = await t.account.mfa.enable({ method: 'totp' });
+    expect(await t.account.mfa.status()).toEqual({ enabled: false, methods: [] });
+    expect(t.state().mfa.pending).toEqual({ challengeId, method: 'totp' });
+  });
+
   it('validates before any request', async () => {
     const t = setup();
     await expectInvalid(() => t.account.mfa.enable(), ['input:type']);
@@ -1630,6 +1990,29 @@ describe('providers', () => {
     expect(calls().at(-1)).toBe('DELETE /v1/me/providers/google');
     // Documented as a state change only: no account:updated.
     expect(t.emitted('account:updated')).toEqual([]);
+  });
+
+  it('lets whichever of the profile and the provider list was asked for last decide', async () => {
+    const t = setup();
+    // The profile is read first and answered last: its providers are the older ones.
+    let release = gated('/v1/me', { ...USER, firstName: 'Late', providers: ['google'] });
+    const profile = t.account.me({ fresh: true });
+    await until(() => t.http.inflight('account') === 1);
+    answer('get', '/v1/me/providers', { data: ['google', 'apple'] });
+    await t.account.providers.list();
+    release();
+    await profile;
+    expect(t.state().user).toMatchObject({ firstName: 'Late', providers: ['google', 'apple'] });
+
+    // The other way round: an older provider list does not replace those of a newer profile.
+    release = gated('/v1/me/providers', ['google']);
+    const listing = t.account.providers.list();
+    await until(() => t.http.inflight('account') === 1);
+    answer('get', '/v1/me', { data: { ...USER, providers: ['facebook'] } });
+    await t.account.me({ fresh: true });
+    release();
+    expect(await listing).toEqual(['google']);
+    expect(t.state().user.providers).toEqual(['facebook']);
   });
 
   it('derives the list when the backend answers none, and skips the store without a user', async () => {
@@ -1755,7 +2138,7 @@ describe('consents', () => {
     expect(t.ctx.telemetry.consent).toBe(false);
   });
 
-  it('validates before any request and keeps telemetry on a failure', async () => {
+  it('validates before any request, leaving telemetry alone', async () => {
     const t = setup();
     await expectInvalid(() => t.account.consents.set(), ['input:type']);
     await expectInvalid(() => t.account.consents.set({}), ['input:required']);
@@ -1764,15 +2147,54 @@ describe('consents', () => {
       () => t.account.consents.set({ analytics: 'no', marketing: 0, terms: ' ' }),
       ['marketing:type', 'analytics:type', 'terms:required']
     );
-    const error = await rejection(() =>
-      t.account.consents.set(
-        { analytics: false },
-        { headers: { 'X-Mock-Scenario': 'server-error' } }
-      )
-    );
-    expect(error).toBeInstanceOf(ApiError);
     expect(t.ctx.telemetry.consent).toBe(true);
+  });
+
+  it('stops telemetry at once on a withdrawal, whatever becomes of the request', async () => {
+    const t = setup();
+    const failing = { headers: { 'X-Mock-Scenario': 'server-error' } };
+    let during;
+    const watch = () => {
+      during = t.ctx.telemetry.consent;
+    };
+    server.events.on('request:start', watch);
+    const error = await rejection(() => t.account.consents.set({ analytics: false }, failing));
+    server.events.removeListener('request:start', watch);
+    expect(error).toBeInstanceOf(ApiError);
+    // Already off when the request left, and off for good although the backend failed.
+    expect(during).toBe(false);
+    expect(t.ctx.telemetry.consent).toBe(false);
+    expect(t.ctx.telemetry.track('anything')).toBe(false);
     expect(t.state().consents).toBeNull();
+
+    // A grant counts once the backend recorded it, not before.
+    expect(
+      await rejection(() => t.account.consents.set({ analytics: true }, failing))
+    ).toBeInstanceOf(ApiError);
+    expect(t.ctx.telemetry.consent).toBe(false);
+    await t.account.consents.set({ analytics: true });
+    expect(t.ctx.telemetry.consent).toBe(true);
+  });
+
+  it('does not let a grant that comes back late undo a withdrawal made meanwhile', async () => {
+    const t = setup({ backend: { consents: [{ type: 'analytics', granted: false }] } });
+    t.ctx.telemetry.setConsent(false);
+    const hold = gate();
+    server.use(
+      http.put(`${BASE}/v1/me/consents`, async ({ request }) => {
+        const body = await request.json();
+        if (body.analytics === true) await hold.closed;
+        return HttpResponse.json({ data: [{ type: 'analytics', granted: body.analytics }] });
+      })
+    );
+    const granting = t.account.consents.set({ analytics: true });
+    await until(() => seen.length === 1);
+    await t.account.consents.set({ analytics: false });
+    hold.open();
+    // The caller of the grant gets what the backend recorded for it then.
+    expect(await granting).toEqual([{ type: 'analytics', granted: true }]);
+    expect(t.ctx.telemetry.consent).toBe(false);
+    expect(t.state().consents).toEqual([{ type: 'analytics', granted: false }]);
   });
 });
 
@@ -1877,6 +2299,28 @@ describe('delete', () => {
     expect(calls()).toEqual(['POST /v1/me/delete', 'POST /v1/me/delete']);
   });
 
+  it('leaves the session of somebody who signed in meanwhile alone', async () => {
+    const t = setup();
+    const hold = gate();
+    server.use(
+      http.post(`${BASE}/v1/me/delete`, async () => {
+        await hold.closed;
+        return new HttpResponse(null, { status: 204 });
+      })
+    );
+    // Not abortable through the tag of the module, so it outlives the change of user.
+    const deleting = t.account.delete({ password: PASSWORD }, { tag: 'elsewhere' });
+    await until(() => t.http.inflight('elsewhere') === 1);
+    t.authenticateAs(OTHER);
+    hold.open();
+    await deleting;
+    expect(t.auth.isAuthenticated()).toBe(true);
+    expect(t.auth.getUser().id).toBe('usr_2');
+    expect(t.emitted('auth:logout')).toEqual([]);
+    expect(calls()).toEqual(['POST /v1/me/delete']);
+    expect(t.state()).toEqual({ ...INITIAL, user: OTHER });
+  });
+
   it('validates before any request', async () => {
     const t = setup();
     await expectInvalid(() => t.account.delete('now'), ['input:type']);
@@ -1930,6 +2374,50 @@ describe('session changes', () => {
     expect(await slow).toEqual([{ type: 'terms', granted: true }]);
     expect(t.state().consents).toBeNull();
     expect(t.state().user).toEqual(OTHER);
+  });
+
+  it('never answers the next user with a request of the previous one', async () => {
+    const t = setup();
+    const hold = gate();
+    const tokens = [];
+    server.use(
+      http.get(`${BASE}/v1/me/addresses`, async ({ request }) => {
+        const token = request.headers.get('authorization');
+        tokens.push(token);
+        if (token === 'Bearer acc_test') await hold.closed;
+        const id = token === 'Bearer acc_test' ? 'adr_previous' : 'adr_next';
+        return HttpResponse.json({ data: [{ ...ADDRESS, id }] });
+      })
+    );
+    // Not abortable through the tag of the module: still in flight when the next user signs in.
+    const previous = t.account.addresses.list({ tag: 'elsewhere' });
+    await until(() => tokens.length === 1);
+    t.authenticateAs(OTHER, { accessToken: 'acc_other' });
+    // The identical GET of the next user is a request of its own, with its own credentials.
+    const next = await t.account.addresses.list({ dedupe: true });
+    expect(next.map((a) => a.id)).toEqual(['adr_next']);
+    expect(tokens).toEqual(['Bearer acc_test', 'Bearer acc_other']);
+    hold.open();
+    expect((await previous).map((a) => a.id)).toEqual(['adr_previous']);
+    expect(t.state().addresses.map((a) => a.id)).toEqual(['adr_next']);
+  });
+
+  it('never lets an answer into the HTTP cache, whatever the caller asks', async () => {
+    const t = setup();
+    const cached = () => t.storage.keys().filter((k) => k.startsWith('cache:'));
+    const opts = { cache: { ttlMs: 60000 } };
+    await t.account.me({ fresh: true }, opts);
+    await t.account.addresses.list(opts);
+    await t.account.preferences.get({}, opts);
+    await t.account.notifications.list({}, opts);
+    await t.account.exportStatus((await t.account.exportData(opts)).requestId, opts);
+    expect(cached()).toEqual([]);
+    // Each read went to the backend again.
+    await t.account.addresses.list(opts);
+    expect(calls().filter((c) => c === 'GET /v1/me/addresses')).toHaveLength(2);
+    // The control: the same option does cache a request made past the module.
+    await t.http.get('/v1/me/addresses', opts);
+    expect(cached()).toHaveLength(1);
   });
 
   it('empties the slice when the session ends', async () => {
@@ -1988,6 +2476,201 @@ describe('session changes', () => {
     expect(t.state()).toEqual({ ...INITIAL, user: USER });
     expect(await t.account.me()).toEqual(USER);
     expect(calls()).toEqual([]);
+  });
+});
+
+// ── answers out of order ─────────────────────────────────────────────────────────────────────────
+
+describe('answers out of order', () => {
+  /**
+   * A backend that serves the requests in the order they were sent (as one customer's requests
+   * are) but hands each answer out only when the test says so, in any order.
+   * @param {import('msw').HttpHandler[]} handlers
+   */
+  function heldBackend(handlers) {
+    let queue = Promise.resolve();
+    const held = [];
+    const fetch = (input, init) => {
+      const request = new Request(input, init);
+      const served = (queue = queue.then(() => getResponse(handlers, request)));
+      // Whoever is handed the answer handles a failure; the queue itself must not stop on one.
+      queue = served.catch(() => undefined);
+      return new Promise((resolve, reject) => {
+        held.push(() => served.then(resolve, reject));
+      });
+    };
+    return { fetch, held };
+  }
+
+  /** A small seeded generator, so that every run walks the same interleavings. */
+  function seeded(seed) {
+    let s = seed >>> 0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 2 ** 32;
+    };
+  }
+
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  async function settled(condition) {
+    for (let i = 0; i < 2000 && !condition(); i++) await turn();
+    expect(condition()).toBe(true);
+  }
+
+  it('leaves the slice as the backend is, whichever way the answers cross', async () => {
+    for (let seed = 1; seed <= 40; seed++) {
+      const random = seeded(seed * 104729);
+      const pick = (list) => list[Math.floor(random() * list.length)];
+      const db = createMockDb({ now: () => NOW });
+      const backend = heldBackend(createHandlers({ db, now: () => NOW }));
+      const t = createTestContext({ now: NOW, fetch: backend.fetch });
+      t.authenticateAs(USER);
+      const account = createAccountModule(t.ctx);
+      const trace = [];
+      let running = 0;
+      /** Start a call and wait until its request is with the backend. */
+      const start = async (label, call) => {
+        const before = backend.held.length;
+        running += 1;
+        trace.push(`> ${label}`);
+        const done = () => {
+          running -= 1;
+          trace.push(`< ${label}`);
+        };
+        call().then(done, done);
+        await settled(() => backend.held.length === before + 1);
+      };
+      /** Hand out one of the answers held back, and wait until its call is through. */
+      const release = async () => {
+        const before = running;
+        backend.held.splice(Math.floor(random() * backend.held.length), 1)[0]();
+        await settled(() => running === before - 1);
+      };
+
+      for (const read of [
+        () => account.addresses.list(),
+        () => account.notifications.list(),
+        () => account.preferences.get(),
+      ]) {
+        await start('load', read);
+        await release();
+      }
+      for (let step = 0; step < 26; step++) {
+        if (backend.held.length > 0 && random() < 0.45) {
+          await release();
+          continue;
+        }
+        const r = random();
+        if (r < 0.12) await start('addresses.list', () => account.addresses.list());
+        else if (r < 0.26) {
+          await start('addresses.create', () =>
+            account.addresses.create({ ...ADDRESS, city: `C${step}` })
+          );
+        } else if (r < 0.42) {
+          const id = pick(['adr_home', 'adr_office', 'adr_1', 'adr_2']);
+          await start(`addresses.update ${id}`, () =>
+            account.addresses.update(id, { city: `U${step}` })
+          );
+        } else if (r < 0.54) {
+          // The default only ever moves between two addresses that are never removed: which one
+          // the backend promotes after removing the default is its own business.
+          const id = pick(['adr_home', 'adr_office']);
+          await start(`addresses.setDefault ${id}`, () => account.addresses.setDefault(id));
+        } else if (r < 0.62) {
+          const id = pick(['adr_1', 'adr_2', 'adr_3']);
+          await start(`addresses.remove ${id}`, () => account.addresses.remove(id));
+        } else if (r < 0.7) {
+          const unreadOnly = random() < 0.5;
+          await start(`notifications.list ${unreadOnly}`, () =>
+            account.notifications.list(unreadOnly ? { unreadOnly } : {})
+          );
+        } else if (r < 0.76) {
+          await start('notifications.unreadCount', () => account.notifications.unreadCount());
+        } else if (r < 0.84) {
+          const ids = random() < 0.25 ? 'all' : [pick(['ntf_5', 'ntf_4', 'ntf_3'])];
+          await start(`notifications.markRead ${ids}`, () => account.notifications.markRead(ids));
+        } else if (r < 0.93) {
+          const patch = pick([
+            { currency: pick(['USD', 'EUR', 'GBP']) },
+            { seatPref: pick(['aisle', 'window']) },
+            { currency: pick(['AUD', 'CAD']), homeAirport: pick(['BOM', 'BLR']) },
+          ]);
+          await start(`preferences.set ${JSON.stringify(patch)}`, () =>
+            account.preferences.set(patch)
+          );
+        } else if (r < 0.97) {
+          const patch = pick([
+            { firstName: pick(['A', 'B', 'C']) },
+            { lastName: pick(['X', 'Y']) },
+          ]);
+          await start(`update ${JSON.stringify(patch)}`, () => account.update(patch));
+        } else {
+          await start('preferences.get', () => account.preferences.get({ fresh: true }));
+        }
+      }
+      while (backend.held.length > 0) await release();
+      await settled(() => running === 0);
+
+      const state = t.store.get('account');
+      const where = `seed ${seed}:\n${trace.join('\n')}`;
+      const byId = (rows) => [...rows].sort((a, b) => a.id.localeCompare(b.id));
+      const inbox = db.collection('account.notifications');
+      const customer = db.collection('account.users').get('me');
+      // (The order of the addresses is that of the answers: the backend's own shows on a list.)
+      expect(byId(state.addresses), where).toEqual(
+        byId([...db.collection('account.addresses').values()])
+      );
+      expect(state.preferences, where).toEqual(db.collection('account.preferences').get('me'));
+      expect(t.store.get('prefs').currency ?? 'INR', where).toBe(state.preferences.currency);
+      expect(state.user, where).toMatchObject({
+        firstName: customer.firstName,
+        lastName: customer.lastName,
+      });
+      expect(state.notifications.unread, where).toBe(
+        [...inbox.values()].filter((n) => !n.read).length
+      );
+      for (const n of state.notifications.items) expect(n.read, where).toBe(inbox.get(n.id).read);
+      account.destroy();
+      t.destroy();
+    }
+  });
+
+  it('keeps the default flag and the record of the call made last', async () => {
+    const t = setup();
+    await t.account.addresses.list();
+    const hold = gate();
+    server.use(
+      http.post(`${BASE}/v1/me/addresses/adr_office/default`, async () => {
+        await hold.closed;
+        return HttpResponse.json({ data: { ...ADDRESS, id: 'adr_office', isDefault: true } });
+      })
+    );
+    const first = t.account.addresses.setDefault('adr_office');
+    await until(() => seen.length === 2);
+    await t.account.addresses.setDefault('adr_home');
+    hold.open();
+    // The caller of the first call gets the answer as it was; the slice keeps the later choice.
+    expect((await first).isDefault).toBe(true);
+    expect(t.state().addresses.map((a) => `${a.id}:${a.isDefault}`)).toEqual([
+      'adr_home:true',
+      'adr_office:false',
+    ]);
+
+    // An update that comes back after the removal of its address does not bring it back.
+    const created = await t.account.addresses.create(ADDRESS);
+    const held = gate();
+    server.use(
+      http.patch(`${BASE}/v1/me/addresses/${created.id}`, async () => {
+        await held.closed;
+        return HttpResponse.json({ data: { ...created, city: 'Late' } });
+      })
+    );
+    const updating = t.account.addresses.update(created.id, { city: 'Late' });
+    await until(() => calls().at(-1) === `PATCH /v1/me/addresses/${created.id}`);
+    await t.account.addresses.remove(created.id);
+    held.open();
+    expect((await updating).city).toBe('Late');
+    expect(t.state().addresses.map((a) => a.id)).toEqual(['adr_home', 'adr_office']);
   });
 });
 

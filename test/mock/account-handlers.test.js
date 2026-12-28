@@ -352,6 +352,20 @@ describe('profile', () => {
     expect(verified.json.data.phone).toEqual({ countryCode: '91', number: '9000000001' });
     expect(verified.json.data.verified.phone).toBe(true);
 
+    // However the client wrote it, the stored `Phone` is digits only (src/types.js).
+    const loose = await call('POST', '/v1/me/phone', {
+      body: { phone: { countryCode: '+91', number: '90000 00002', type: 'mobile' } },
+    });
+    const tidy = await call('POST', '/v1/me/verify', {
+      body: { challengeId: loose.json.data.challengeId, code: OTP },
+    });
+    expect(tidy.json.data.phone).toEqual({
+      countryCode: '91',
+      number: '9000000002',
+      type: 'mobile',
+    });
+    expect(isPhone(tidy.json.data.phone)).toBe(true);
+
     const second = await call('POST', '/v1/me/phone', { body: { phone: '+44 7911 123456' } });
     const done = await call('POST', '/v1/me/verify', {
       body: { challengeId: second.json.data.challengeId, code: 123456 },
@@ -469,6 +483,23 @@ describe('passwords', () => {
     expect(
       pointers(await call('POST', '/v1/auth/password/forgot', { auth: false, body: {} }))
     ).toEqual(['/identifier:required']);
+  });
+
+  it('knows the account by its phone number with or without the dial code', async () => {
+    const challenges = db.collection('account.challenges');
+    const forgot = (identifier) =>
+      call('POST', '/v1/auth/password/forgot', { auth: false, body: { identifier } });
+    const before = challenges.size;
+    for (const identifier of ['98110 12345', '098110-12345', '+91 (98110) 12345']) {
+      expect((await forgot(identifier)).status).toBe(202);
+    }
+    expect(challenges.size).toBe(before + 3);
+    // Not the number of the account, too short to tell, or no number at all: the same answer,
+    // but no token.
+    for (const identifier of ['98110 12346', '12345', '0000000', 'usr 9811012345']) {
+      expect((await forgot(identifier)).json.data).toEqual({ accepted: true });
+    }
+    expect(challenges.size).toBe(before + 3);
   });
 
   it('accepts the phone as identifier, expires tokens and seeds rst_demo', async () => {
@@ -1092,8 +1123,39 @@ describe('account deletion', () => {
     });
     expect(deleted.status).toBe(204);
     expect(db.collection('account.meta').get('deletionReason')).toBe('Moving abroad');
-    expect(db.collection('account.addresses').size).toBe(0);
+    // An erasure: nothing of the customer stays in any collection, only the tombstone.
+    for (const name of [
+      'users',
+      'credentials',
+      'preferences',
+      'mfa',
+      'addresses',
+      'billingProfiles',
+      'notifications',
+      'pushTokens',
+      'sessions',
+      'consents',
+      'exports',
+      'challenges',
+    ]) {
+      expect(db.collection(`account.${name}`).size, name).toBe(0);
+    }
+    expect([...db.collection('account.meta').keys()].sort()).toEqual([
+      'deleted',
+      'deletionReason',
+      'seeded',
+    ]);
     expectProblem(await call('GET', '/v1/me'), 401, 'UNAUTHENTICATED');
+    expectProblem(await call('GET', '/v1/me/preferences'), 401, 'UNAUTHENTICATED');
+    // The seeded reset token went with the account.
+    expectProblem(
+      await call('POST', '/v1/auth/password/reset', {
+        auth: false,
+        body: { token: 'rst_demo', password: 'Fr3shPassword' },
+      }),
+      403,
+      'OTP_INVALID'
+    );
     // No reset token for an account that is gone (and the same answer as ever).
     const forgot = await call('POST', '/v1/auth/password/forgot', {
       auth: false,
@@ -1211,6 +1273,19 @@ describe('error scenarios', () => {
     // Without the header the backend numbers its own request ids.
     const numbered = await call('DELETE', '/v1/me/addresses/adr_nope');
     expect(numbered.json.requestId).toMatch(/^req_mock_\d+$/);
+  });
+
+  it('numbers request ids from the db, so nothing lives outside it', async () => {
+    const ids = async () => [
+      (await call('GET', '/v1/me/export/exp_nope')).json.requestId,
+      (await call('GET', '/v1/me/export/exp_nope')).json.requestId,
+    ];
+    expect(await ids()).toEqual(['req_mock_1', 'req_mock_2']);
+    // Two sets of handlers on one db share the sequence; a reset restarts it.
+    server.use(...createHandlers({ db, now: () => clock.ms }));
+    expect(await ids()).toEqual(['req_mock_3', 'req_mock_4']);
+    db.reset();
+    expect(await ids()).toEqual(['req_mock_1', 'req_mock_2']);
   });
 });
 

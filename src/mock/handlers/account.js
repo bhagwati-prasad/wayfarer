@@ -6,15 +6,18 @@
  * credential‑free password reset), preferences, billing addresses, GST billing profiles, the
  * notification inbox (cursor pages, read marks, push tokens), devices, MFA enrolment with recovery
  * codes, linked providers, consent records, the data export (ready after `exportPolls` status
- * reads) and the account deletion. Everything lives in collections of the mock db prefixed
+ * reads) and the account deletion (an erasure: every collection of the customer is emptied, only
+ * the tombstone in `account.meta` stays). Everything lives in collections of the mock db prefixed
  * `account.` (`options.db`, else a private one: `account.users`, `account.credentials`,
  * `account.preferences`, `account.addresses`, `account.billingProfiles`, `account.notifications`,
  * `account.pushTokens`, `account.sessions`, `account.mfa`, `account.challenges`,
- * `account.consents`, `account.exports`, `account.meta`), seeded once per db from
- * `fixtures/account/*.json` unless records are there already. One‑time codes are never sent
- * anywhere: every challenge accepts `options.otpCode` (default `123456`); the token of a password
- * reset is the id of its `reset` record in `account.challenges` (what the e‑mail would carry), and
- * the seeded `rst_demo` is valid until used. URLs are `baseUrl` + the path of
+ * `account.consents`, `account.exports`, `account.meta`; ids and request ids come from the
+ * sequences of that db), seeded once per db from `fixtures/account/*.json` unless records are
+ * there already. One‑time codes are never sent anywhere: every challenge accepts
+ * `options.otpCode` (default `123456`); the token of a password reset is the id of its `reset`
+ * record in `account.challenges` (what the e‑mail would carry), and the seeded `rst_demo` is
+ * valid until used. A phone number is known with or without its dial code, and stored as a
+ * `Phone` of digits only. URLs are `baseUrl` + the path of
  * `createEndpoints().get(key)`; successes answer `{ data, meta? }` envelopes (or `204`), failures
  * RFC 9457 `application/problem+json` documents `{ type, title, status, detail, code, requestId }`.
  * Error scenarios: `/v1/me/*` without an `Authorization` header (unless `requireAuth: false`) or
@@ -209,6 +212,41 @@ function maskPhone(phone) {
 }
 
 /**
+ * A `Phone` (`{ countryCode, number, type? }`, digits only) out of what a client sent: a `Phone`
+ * object, or an E.164 string, which is split as dial code + a ten‑digit national number (good
+ * enough for a mock).
+ * @param {unknown} phone
+ * @returns {{ countryCode: string, number: string, type?: string }}
+ */
+function toPhone(phone) {
+  if (isObject(phone)) {
+    /** @type {{ countryCode: string, number: string, type?: string }} */
+    const out = {
+      countryCode: String(phone.countryCode ?? '').replace(/\D/g, ''),
+      number: String(phone.number ?? '').replace(/\D/g, ''),
+    };
+    if (str(phone.type)) out.type = str(phone.type);
+    return out;
+  }
+  const digits = phoneDigits(phone);
+  return { countryCode: digits.slice(0, -10), number: digits.slice(-10), type: 'mobile' };
+}
+
+/**
+ * Whether `identifier` names the phone `phone`: the same digits, or — the way people type their
+ * own number — the national part alone (at least seven digits).
+ * @param {string} identifier @param {unknown} phone
+ */
+function samePhone(identifier, phone) {
+  if (!/^[\s().+\d-]+$/.test(identifier)) return false;
+  const typed = phoneDigits(identifier);
+  const digits = phoneDigits(phone);
+  if (typed === '' || digits === '') return false;
+  const national = typed.replace(/^0+/, '');
+  return typed === digits || (national.length >= 7 && digits.endsWith(national));
+}
+
+/**
  * Create the MSW handlers of one stateful, in‑memory account backend. Effects: seeds the
  * `account.*` collections of the db once; then in‑memory state of that db only (and a timer when
  * `delayMs` is set).
@@ -242,7 +280,6 @@ export function createHandlers(options = {}) {
     (p) => phoneDigits(String(p))
   );
   const scenarios = isObject(o.scenarios) ? { ...o.scenarios } : {};
-  let requestSeq = 0;
 
   // ── state: everything in `account.*` collections of the shared db ──
 
@@ -368,8 +405,7 @@ export function createHandlers(options = {}) {
    * @param {Record<string, string>} [headers]
    */
   function problem(request, status, code, detail, extensions = {}, headers = {}) {
-    requestSeq += 1;
-    const requestId = request.headers.get('x-request-id') || `req_mock_${requestSeq}`;
+    const requestId = request.headers.get('x-request-id') || db.nextId('req_mock');
     return HttpResponse.json(
       {
         type: `${DEFAULT_BASE_URL}/problems/${code.toLowerCase().replace(/_/g, '-')}`,
@@ -910,12 +946,7 @@ export function createHandlers(options = {}) {
       record.email = challenge.value;
       record.verified.email = true;
     } else {
-      // An E.164 string is split as dial code + a ten‑digit national number (good enough here).
-      const digits = phoneDigits(challenge.value);
-      record.phone =
-        typeof challenge.value === 'string'
-          ? { countryCode: digits.slice(0, -10), number: digits.slice(-10), type: 'mobile' }
-          : challenge.value;
+      record.phone = toPhone(challenge.value);
       record.verified.phone = true;
     }
     return ok(copy(record));
@@ -951,7 +982,7 @@ export function createHandlers(options = {}) {
     const known =
       record &&
       (identifier.toLowerCase() === String(record.email || '').toLowerCase() ||
-        (phoneDigits(identifier) !== '' && phoneDigits(identifier) === phoneDigits(record.phone)));
+        samePhone(identifier, record.phone));
     if (known) newChallenge('reset');
     return ok({ accepted: true }, 202);
   });
@@ -970,8 +1001,11 @@ export function createHandlers(options = {}) {
     }
     const errors = passwordErrors(body.password, '/password');
     if (errors.length > 0) throw invalid(errors);
+    const credentials = bag('credentials').get(ME);
+    // A token that outlived its account opens nothing.
+    if (!credentials) throw refused('OTP_INVALID', 'This reset link is not valid');
     challenge.used = true;
-    bag('credentials').get(ME).password = body.password;
+    credentials.password = body.password;
     return noContent();
   });
 
@@ -1429,7 +1463,12 @@ export function createHandlers(options = {}) {
         throw refused('OTP_INVALID', 'This code is not correct');
       }
     }
+    // Erasure: nothing of the customer stays behind, only the tombstone in `account.meta`.
     for (const name of [
+      'users',
+      'credentials',
+      'preferences',
+      'mfa',
       'addresses',
       'billingProfiles',
       'notifications',

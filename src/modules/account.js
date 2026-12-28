@@ -8,14 +8,27 @@
  * export and the account deletion (which ends with `auth.logout()`). It owns the `account` slice
  * `{ user, preferences, addresses, billingProfiles, notifications, consents, sessions, mfa }` — never
  * persisted, flagged `secret`, lists `null` until they were fetched — and drops it (aborting what is
- * in flight) when the signed‑in user changes. It must not: reach the network other than through
+ * in flight) when the signed‑in user changes. Answers reach the slice in the order the calls were
+ * made, whatever order the network delivers them in: the answer of an older call never replaces
+ * what a newer call stored (the choice made last stays, in the slice, in the client preferences
+ * and for the telemetry consent), and a read that started before a write is stored with that
+ * write on top. Its requests are never cached and never share the answer of an identical request
+ * in flight (both are keyed without the user). It must not: reach the network other than through
  * `ctx.http` and the `account.*` endpoint keys, use the internals of `auth/session.js` (only the
  * public `ctx.auth` API), import another domain module, keep module‑level mutable state, start
- * timers, log through `console`, keep passwords, one‑time codes, TOTP secrets or recovery codes in
- * the store, or throw anything but the classes of `errors/index.js`.
+ * timers, log through `console`, keep passwords, one‑time codes, TOTP secrets or recovery codes
+ * in the store, let a caller's id rewrite the path of a request, or throw anything but the
+ * classes of `errors/index.js`.
  */
 
-import { AbortError, ApiError, ValidationError } from '../errors/index.js';
+import {
+  AbortError,
+  ApiError,
+  AuthError,
+  NotFoundError,
+  ValidationError,
+} from '../errors/index.js';
+import { uuid } from '../utils/id.js';
 import { clone, deepEqual, deepFreeze, isPlainObject } from '../utils/object.js';
 import { isEmail, isGstin, isIata, isPhone, isPostalCode } from '../utils/validation.js';
 
@@ -249,6 +262,11 @@ const PLATFORM_RE = /^[A-Za-z][A-Za-z0-9_-]{1,31}$/;
 /** A tax registration number outside India: letters, digits and hyphens. */
 const TAX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]{3,19}$/;
 const ABSOLUTE_URL_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+$/;
+/** A path segment the URL parser resolves away (`/addresses/..` is `/`): never an id. */
+const DOT_SEGMENT_RE = /^\.{1,2}$/;
+const PHONE_SEPARATORS_RE = /[\s().-]/g;
+/** A phone number the way people type it, national or international: 7–15 digits. */
+const LOOSE_PHONE_RE = /^\+?\d{7,15}$/;
 
 /** @type {Readonly<NotificationsState>} */
 const NOTIFICATIONS_INITIAL = Object.freeze({
@@ -349,6 +367,8 @@ function optionalObject(value, name) {
 function requireId(value, name) {
   const id = idOf(value);
   if (!id) throw invalid(`${name} is required`, [issue(name, 'required')]);
+  // Ids travel in the path: `.` / `..` would be resolved away and address another route.
+  if (DOT_SEGMENT_RE.test(id)) throw invalid(`${name} is not an id`, [issue(name, 'format')]);
   return id;
 }
 
@@ -441,6 +461,37 @@ function asUser(data) {
   const user = toUser(data);
   if (!user) throw malformed('user');
   return user;
+}
+
+/**
+ * The user as the slice holds it. `auth` writes the user of a login into `account.user` the way
+ * the backend sent it (possibly without `verified` / `providers`); such a one is brought into the
+ * shape of `toUser`, one that has it already is handed back as it is.
+ * @param {unknown} stored
+ * @returns {Readonly<User>|null}
+ */
+function storedUser(stored) {
+  if (!isPlainObject(stored)) return null;
+  const v = stored.verified;
+  const shaped =
+    typeof stored.id === 'string' &&
+    stored.id.trim() !== '' &&
+    isPlainObject(v) &&
+    typeof v.email === 'boolean' &&
+    typeof v.phone === 'boolean' &&
+    Array.isArray(stored.providers) &&
+    stored.providers.every((p) => typeof p === 'string');
+  return shaped ? /** @type {Readonly<User>} */ (/** @type {unknown} */ (stored)) : toUser(stored);
+}
+
+/**
+ * `user` with another list of linked providers (`null` stays `null`).
+ * @param {Readonly<User>|null} user @param {string[]} providers
+ * @returns {Readonly<User>|null}
+ */
+function withProviders(user, providers) {
+  if (!user || deepEqual(user.providers, providers)) return user;
+  return /** @type {Readonly<User>} */ (deepFreeze({ ...user, providers: providers.slice() }));
 }
 
 /**
@@ -795,12 +846,162 @@ function preferencesIssues(body) {
   return issues;
 }
 
+// ── reducers of the slice (pure) ─────────────────────────────────────────────────────────────────
+
+/**
+ * The inbox with one listed page: a page asked for with the cursor of the cached view (same
+ * `unreadOnly`) is appended to it, any other page starts the view over. The unread count is left
+ * to the caller.
+ * @param {Readonly<NotificationsState>} before
+ * @param {ReturnType<typeof asNotificationPage>} page
+ * @param {{ cursor: string|undefined, unreadOnly: boolean }} asked
+ * @returns {Readonly<NotificationsState>}
+ */
+function withPage(before, page, asked) {
+  const append = Boolean(asked.cursor) && before.loaded && before.unreadOnly === asked.unreadOnly;
+  let items = page.items;
+  if (append) {
+    const seen = new Set(before.items.map((n) => n.id));
+    items = [...before.items, ...page.items.filter((n) => !seen.has(n.id))];
+  }
+  return Object.freeze({
+    items: Object.freeze(items),
+    cursor: page.cursor,
+    hasMore: page.hasMore,
+    total: page.total,
+    unread: before.unread,
+    unreadOnly: asked.unreadOnly,
+    loaded: true,
+  });
+}
+
+/**
+ * The inbox after a read mark. `reported` is the unread count the backend answered; without it the
+ * count is `0` for `'all'`, else reduced by the cached items that were marked (by `least` when
+ * that is more: what an earlier pass over the cache counted). With `counted: false` the items are
+ * marked and the count is left as it is.
+ * @param {Readonly<NotificationsState>} before
+ * @param {{ all: boolean, ids: string[], reported: number|undefined, counted: boolean, least?: number }} mark
+ * @returns {Readonly<NotificationsState>}
+ */
+function withReadMarks(before, mark) {
+  const wanted = new Set(mark.ids);
+  let marked = 0;
+  const items = before.items.map((n) => {
+    if (n.read || (!mark.all && !wanted.has(n.id))) return n;
+    marked += 1;
+    return /** @type {Readonly<Notification>} */ (deepFreeze({ ...n, read: true }));
+  });
+  let unread = before.unread;
+  if (!mark.counted) unread = before.unread;
+  else if (mark.reported !== undefined) unread = Math.floor(mark.reported);
+  else if (mark.all) unread = 0;
+  else if (unread !== null) unread = Math.max(0, unread - Math.max(marked, mark.least || 0));
+  if (marked === 0 && unread === before.unread) return before;
+  return Object.freeze({ ...before, items: Object.freeze(items), unread });
+}
+
+/**
+ * @param {{ enabled: boolean, methods: string[] }} status
+ * @param {MfaState['pending']} pending
+ * @returns {Readonly<MfaState>}
+ */
+function mfaState(status, pending) {
+  return deepFreeze({ enabled: status.enabled, methods: status.methods.slice(), pending });
+}
+
+// ── order of the answers ─────────────────────────────────────────────────────────────────────────
+
+/**
+ * Bookkeeping of the calls that store into one slice member.
+ * @typedef {Object} Lane
+ * @property {number} open  calls in flight
+ * @property {Map<string, number>} newest  facet → start of the newest call whose answer was taken
+ * @property {{ at: number, apply: (value: any) => any }[]} journal  writes stored while other calls
+ *   were in flight, in the order they were stored, each with the start of its call
+ */
+
+/**
+ * One call under way: the slice member it stores into, when it started and for which user.
+ * @typedef {{ member: string, lane: Lane, at: number, gen: number, done: boolean }} Call
+ */
+
+/**
+ * The order keeper of one module instance. Answers come back in any order; the slice has to end up
+ * as if they had come back in the order the calls were made — an answer is only as new as its
+ * call (the backend is taken to serve one customer's requests in the order they were sent). Per
+ * slice member, and per `facet` of it, the keeper knows which call was started last: `claim` takes
+ * the facet for a call unless a call that started later has it, which is what `superseded` tells
+ * (the answer of an older call is not put over what a newer call stored). It also knows which
+ * writes were stored while other calls were still in flight (`record`), so that a read that
+ * started before such a write did is stored with the write applied on top (`replay`) instead of
+ * undoing it. The book of a member is dropped once no call is in flight on it. Effects: none (the
+ * state lives in the object returned by one call).
+ * @returns {{
+ *   begin: (member: string, gen: number) => Call,
+ *   end: (call: Call) => void,
+ *   superseded: (call: Call, facet?: string) => boolean,
+ *   claim: (call: Call, facet?: string) => boolean,
+ *   record: (call: Call, apply: (value: any) => any) => void,
+ *   replay: (call: Call, apply: (value: any) => any) => ((value: any) => any),
+ *   reset: () => void,
+ * }}
+ */
+function createOrder() {
+  let clock = 0;
+  /** @type {Map<string, Lane>} */
+  let lanes = new Map();
+  return {
+    begin(member, gen) {
+      let lane = lanes.get(member);
+      if (!lane) {
+        lane = { open: 0, newest: new Map(), journal: [] };
+        lanes.set(member, lane);
+      }
+      lane.open += 1;
+      clock += 1;
+      return { member, lane, at: clock, gen, done: false };
+    },
+    end(call) {
+      if (call.done) return;
+      call.done = true;
+      call.lane.open -= 1;
+      // Nothing older can come back once the lane is idle: whatever starts next is the newest.
+      if (call.lane.open === 0) {
+        call.lane.journal.length = 0;
+        call.lane.newest.clear();
+      }
+    },
+    superseded(call, facet = '') {
+      return (call.lane.newest.get(facet) || 0) > call.at;
+    },
+    claim(call, facet = '') {
+      if ((call.lane.newest.get(facet) || 0) > call.at) return false;
+      call.lane.newest.set(facet, call.at);
+      return true;
+    },
+    record(call, apply) {
+      // Only a call that is still in flight can come back with an older picture.
+      if (call.lane.open > 1) call.lane.journal.push({ at: call.at, apply });
+    },
+    replay(call, apply) {
+      const later = call.lane.journal.filter((entry) => entry.at > call.at);
+      if (later.length === 0) return apply;
+      return (value) => later.reduce((v, entry) => entry.apply(v), apply(value));
+    },
+    reset() {
+      lanes = new Map();
+    },
+  };
+}
+
 // ── module factory ───────────────────────────────────────────────────────────────────────────────
 
 /**
  * Create the `account` module (`client.account`). Registers the `account` slice (memory only,
  * flagged `secret` so the customer's PII stays out of `store.snapshot()` and devtools payloads),
- * seeds `account.user` with the user `ctx.auth` already holds and listens to
+ * starts it from the session `ctx.auth` already holds (`account.user` is that session's user;
+ * whatever an earlier module left in the slice is dropped) and listens to
  * `auth:login|logout|expired` to drop the data of a previous user (and to `auth:refreshed` to keep
  * `session.user` on the latest profile). Every function is guarded under
  * `account.<fn>` (`'auth'` by default) except `requestPasswordReset` / `resetPassword`, which are
@@ -815,6 +1016,8 @@ export function createAccountModule(ctx) {
   let destroyed = false;
   /** Bumped when the signed‑in user changes: an answer of an older generation never reaches the store. */
   let generation = 0;
+  /** In which order the answers of this generation reach the slice. */
+  const order = createOrder();
 
   // ── session ──
 
@@ -851,7 +1054,7 @@ export function createAccountModule(ctx) {
     const list = (v) => (Array.isArray(v) ? v : null);
     const n = object(s.notifications);
     return {
-      user: object(s.user),
+      user: storedUser(s.user),
       preferences: object(s.preferences),
       addresses: list(s.addresses),
       billingProfiles: list(s.billingProfiles),
@@ -886,18 +1089,115 @@ export function createAccountModule(ctx) {
   }
 
   /**
-   * Store the user: `account.user`, and `session.user` while a session is signed in (the copy the
-   * rest of the client reads).
-   * @param {Readonly<User>} user @param {string} action
+   * Copy `account.user` into `session.user` while a session is signed in (the copy the rest of the
+   * client reads).
+   * @param {string} action
    */
-  function storeUser(user, action) {
-    commit((s) => (deepEqual(s.user, user) ? s : { ...s, user }), action);
-    if (destroyed || !isAuthenticated()) return;
+  function mirrorSessionUser(action) {
+    const user = slice().user;
+    if (destroyed || !user || !isAuthenticated()) return;
     const has = typeof ctx.store.hasSlice === 'function' ? ctx.store.hasSlice('session') : true;
     if (!has) return;
     const session = /** @type {any} */ (ctx.store.get('session'));
     if (!isPlainObject(session) || deepEqual(session.user, user)) return;
     ctx.store.set('session', (s) => (isPlainObject(s) ? { ...s, user } : s), { action });
+  }
+
+  /**
+   * Commit a change of one slice member; nothing is committed when `apply` leaves it as it is. A
+   * change of `user` is mirrored into `session.user`.
+   * @param {string} member @param {(current: any) => any} apply @param {string} action
+   */
+  function put(member, apply, action) {
+    commit((s) => {
+      const current = /** @type {Record<string, any>} */ (s)[member];
+      const next = apply(current);
+      return next === current || deepEqual(next, current) ? s : { ...s, [member]: next };
+    }, action);
+    if (member === 'user') mirrorSessionUser(action);
+  }
+
+  /**
+   * Run a call whose answer is stored in the slice member `member`, keeping the order book of
+   * that member (see `createOrder`).
+   * @template T
+   * @param {string} member
+   * @param {(call: Call) => Promise<T>} run
+   * @returns {Promise<T>}
+   */
+  async function ordered(member, run) {
+    const call = order.begin(member, generation);
+    try {
+      return await run(call);
+    } finally {
+      order.end(call);
+    }
+  }
+
+  /**
+   * Store the answer of a read. Skipped when the user changed meanwhile, or when a read of the
+   * same `facet` that was started later is in the slice already; the writes stored since the call
+   * started are applied on top of the answer.
+   * @param {Call} call @param {(current: any) => any} apply @param {string} action @param {string} [facet]
+   * @returns {boolean} whether the answer was stored
+   */
+  function storeRead(call, apply, action, facet) {
+    if (!isCurrent(call.gen) || !order.claim(call, facet)) return false;
+    put(call.member, order.replay(call, apply), action);
+    return true;
+  }
+
+  /**
+   * Store the answer of a write (what the backend says the member is now, or the change it
+   * confirmed), unless the user changed meanwhile. When a read that was started after this call
+   * is in the slice already (it holds one of the `fresher` facets), the slice knows what this
+   * call did and more: it stays as it is.
+   * @param {Call} call @param {(current: any) => any} apply  pure: it runs again over a read that
+   *   comes back later with an older picture
+   * @param {string} action
+   * @param {string[]} [fresher]  facets of the reads that make this answer obsolete (default: the
+   *   read of the whole member; `[]`: the answer carries what no read does, always store it)
+   * @returns {boolean} whether the answer belongs to the user signed in now (stored or obsolete)
+   */
+  function storeWrite(call, apply, action, fresher = ['']) {
+    if (!isCurrent(call.gen)) return false;
+    if (fresher.some((facet) => order.superseded(call, facet))) return true;
+    order.record(call, apply);
+    put(call.member, apply, action);
+    return true;
+  }
+
+  /**
+   * Store the document a `PATCH` answered. The choice made last stays: when the answer of an
+   * older patch comes back after the one of a newer patch, the members the newer one decided are
+   * kept as they are in the slice instead of being flipped back.
+   * @param {Call} call @param {Readonly<Record<string, any>>} doc  the (frozen) answer
+   * @param {string[]} keys  the members this call patched
+   * @param {string} action
+   * @returns {string[]|null} the members of `keys` this call still decides; `null` when the user
+   *   changed meanwhile and nothing was stored
+   */
+  function storePatched(call, doc, keys, action) {
+    if (!isCurrent(call.gen)) return null;
+    const decided = keys.filter((key) => order.claim(call, `set.${key}`));
+    storeWrite(
+      call,
+      (/** @type {Readonly<Record<string, any>>|null} */ known) => {
+        if (!known) return doc;
+        /** @type {Record<string, any>} */
+        const merged = { ...doc };
+        let kept = false;
+        for (const key of new Set([...Object.keys(known), ...Object.keys(doc)])) {
+          if (!order.superseded(call, `set.${key}`)) continue;
+          kept = true;
+          if (hasOwn(known, key)) merged[key] = known[key];
+          else delete merged[key];
+        }
+        return kept ? deepFreeze(merged) : doc;
+      },
+      action
+    );
+    return decided;
   }
 
   /**
@@ -923,12 +1223,44 @@ export function createAccountModule(ctx) {
     );
   }
 
+  /**
+   * A list without the record `id` (the same list when it does not hold it, `null` stays `null`).
+   * @template {{ id: string }} R
+   * @param {ReadonlyArray<R>|null} list @param {string} id
+   * @returns {ReadonlyArray<R>|null}
+   */
+  function without(list, id) {
+    if (!list || !list.some((r) => r.id === id)) return list;
+    return Object.freeze(list.filter((r) => r.id !== id));
+  }
+
+  /**
+   * `auth` writes the user of a login (or of a refresh that carries one) into `account.user` as
+   * the backend sent it: put it there in the shape this module documents.
+   * @param {string} action
+   */
+  function tidyUser(action) {
+    if (destroyed) return;
+    ctx.store.set(
+      SLICE,
+      (prev) => {
+        const s = slice();
+        return isPlainObject(prev) && prev.user !== s.user ? { ...s } : prev;
+      },
+      { action }
+    );
+  }
+
   /** Another user (or nobody) is signed in now: forget what belonged to the previous one. */
   function onSessionChange() {
     const next = sessionKey();
-    if (next === owner) return;
+    if (next === owner) {
+      tidyUser('account/session');
+      return;
+    }
     owner = next;
     generation += 1;
+    order.reset();
     try {
       ctx.http.abort(TAG, 'session_changed');
     } catch {
@@ -947,14 +1279,20 @@ export function createAccountModule(ctx) {
    * `verifyChange` stored since (`auth` has no way to be told). Put the fresher one back.
    */
   function onRefreshed() {
+    tidyUser('account/user');
     const known = slice().user;
     const held = sessionUser();
-    if (known && (!held || held.id === known.id)) storeUser(known, 'account/user');
+    if (known && (!held || held.id === known.id)) mirrorSessionUser('account/user');
   }
 
   let owner = sessionKey();
+  // The store may outlive a module, and nothing says whose data an earlier one left in the slice
+  // (`auth` writes `account.user` on its own): start from the session as it is now.
   const seed = sessionUser();
-  if (seed) commit((s) => (s.user ? s : { ...s, user: seed }), 'account/user');
+  commit((s) => {
+    const fresh = { ...INITIAL, user: seed };
+    return deepEqual(s, fresh) ? s : fresh;
+  }, 'account/user');
   const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
   const offRefreshed = ctx.events.on('auth:refreshed', onRefreshed);
 
@@ -968,13 +1306,16 @@ export function createAccountModule(ctx) {
   }
 
   /**
-   * Options of one request: the module tag, then the caller's `RequestOpts`, then what the call fixes.
+   * Options of one request: the module tag, then the caller's `RequestOpts`, then what the call
+   * fixes. Never cached and never answered by an identical request in flight, whatever the caller
+   * asks: the HTTP cache is backed by storage and, like the in‑flight dedupe, keyed without the
+   * user — the account of one customer must neither be persisted nor be answered to the next one.
    * @param {RequestOpts|undefined} opts @param {Record<string, unknown>} [extra]
    * @returns {Record<string, unknown>}
    */
   function requestOpts(opts, extra) {
     const given = isPlainObject(opts) ? opts : {};
-    return { tag: TAG, ...given, ...(extra || {}) };
+    return { tag: TAG, ...given, ...(extra || {}), cache: false, dedupe: false };
   }
 
   /**
@@ -985,7 +1326,18 @@ export function createAccountModule(ctx) {
    */
   function publicOpts(opts) {
     const given = isPlainObject(opts) ? opts : {};
-    return { tag: PUBLIC_TAG, ...given, auth: false };
+    return { tag: PUBLIC_TAG, ...given, auth: false, cache: false };
+  }
+
+  /**
+   * Options of a request whose body carries a secret (a password, a one‑time code, a provider
+   * token, a reset token): `idempotencyKey: true` would derive the key — a header, which proxies
+   * and servers log — from a hash of that body, so a random key takes its place.
+   * @param {Record<string, unknown>} options
+   * @returns {Record<string, unknown>}
+   */
+  function sealed(options) {
+    return options.idempotencyKey === true ? { ...options, idempotencyKey: uuid() } : options;
   }
 
   /** @returns {string} today on the injected clock, `YYYY-MM-DD` (UTC) */
@@ -1007,11 +1359,22 @@ export function createAccountModule(ctx) {
     const o = optionalObject(options, 'options');
     const known = slice().user;
     if (known && o.fresh !== true) return clone(known);
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('account.me'), requestOpts(opts));
-    const user = asUser(res.data);
-    if (isCurrent(gen)) storeUser(user, 'account/me');
-    return clone(user);
+    return ordered('user', async (call) => {
+      const res = await ctx.http.get(ctx.endpoints.get('account.me'), requestOpts(opts));
+      const user = asUser(res.data);
+      // The profile carries the linked providers, which `providers.list` reads on their own:
+      // whichever of the two was asked for last has the say on them.
+      const stored = storeRead(
+        call,
+        (/** @type {Readonly<User>|null} */ known) =>
+          known && order.superseded(call, 'providers')
+            ? withProviders(user, [...known.providers])
+            : user,
+        'account/me'
+      );
+      if (stored) order.claim(call, 'providers');
+      return clone(user);
+    });
   }
 
   /**
@@ -1027,6 +1390,7 @@ export function createAccountModule(ctx) {
   async function update(patch, opts = {}) {
     alive();
     const body = bodyWithout(requireObject(patch, 'patch'), USER_SERVER_KEYS);
+    for (const key of Object.keys(body)) if (body[key] === undefined) delete body[key];
     const known = slice().user;
     /** @type {ValidationIssue[]} */
     const issues = [];
@@ -1051,18 +1415,22 @@ export function createAccountModule(ctx) {
     }
     if (typeof body.nationality === 'string')
       body.nationality = body.nationality.trim().toUpperCase();
-    const gen = generation;
-    const res = await ctx.http.patch(ctx.endpoints.get('account.update'), body, requestOpts(opts));
-    const user = asUser(res.data);
-    if (isCurrent(gen)) {
-      storeUser(user, 'account/update');
-      ctx.events.emit('account:updated', {
-        reason: 'profile',
-        changed: Object.keys(body),
-        user: clone(user),
-      });
-    }
-    return clone(user);
+    return ordered('user', async (call) => {
+      const res = await ctx.http.patch(
+        ctx.endpoints.get('account.update'),
+        body,
+        requestOpts(opts)
+      );
+      const user = asUser(res.data);
+      if (storePatched(call, user, Object.keys(body), 'account/update')) {
+        ctx.events.emit('account:updated', {
+          reason: 'profile',
+          changed: Object.keys(body),
+          user: clone(user),
+        });
+      }
+      return clone(user);
+    });
   }
 
   /**
@@ -1137,26 +1505,26 @@ export function createAccountModule(ctx) {
     alive();
     const { challengeId, code } = challengeInput(input);
     const before = slice().user;
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.verifyChange'),
-      { challengeId, code },
-      requestOpts(opts)
-    );
-    const user = asUser(res.data);
-    if (isCurrent(gen)) {
-      storeUser(user, 'account/verifyChange');
-      const changed = USER_IDENTIFIER_KEYS.filter(
-        (key) =>
-          !before ||
-          !deepEqual(
-            /** @type {Record<string, any>} */ (before)[key],
-            /** @type {Record<string, any>} */ (user)[key]
-          )
+    return ordered('user', async (call) => {
+      const res = await ctx.http.post(
+        ctx.endpoints.get('account.verifyChange'),
+        { challengeId, code },
+        sealed(requestOpts(opts))
       );
-      ctx.events.emit('account:updated', { reason: 'identifier', changed, user: clone(user) });
-    }
-    return clone(user);
+      const user = asUser(res.data);
+      if (storeWrite(call, () => user, 'account/verifyChange')) {
+        const changed = USER_IDENTIFIER_KEYS.filter(
+          (key) =>
+            !before ||
+            !deepEqual(
+              /** @type {Record<string, any>} */ (before)[key],
+              /** @type {Record<string, any>} */ (user)[key]
+            )
+        );
+        ctx.events.emit('account:updated', { reason: 'identifier', changed, user: clone(user) });
+      }
+      return clone(user);
+    });
   }
 
   /**
@@ -1201,7 +1569,7 @@ export function createAccountModule(ctx) {
     await ctx.http.post(
       ctx.endpoints.get('account.changePassword'),
       { current: i.current, next: i.next },
-      requestOpts(opts)
+      sealed(requestOpts(opts))
     );
   }
 
@@ -1219,7 +1587,9 @@ export function createAccountModule(ctx) {
     const i = requireObject(input, 'input');
     const identifier = str(i.identifier);
     if (!identifier) throw invalid('identifier is required', [issue('identifier', 'required')]);
-    if (!isEmail(identifier) && !isPhone(identifier)) {
+    // Whoever forgot a password types the number as usual, often without the dial code.
+    const phone = LOOSE_PHONE_RE.test(identifier.replace(PHONE_SEPARATORS_RE, ''));
+    if (!isEmail(identifier) && !phone) {
       throw invalid('identifier must be an e-mail address or a phone number', [
         issue('identifier', 'format'),
       ]);
@@ -1227,7 +1597,7 @@ export function createAccountModule(ctx) {
     await ctx.http.post(
       ctx.endpoints.get('account.requestPasswordReset'),
       { identifier },
-      publicOpts(opts)
+      sealed(publicOpts(opts))
     );
   }
 
@@ -1251,7 +1621,7 @@ export function createAccountModule(ctx) {
     await ctx.http.post(
       ctx.endpoints.get('account.resetPassword'),
       { token, password: i.password },
-      publicOpts(opts)
+      sealed(publicOpts(opts))
     );
   }
 
@@ -1269,13 +1639,15 @@ export function createAccountModule(ctx) {
     const o = optionalObject(options, 'options');
     const known = slice().preferences;
     if (known && o.fresh !== true) return clone(known);
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('account.preferences.get'), requestOpts(opts));
-    const preferences = asPreferences(res.data);
-    if (isCurrent(gen)) {
-      commit((s) => ({ ...s, preferences }), 'account/preferences');
-    }
-    return clone(preferences);
+    return ordered('preferences', async (call) => {
+      const res = await ctx.http.get(
+        ctx.endpoints.get('account.preferences.get'),
+        requestOpts(opts)
+      );
+      const preferences = asPreferences(res.data);
+      storeRead(call, () => preferences, 'account/preferences');
+      return clone(preferences);
+    });
   }
 
   /**
@@ -1345,30 +1717,32 @@ export function createAccountModule(ctx) {
     if (typeof body.currency === 'string') body.currency = body.currency.toUpperCase();
     if (typeof body.homeAirport === 'string')
       body.homeAirport = body.homeAirport.trim().toUpperCase();
-    const gen = generation;
-    const res = await ctx.http.patch(
-      ctx.endpoints.get('account.preferences.set'),
-      body,
-      requestOpts(opts)
-    );
-    const preferences = asPreferences(res.data);
-    if (isCurrent(gen)) {
-      commit((s) => ({ ...s, preferences }), 'account/preferences');
-      /** @type {Record<string, unknown>} */
-      const mirrored = {};
-      for (const key of CLIENT_PREF_KEYS) {
-        if (!hasOwn(body, key)) continue;
-        const saved = /** @type {Record<string, unknown>} */ (preferences)[key];
-        mirrored[key] = saved !== undefined ? saved : body[key];
+    return ordered('preferences', async (call) => {
+      const res = await ctx.http.patch(
+        ctx.endpoints.get('account.preferences.set'),
+        body,
+        requestOpts(opts)
+      );
+      const preferences = asPreferences(res.data);
+      // The client follows the choice made last, like the slice does (see `storePatched`).
+      const decided = storePatched(call, preferences, Object.keys(body), 'account/preferences');
+      if (decided) {
+        /** @type {Record<string, unknown>} */
+        const mirrored = {};
+        for (const key of CLIENT_PREF_KEYS) {
+          if (!decided.includes(key)) continue;
+          const saved = /** @type {Record<string, unknown>} */ (preferences)[key];
+          mirrored[key] = saved !== undefined ? saved : body[key];
+        }
+        applyClientPrefs(mirrored);
+        ctx.events.emit('account:updated', {
+          reason: 'preferences',
+          changed: Object.keys(body),
+          preferences: clone(preferences),
+        });
       }
-      applyClientPrefs(mirrored);
-      ctx.events.emit('account:updated', {
-        reason: 'preferences',
-        changed: Object.keys(body),
-        preferences: clone(preferences),
-      });
-    }
-    return clone(preferences);
+      return clone(preferences);
+    });
   }
 
   // ── addresses ──
@@ -1380,24 +1754,32 @@ export function createAccountModule(ctx) {
    */
   async function listAddresses(opts = {}) {
     alive();
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('account.addresses.list'), requestOpts(opts));
-    const rows = /** @type {Readonly<SavedAddress>[]} */ (
-      asRecordList(res.data, 'address', shapeAddress)
-    );
-    if (isCurrent(gen)) {
-      commit((s) => ({ ...s, addresses: Object.freeze(rows.slice()) }), 'account/addresses');
-    }
-    return rows.map((r) => clone(r));
+    return ordered('addresses', async (call) => {
+      const res = await ctx.http.get(
+        ctx.endpoints.get('account.addresses.list'),
+        requestOpts(opts)
+      );
+      const rows = /** @type {Readonly<SavedAddress>[]} */ (
+        asRecordList(res.data, 'address', shapeAddress)
+      );
+      storeRead(call, () => Object.freeze(rows.slice()), 'account/addresses');
+      return rows.map((r) => clone(r));
+    });
   }
 
-  /** @param {Readonly<SavedAddress>} record @param {number} gen @param {string} action */
-  function putAddress(record, gen, action) {
-    if (!isCurrent(gen)) return;
-    commit((s) => {
-      const addresses = upsert(s.addresses, record, true);
-      return addresses === s.addresses ? s : { ...s, addresses };
-    }, action);
+  /**
+   * Store an address the backend answered — unless a change of the same address that was asked
+   * for later is in the slice already (its word stays), and without the default flag when a later
+   * call made another address the default one.
+   * @param {Call} call @param {Readonly<SavedAddress>} record @param {string} action
+   */
+  function putAddress(call, record, action) {
+    if (!isCurrent(call.gen) || !order.claim(call, `id.${record.id}`)) return;
+    const stale = record.isDefault === true && !order.claim(call, 'default');
+    const stored = stale
+      ? /** @type {Readonly<SavedAddress>} */ (deepFreeze({ ...record, isDefault: false }))
+      : record;
+    storeWrite(call, (list) => upsert(list, stored, true), action);
   }
 
   /**
@@ -1413,17 +1795,18 @@ export function createAccountModule(ctx) {
     const issues = addressIssues(body, { partial: false });
     if (issues.length > 0) throw invalid('The address is invalid', issues);
     body.countryCode = String(body.countryCode).trim().toUpperCase();
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.addresses.create'),
-      body,
-      requestOpts(opts)
-    );
-    const created = /** @type {Readonly<SavedAddress>} */ (
-      asRecord(res.data, 'address', shapeAddress)
-    );
-    putAddress(created, gen, 'account/addresses/create');
-    return clone(created);
+    return ordered('addresses', async (call) => {
+      const res = await ctx.http.post(
+        ctx.endpoints.get('account.addresses.create'),
+        body,
+        requestOpts(opts)
+      );
+      const created = /** @type {Readonly<SavedAddress>} */ (
+        asRecord(res.data, 'address', shapeAddress)
+      );
+      putAddress(call, created, 'account/addresses/create');
+      return clone(created);
+    });
   }
 
   /**
@@ -1439,6 +1822,7 @@ export function createAccountModule(ctx) {
     alive();
     const key = requireId(id, 'id');
     const body = bodyWithout(requireObject(patch, 'patch'), RECORD_SERVER_KEYS);
+    for (const name of Object.keys(body)) if (body[name] === undefined) delete body[name];
     if (Object.keys(body).length === 0) {
       throw invalid('patch has nothing to change', [issue('patch', 'required')]);
     }
@@ -1447,17 +1831,18 @@ export function createAccountModule(ctx) {
     if (issues.length > 0) throw invalid('The address is invalid', issues);
     if (typeof body.countryCode === 'string')
       body.countryCode = body.countryCode.trim().toUpperCase();
-    const gen = generation;
-    const res = await ctx.http.patch(
-      ctx.endpoints.get('account.addresses.update', { id: key }),
-      body,
-      requestOpts(opts)
-    );
-    const updated = /** @type {Readonly<SavedAddress>} */ (
-      asRecord(res.data, 'address', shapeAddress)
-    );
-    putAddress(updated, gen, 'account/addresses/update');
-    return clone(updated);
+    return ordered('addresses', async (call) => {
+      const res = await ctx.http.patch(
+        ctx.endpoints.get('account.addresses.update', { id: key }),
+        body,
+        requestOpts(opts)
+      );
+      const updated = /** @type {Readonly<SavedAddress>} */ (
+        asRecord(res.data, 'address', shapeAddress)
+      );
+      putAddress(call, updated, 'account/addresses/update');
+      return clone(updated);
+    });
   }
 
   /**
@@ -1470,16 +1855,14 @@ export function createAccountModule(ctx) {
   async function removeAddress(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const gen = generation;
-    await ctx.http.delete(
-      ctx.endpoints.get('account.addresses.remove', { id: key }),
-      requestOpts(opts)
-    );
-    if (!isCurrent(gen)) return;
-    commit((s) => {
-      if (!s.addresses || !s.addresses.some((a) => a.id === key)) return s;
-      return { ...s, addresses: Object.freeze(s.addresses.filter((a) => a.id !== key)) };
-    }, 'account/addresses/remove');
+    return ordered('addresses', async (call) => {
+      await ctx.http.delete(
+        ctx.endpoints.get('account.addresses.remove', { id: key }),
+        requestOpts(opts)
+      );
+      if (!isCurrent(call.gen) || !order.claim(call, `id.${key}`)) return;
+      storeWrite(call, (list) => without(list, key), 'account/addresses/remove');
+    });
   }
 
   /**
@@ -1493,24 +1876,27 @@ export function createAccountModule(ctx) {
   async function setDefaultAddress(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.addresses.setDefault', { id: key }),
-      undefined,
-      requestOpts(opts)
-    );
-    const answered = toRecord(res.data, shapeAddress);
-    const cached = (slice().addresses || []).find((a) => a.id === key);
-    const record = /** @type {Readonly<SavedAddress>|undefined} */ (
-      answered && answered.id === key
-        ? deepFreeze({ ...answered, isDefault: true })
-        : cached
-          ? deepFreeze({ ...cached, isDefault: true })
-          : undefined
-    );
-    if (!record) throw malformed('address');
-    putAddress(record, gen, 'account/addresses/default');
-    return clone(record);
+    return ordered('addresses', async (call) => {
+      const res = await ctx.http.post(
+        ctx.endpoints.get('account.addresses.setDefault', { id: key }),
+        undefined,
+        requestOpts(opts)
+      );
+      const answered = toRecord(res.data, shapeAddress);
+      const cached = isCurrent(call.gen)
+        ? (slice().addresses || []).find((a) => a.id === key)
+        : undefined;
+      const record = /** @type {Readonly<SavedAddress>|undefined} */ (
+        answered && answered.id === key
+          ? deepFreeze({ ...answered, isDefault: true })
+          : cached
+            ? deepFreeze({ ...cached, isDefault: true })
+            : undefined
+      );
+      if (!record) throw malformed('address');
+      putAddress(call, record, 'account/addresses/default');
+      return clone(record);
+    });
   }
 
   // ── billing profiles ──
@@ -1523,21 +1909,17 @@ export function createAccountModule(ctx) {
    */
   async function listBillingProfiles(opts = {}) {
     alive();
-    const gen = generation;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('account.billingProfiles.list'),
-      requestOpts(opts)
-    );
-    const rows = /** @type {Readonly<BillingProfile>[]} */ (
-      asRecordList(res.data, 'billing profile')
-    );
-    if (isCurrent(gen)) {
-      commit(
-        (s) => ({ ...s, billingProfiles: Object.freeze(rows.slice()) }),
-        'account/billingProfiles'
+    return ordered('billingProfiles', async (call) => {
+      const res = await ctx.http.get(
+        ctx.endpoints.get('account.billingProfiles.list'),
+        requestOpts(opts)
       );
-    }
-    return rows.map((r) => clone(r));
+      const rows = /** @type {Readonly<BillingProfile>[]} */ (
+        asRecordList(res.data, 'billing profile')
+      );
+      storeRead(call, () => Object.freeze(rows.slice()), 'account/billingProfiles');
+      return rows.map((r) => clone(r));
+    });
   }
 
   /**
@@ -1573,20 +1955,18 @@ export function createAccountModule(ctx) {
     body.gst = /** @type {string} */ (gst).toUpperCase();
     body.company = company;
     body.address.countryCode = String(body.address.countryCode).trim().toUpperCase();
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.billingProfiles.create'),
-      body,
-      requestOpts(opts)
-    );
-    const created = /** @type {Readonly<BillingProfile>} */ (asRecord(res.data, 'billing profile'));
-    if (isCurrent(gen)) {
-      commit((s) => {
-        const billingProfiles = upsert(s.billingProfiles, created);
-        return billingProfiles === s.billingProfiles ? s : { ...s, billingProfiles };
-      }, 'account/billingProfiles/create');
-    }
-    return clone(created);
+    return ordered('billingProfiles', async (call) => {
+      const res = await ctx.http.post(
+        ctx.endpoints.get('account.billingProfiles.create'),
+        body,
+        requestOpts(opts)
+      );
+      const created = /** @type {Readonly<BillingProfile>} */ (
+        asRecord(res.data, 'billing profile')
+      );
+      storeWrite(call, (list) => upsert(list, created), 'account/billingProfiles/create');
+      return clone(created);
+    });
   }
 
   /**
@@ -1600,19 +1980,13 @@ export function createAccountModule(ctx) {
   async function removeBillingProfile(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const gen = generation;
-    await ctx.http.delete(
-      ctx.endpoints.get('account.billingProfiles.remove', { id: key }),
-      requestOpts(opts)
-    );
-    if (!isCurrent(gen)) return;
-    commit((s) => {
-      if (!s.billingProfiles || !s.billingProfiles.some((p) => p.id === key)) return s;
-      return {
-        ...s,
-        billingProfiles: Object.freeze(s.billingProfiles.filter((p) => p.id !== key)),
-      };
-    }, 'account/billingProfiles/remove');
+    return ordered('billingProfiles', async (call) => {
+      await ctx.http.delete(
+        ctx.endpoints.get('account.billingProfiles.remove', { id: key }),
+        requestOpts(opts)
+      );
+      storeWrite(call, (list) => without(list, key), 'account/billingProfiles/remove');
+    });
   }
 
   // ── notifications ──
@@ -1651,41 +2025,37 @@ export function createAccountModule(ctx) {
     if (unreadOnly) query.unreadOnly = true;
     if (cursor) query.cursor = cursor;
     if (o.limit !== undefined) query.limit = o.limit;
-    const gen = generation;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('account.notifications.list'),
-      requestOpts(opts, { query })
-    );
-    const page = asNotificationPage(res);
-    if (isCurrent(gen)) {
-      commit((s) => {
-        const before = s.notifications;
-        const append = Boolean(cursor) && before.loaded && before.unreadOnly === unreadOnly;
-        let items = page.items;
-        if (append) {
-          const seen = new Set(before.items.map((n) => n.id));
-          items = [...before.items, ...page.items.filter((n) => !seen.has(n.id))];
+    return ordered('notifications', async (call) => {
+      const res = await ctx.http.get(
+        ctx.endpoints.get('account.notifications.list'),
+        requestOpts(opts, { query })
+      );
+      const page = asNotificationPage(res);
+      if (isCurrent(call.gen)) {
+        // Two facets with an order of their own: the listed view (the one asked for last stays,
+        // whichever answer arrives last) and the unread count (`unreadCount` reads it as well).
+        const listed = order.claim(call, 'items');
+        const counted = page.unread !== null && order.claim(call, 'unread');
+        if (listed || counted) {
+          put(
+            'notifications',
+            order.replay(call, (before) => {
+              const next = listed ? withPage(before, page, { cursor, unreadOnly }) : before;
+              return counted && next.unread !== page.unread
+                ? Object.freeze({ ...next, unread: page.unread })
+                : next;
+            }),
+            'account/notifications'
+          );
         }
-        return {
-          ...s,
-          notifications: Object.freeze({
-            items: Object.freeze(items),
-            cursor: page.cursor,
-            hasMore: page.hasMore,
-            total: page.total,
-            unread: page.unread !== null ? page.unread : before.unread,
-            unreadOnly,
-            loaded: true,
-          }),
-        };
-      }, 'account/notifications');
-    }
-    /** @type {NotificationPage} */
-    const out = { items: page.items.map((n) => clone(n)), hasMore: page.hasMore };
-    if (page.cursor !== null) out.cursor = page.cursor;
-    if (page.total !== null) out.total = page.total;
-    if (page.unread !== null) out.unread = page.unread;
-    return out;
+      }
+      /** @type {NotificationPage} */
+      const out = { items: page.items.map((n) => clone(n)), hasMore: page.hasMore };
+      if (page.cursor !== null) out.cursor = page.cursor;
+      if (page.total !== null) out.total = page.total;
+      if (page.unread !== null) out.unread = page.unread;
+      return out;
+    });
   }
 
   /**
@@ -1699,49 +2069,44 @@ export function createAccountModule(ctx) {
   async function markRead(ids, opts = {}) {
     alive();
     const all = ids === 'all';
-    /** @type {string[]} */
-    let list = [];
-    if (!all) {
-      const given = Array.isArray(ids) ? ids : [ids];
-      const parsed = given.map((v) => idOf(v));
-      if (given.length === 0 || parsed.some((v) => !v)) {
-        throw invalid("ids must be 'all', an id or a non-empty list of ids", [
-          issue('ids', given.length === 0 ? 'required' : 'type', { expected: 'string' }),
-        ]);
-      }
-      list = [...new Set(/** @type {string[]} */ (parsed))];
+    const given = all ? [] : Array.isArray(ids) ? ids : [ids];
+    const parsed = given.map((v) => idOf(v));
+    if (!all && (given.length === 0 || parsed.some((v) => !v))) {
+      throw invalid("ids must be 'all', an id or a non-empty list of ids", [
+        issue('ids', given.length === 0 ? 'required' : 'type', { expected: 'string' }),
+      ]);
     }
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.notifications.markRead'),
-      all ? { all: true } : { ids: list },
-      requestOpts(opts)
-    );
-    if (!isCurrent(gen)) return;
-    const data = isPlainObject(res.data) ? res.data : {};
-    const meta = isPlainObject(res.meta) ? res.meta : {};
-    const reported = [data.unread, meta.unread].find(
-      (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
-    );
-    commit((s) => {
-      const before = s.notifications;
-      const wanted = new Set(list);
-      let marked = 0;
-      const items = before.items.map((n) => {
-        if (n.read || (!all && !wanted.has(n.id))) return n;
-        marked += 1;
-        return /** @type {Readonly<Notification>} */ (deepFreeze({ ...n, read: true }));
-      });
-      let unread = before.unread;
-      if (reported !== undefined) unread = Math.floor(Number(reported));
-      else if (all) unread = 0;
-      else if (unread !== null) unread = Math.max(0, unread - marked);
-      if (marked === 0 && unread === before.unread) return s;
-      return {
-        ...s,
-        notifications: Object.freeze({ ...before, items: Object.freeze(items), unread }),
-      };
-    }, 'account/notifications/read');
+    const wanted = [...new Set(/** @type {string[]} */ (parsed))];
+    return ordered('notifications', async (call) => {
+      const res = await ctx.http.post(
+        ctx.endpoints.get('account.notifications.markRead'),
+        all ? { all: true } : { ids: wanted },
+        requestOpts(opts)
+      );
+      const data = isPlainObject(res.data) ? res.data : {};
+      const meta = isPlainObject(res.meta) ? res.meta : {};
+      const reported = /** @type {number|undefined} */ (
+        [data.unread, meta.unread].find(
+          (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
+        )
+      );
+      if (!isCurrent(call.gen)) return;
+      // An answer that says what the count is now (a reported number, or `'all'`) is only as
+      // new as its call: it does not replace a count that was read, or reported, by a later one.
+      const absolute = all || reported !== undefined;
+      const counted = !absolute || order.claim(call, 'unread');
+      // How many of them the cache held unread when the mark was stored: what a count that was
+      // read before the mark, and comes back after it, is too high by.
+      const held = slice().notifications.items.filter(
+        (n) => !n.read && (all || wanted.includes(n.id))
+      ).length;
+      storeWrite(
+        call,
+        (before) => withReadMarks(before, { all, ids: wanted, reported, counted, least: held }),
+        'account/notifications/read',
+        []
+      );
+    });
   }
 
   /**
@@ -1759,28 +2124,30 @@ export function createAccountModule(ctx) {
       unreadOnly: true,
       limit: 1,
     };
-    const gen = generation;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('account.notifications.unreadCount'),
-      requestOpts(opts, { query })
-    );
-    const page = asNotificationPage(res);
-    const count =
-      page.unread !== null
-        ? page.unread
-        : page.total !== null
-          ? page.total
-          : page.hasMore
-            ? null
-            : page.items.filter((n) => !n.read).length;
-    if (count === null) throw malformed('unread count');
-    if (isCurrent(gen)) {
-      commit((s) => {
-        if (s.notifications.unread === count) return s;
-        return { ...s, notifications: Object.freeze({ ...s.notifications, unread: count }) };
-      }, 'account/notifications/unread');
-    }
-    return count;
+    return ordered('notifications', async (call) => {
+      const res = await ctx.http.get(
+        ctx.endpoints.get('account.notifications.unreadCount'),
+        requestOpts(opts, { query })
+      );
+      const page = asNotificationPage(res);
+      const count =
+        page.unread !== null
+          ? page.unread
+          : page.total !== null
+            ? page.total
+            : page.hasMore
+              ? null
+              : page.items.filter((n) => !n.read).length;
+      if (count === null) throw malformed('unread count');
+      storeRead(
+        call,
+        (before) =>
+          before.unread === count ? before : Object.freeze({ ...before, unread: count }),
+        'account/notifications/unread',
+        'unread'
+      );
+      return count;
+    });
   }
 
   /**
@@ -1837,15 +2204,14 @@ export function createAccountModule(ctx) {
    */
   async function listSessions(opts = {}) {
     alive();
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('account.sessions.list'), requestOpts(opts));
-    const rows = /** @type {Readonly<AccountSession>[]} */ (
-      asRecordList(res.data, 'session', shapeSession)
-    );
-    if (isCurrent(gen)) {
-      commit((s) => ({ ...s, sessions: Object.freeze(rows.slice()) }), 'account/sessions');
-    }
-    return rows.map((r) => clone(r));
+    return ordered('sessions', async (call) => {
+      const res = await ctx.http.get(ctx.endpoints.get('account.sessions.list'), requestOpts(opts));
+      const rows = /** @type {Readonly<AccountSession>[]} */ (
+        asRecordList(res.data, 'session', shapeSession)
+      );
+      storeRead(call, () => Object.freeze(rows.slice()), 'account/sessions');
+      return rows.map((r) => clone(r));
+    });
   }
 
   /**
@@ -1858,16 +2224,13 @@ export function createAccountModule(ctx) {
   async function revokeSession(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const gen = generation;
-    await ctx.http.delete(
-      ctx.endpoints.get('account.sessions.revoke', { id: key }),
-      requestOpts(opts)
-    );
-    if (!isCurrent(gen)) return;
-    commit((s) => {
-      if (!s.sessions || !s.sessions.some((x) => x.id === key)) return s;
-      return { ...s, sessions: Object.freeze(s.sessions.filter((x) => x.id !== key)) };
-    }, 'account/sessions/revoke');
+    return ordered('sessions', async (call) => {
+      await ctx.http.delete(
+        ctx.endpoints.get('account.sessions.revoke', { id: key }),
+        requestOpts(opts)
+      );
+      storeWrite(call, (list) => without(list, key), 'account/sessions/revoke');
+    });
   }
 
   /**
@@ -1878,40 +2241,32 @@ export function createAccountModule(ctx) {
    */
   async function revokeOtherSessions(opts = {}) {
     alive();
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.sessions.revokeOthers'),
-      undefined,
-      requestOpts(opts)
-    );
-    if (!isCurrent(gen)) return;
-    const answered = rowsOf(res.data)
-      ? /** @type {Readonly<AccountSession>[]} */ (asRecordList(res.data, 'session', shapeSession))
-      : null;
-    commit((s) => {
-      if (answered) return { ...s, sessions: Object.freeze(answered) };
-      if (!s.sessions || s.sessions.every((x) => x.current)) return s;
-      return { ...s, sessions: Object.freeze(s.sessions.filter((x) => x.current)) };
-    }, 'account/sessions/revokeOthers');
+    return ordered('sessions', async (call) => {
+      const res = await ctx.http.post(
+        ctx.endpoints.get('account.sessions.revokeOthers'),
+        undefined,
+        requestOpts(opts)
+      );
+      const answered = rowsOf(res.data)
+        ? Object.freeze(
+            /** @type {Readonly<AccountSession>[]} */ (
+              asRecordList(res.data, 'session', shapeSession)
+            )
+          )
+        : null;
+      storeWrite(
+        call,
+        (/** @type {ReadonlyArray<AccountSession>|null} */ list) => {
+          if (answered) return answered;
+          if (!list || list.every((x) => x.current)) return list;
+          return Object.freeze(list.filter((x) => x.current));
+        },
+        'account/sessions/revokeOthers'
+      );
+    });
   }
 
   // ── MFA ──
-
-  /**
-   * @param {{ enabled: boolean, methods: string[] }} status
-   * @param {MfaState['pending']|undefined} pending  `undefined` keeps the pending enrolment
-   * @param {string} action
-   */
-  function storeMfa(status, pending, action) {
-    commit((s) => {
-      const next = deepFreeze({
-        enabled: status.enabled,
-        methods: status.methods.slice(),
-        pending: pending === undefined ? (s.mfa ? s.mfa.pending : null) : pending,
-      });
-      return deepEqual(s.mfa, next) ? s : { ...s, mfa: next };
-    }, action);
-  }
 
   /**
    * Whether MFA is on and with which methods. Effects: net `GET /v1/me/mfa` · state `account.mfa`.
@@ -1920,12 +2275,18 @@ export function createAccountModule(ctx) {
    */
   async function mfaStatus(opts = {}) {
     alive();
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('account.mfa.status'), requestOpts(opts));
-    const status = toMfaStatus(res.data);
-    if (!status) throw malformed('MFA status');
-    if (isCurrent(gen)) storeMfa(status, undefined, 'account/mfa');
-    return status;
+    return ordered('mfa', async (call) => {
+      const res = await ctx.http.get(ctx.endpoints.get('account.mfa.status'), requestOpts(opts));
+      const status = toMfaStatus(res.data);
+      if (!status) throw malformed('MFA status');
+      // The status says nothing about an enrolment under way: the pending one is kept.
+      storeRead(
+        call,
+        (/** @type {MfaState|null} */ known) => mfaState(status, known ? known.pending : null),
+        'account/mfa'
+      );
+      return status;
+    });
   }
 
   /**
@@ -1947,53 +2308,91 @@ export function createAccountModule(ctx) {
         issue('method', 'enum', { allowed: [...MFA_METHODS] }),
       ]);
     }
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.mfa.enable'),
-      { method },
-      requestOpts(opts)
-    );
-    const challenge = asChallenge(res.data);
-    if (isCurrent(gen)) {
-      const known = slice().mfa;
-      storeMfa(
-        { enabled: known ? known.enabled : false, methods: known ? [...known.methods] : [] },
-        { challengeId: challenge.challengeId, method: /** @type {MfaMethod} */ (method) },
-        'account/mfa/enable'
+    return ordered('mfa', async (call) => {
+      const res = await ctx.http.post(
+        ctx.endpoints.get('account.mfa.enable'),
+        { method },
+        requestOpts(opts)
       );
-    }
-    return /** @type {{ secret?: string, qr?: string, challengeId: string }} */ (challenge);
+      const challenge = asChallenge(res.data);
+      const pending = {
+        challengeId: challenge.challengeId,
+        method: /** @type {MfaMethod} */ (method),
+      };
+      storeWrite(
+        call,
+        (/** @type {MfaState|null} */ known) =>
+          mfaState(
+            { enabled: known ? known.enabled : false, methods: known ? [...known.methods] : [] },
+            pending
+          ),
+        'account/mfa/enable',
+        []
+      );
+      return /** @type {{ secret?: string, qr?: string, challengeId: string }} */ (challenge);
+    });
   }
 
   /**
    * Finish the enrolment with a code of the new method; answers the recovery codes (shown once,
-   * never stored). Effects: net `POST /v1/me/mfa/confirm` · state `account.mfa`.
+   * never stored). When the backend no longer knows the challenge (unknown, spent or timed out)
+   * the enrolment stops being pending: `mfa.enable` starts a new one. Effects: net
+   * `POST /v1/me/mfa/confirm` · state `account.mfa`.
    * @param {{ challengeId: string, code: string }} input
    * @param {RequestOpts} [opts]
    * @returns {Promise<{ recoveryCodes: string[] }>}
    * @throws {ValidationError} before any request, when `challengeId` or `code` is missing / malformed
+   * @throws {ApiError} `INVALID_RESPONSE` when the backend confirmed without recovery codes (MFA
+   *   is on all the same, and `account.mfa` says so)
    */
   async function confirmMfa(input, opts = {}) {
     alive();
     const { challengeId, code } = challengeInput(input);
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.mfa.confirm'),
-      { challengeId, code },
-      requestOpts(opts)
-    );
-    const recoveryCodes = asRecoveryCodes(res.data);
-    if (isCurrent(gen)) {
-      const known = slice().mfa;
-      const answered = toMfaStatus(res.data);
-      const methods = known ? [...known.methods] : [];
-      const pending = known ? known.pending : null;
-      if (pending && pending.challengeId === challengeId && !methods.includes(pending.method)) {
-        methods.push(pending.method);
+    return ordered('mfa', async (call) => {
+      let res;
+      try {
+        res = await ctx.http.post(
+          ctx.endpoints.get('account.mfa.confirm'),
+          { challengeId, code },
+          sealed(requestOpts(opts))
+        );
+      } catch (e) {
+        // A dead challenge can never be confirmed: do not leave its enrolment pending for good.
+        // (A wrong code is another matter: the challenge lives on.)
+        const dead =
+          e instanceof NotFoundError || (e instanceof AuthError && e.reason === 'otp_expired');
+        if (dead) {
+          storeWrite(
+            call,
+            (/** @type {MfaState|null} */ known) =>
+              known && known.pending && known.pending.challengeId === challengeId
+                ? mfaState(known, null)
+                : known,
+            'account/mfa/confirm',
+            []
+          );
+        }
+        throw e;
       }
-      storeMfa(answered || { enabled: true, methods }, null, 'account/mfa/confirm');
-    }
-    return { recoveryCodes };
+      // The backend confirmed: MFA is on from here, whatever else the answer carries. The state
+      // is stored first, so that an answer without recovery codes does not leave the enrolment
+      // "pending" for good.
+      const answered = toMfaStatus(res.data);
+      const pending = isCurrent(call.gen) ? (slice().mfa || { pending: null }).pending : null;
+      const enrolled = pending && pending.challengeId === challengeId ? pending.method : undefined;
+      storeWrite(
+        call,
+        (/** @type {MfaState|null} */ known) => {
+          if (answered) return mfaState(answered, null);
+          const methods = known ? [...known.methods] : [];
+          if (enrolled && !methods.includes(enrolled)) methods.push(enrolled);
+          return mfaState({ enabled: true, methods }, null);
+        },
+        'account/mfa/confirm',
+        []
+      );
+      return { recoveryCodes: asRecoveryCodes(res.data) };
+    });
   }
 
   /**
@@ -2011,15 +2410,17 @@ export function createAccountModule(ctx) {
     const code = codeOf(i.code);
     if (blank) throw invalid('code is required', [issue('code', 'required')]);
     if (!code) throw invalid('code is malformed', [issue('code', 'format')]);
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.mfa.disable'),
-      { code },
-      requestOpts(opts)
-    );
-    const status = toMfaStatus(res.data) || { enabled: false, methods: [] };
-    if (isCurrent(gen)) storeMfa(status, null, 'account/mfa/disable');
-    return status;
+    return ordered('mfa', async (call) => {
+      const res = await ctx.http.post(
+        ctx.endpoints.get('account.mfa.disable'),
+        { code },
+        sealed(requestOpts(opts))
+      );
+      const status = toMfaStatus(res.data) || { enabled: false, methods: [] };
+      const off = mfaState(status, null);
+      storeWrite(call, () => off, 'account/mfa/disable', []);
+      return status;
+    });
   }
 
   /**
@@ -2049,20 +2450,6 @@ export function createAccountModule(ctx) {
   // ── providers ──
 
   /**
-   * Store the linked providers on the cached user (nothing to do while the user is unknown).
-   * @param {string[]} providers @param {number} gen @param {string} action
-   */
-  function storeProviders(providers, gen, action) {
-    if (!isCurrent(gen)) return;
-    const known = slice().user;
-    if (!known || deepEqual(known.providers, providers)) return;
-    storeUser(
-      /** @type {Readonly<User>} */ (deepFreeze({ ...known, providers: providers.slice() })),
-      action
-    );
-  }
-
-  /**
    * @param {unknown} provider
    * @returns {string}
    * @throws {ValidationError}
@@ -2084,12 +2471,45 @@ export function createAccountModule(ctx) {
    */
   async function listProviders(opts = {}) {
     alive();
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('account.providers.list'), requestOpts(opts));
-    const providers = toProviders(res.data);
-    if (!providers) throw malformed('provider list');
-    storeProviders(providers, gen, 'account/providers');
-    return providers.slice();
+    return ordered('user', async (call) => {
+      const res = await ctx.http.get(
+        ctx.endpoints.get('account.providers.list'),
+        requestOpts(opts)
+      );
+      const providers = toProviders(res.data);
+      if (!providers) throw malformed('provider list');
+      // Nothing to store while the user is unknown.
+      storeRead(
+        call,
+        (/** @type {Readonly<User>|null} */ user) => withProviders(user, providers),
+        'account/providers',
+        'providers'
+      );
+      return providers.slice();
+    });
+  }
+
+  /**
+   * Store the outcome of a link / unlink on the cached user and answer the providers linked now:
+   * the ones the backend answered (a user or a list), else the cached ones with `change` applied.
+   * @param {Call} call @param {unknown} data  the answer
+   * @param {(cached: readonly string[]) => string[]} change
+   * @param {string} action
+   * @returns {string[]}
+   */
+  function storeProviderChange(call, data, change, action) {
+    const user = toUser(data);
+    const answered = user ? user.providers : toProviders(data);
+    /** @param {Readonly<User>|null} known */
+    const after = (known) => (answered ? answered.slice() : change(known ? known.providers : []));
+    const known = isCurrent(call.gen) ? slice().user : null;
+    storeWrite(
+      call,
+      (/** @type {Readonly<User>|null} */ cached) => withProviders(cached, after(cached)),
+      action,
+      ['', 'providers']
+    );
+    return after(known);
   }
 
   /**
@@ -2121,21 +2541,19 @@ export function createAccountModule(ctx) {
     if (idToken) body.idToken = idToken;
     if (redirectUri) body.redirectUri = redirectUri;
     if (str(i.nonce)) body.nonce = /** @type {string} */ (str(i.nonce));
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('account.providers.link', { p: name }),
-      body,
-      requestOpts(opts)
-    );
-    const user = toUser(res.data);
-    let providers = user ? user.providers.slice() : toProviders(res.data);
-    if (!providers) {
-      const known = slice().user;
-      providers = known ? [...known.providers] : [];
-      if (!providers.includes(name)) providers.push(name);
-    }
-    storeProviders(providers, gen, 'account/providers/link');
-    return providers.slice();
+    return ordered('user', async (call) => {
+      const res = await ctx.http.post(
+        ctx.endpoints.get('account.providers.link', { p: name }),
+        body,
+        sealed(requestOpts(opts))
+      );
+      return storeProviderChange(
+        call,
+        res.data,
+        (cached) => (cached.includes(name) ? cached.slice() : [...cached, name]),
+        'account/providers/link'
+      );
+    });
   }
 
   /**
@@ -2149,19 +2567,18 @@ export function createAccountModule(ctx) {
   async function unlinkProvider(provider, opts = {}) {
     alive();
     const name = providerName(provider);
-    const gen = generation;
-    const res = await ctx.http.delete(
-      ctx.endpoints.get('account.providers.unlink', { p: name }),
-      requestOpts(opts)
-    );
-    const user = toUser(res.data);
-    let providers = user ? user.providers.slice() : toProviders(res.data);
-    if (!providers) {
-      const known = slice().user;
-      providers = (known ? [...known.providers] : []).filter((p) => p !== name);
-    }
-    storeProviders(providers, gen, 'account/providers/unlink');
-    return providers.slice();
+    return ordered('user', async (call) => {
+      const res = await ctx.http.delete(
+        ctx.endpoints.get('account.providers.unlink', { p: name }),
+        requestOpts(opts)
+      );
+      return storeProviderChange(
+        call,
+        res.data,
+        (cached) => cached.filter((p) => p !== name),
+        'account/providers/unlink'
+      );
+    });
   }
 
   // ── consents ──
@@ -2174,20 +2591,30 @@ export function createAccountModule(ctx) {
    */
   async function getConsents(opts = {}) {
     alive();
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('account.consents.get'), requestOpts(opts));
-    const consents = asConsents(res.data);
-    if (isCurrent(gen)) {
-      commit((s) => ({ ...s, consents: Object.freeze(consents.slice()) }), 'account/consents');
+    return ordered('consents', async (call) => {
+      const res = await ctx.http.get(ctx.endpoints.get('account.consents.get'), requestOpts(opts));
+      const consents = asConsents(res.data);
+      storeRead(call, () => Object.freeze(consents.slice()), 'account/consents');
+      return consents.map((c) => clone(c));
+    });
+  }
+
+  /** Hand an analytics decision to telemetry (which must never break the call). @param {boolean} granted */
+  function telemetryConsent(granted) {
+    try {
+      ctx.telemetry.setConsent(granted);
+    } catch (e) {
+      ctx.logger.warn('account: telemetry consent not applied', { error: e });
     }
-    return consents.map((c) => clone(c));
   }
 
   /**
    * Record consent decisions: `marketing` / `analytics` / `personalization` on or off, `terms` the
-   * accepted policy version. A decision on `analytics` is handed to `telemetry.setConsent` (so
-   * `analytics: false` stops telemetry at once). Effects: net `PUT /v1/me/consents` · state
-   * `account.consents` · telemetry consent.
+   * accepted policy version. A decision on `analytics` is handed to `telemetry.setConsent`:
+   * `analytics: false` stops telemetry at once — before the request, and for good even when the
+   * backend fails to record it (withdrawn is withdrawn) — while `analytics: true` turns it on once
+   * the backend recorded the grant, unless a later decision was made meanwhile. Effects: net
+   * `PUT /v1/me/consents` · state `account.consents` · telemetry consent.
    * @param {{ marketing?: boolean, analytics?: boolean, personalization?: boolean, terms?: string }} input
    * @param {RequestOpts} [opts]
    * @returns {Promise<Consent[]>}
@@ -2215,26 +2642,40 @@ export function createAccountModule(ctx) {
     if (Object.keys(body).length === 0) {
       throw invalid('input has nothing to record', [issue('input', 'required')]);
     }
-    const gen = generation;
-    const res = await ctx.http.put(
-      ctx.endpoints.get('account.consents.set'),
-      body,
-      requestOpts(opts)
-    );
-    const consents = asConsents(res.data);
-    // A decision that arrives after the user changed belongs to nobody on this client any more.
-    if (isCurrent(gen)) {
-      if (typeof body.analytics === 'boolean') {
-        const recorded = consents.find((c) => c.type === 'analytics');
-        try {
-          ctx.telemetry.setConsent(recorded ? recorded.granted : body.analytics);
-        } catch (e) {
-          ctx.logger.warn('account: telemetry consent not applied', { error: e });
-        }
+    return ordered('consents', async (call) => {
+      if (body.analytics === false) {
+        order.claim(call, 'set.analytics');
+        telemetryConsent(false);
       }
-      commit((s) => ({ ...s, consents: Object.freeze(consents.slice()) }), 'account/consents');
-    }
-    return consents.map((c) => clone(c));
+      const res = await ctx.http.put(
+        ctx.endpoints.get('account.consents.set'),
+        body,
+        requestOpts(opts)
+      );
+      const consents = asConsents(res.data);
+      if (!isCurrent(call.gen)) return consents.map((c) => clone(c));
+      // The decision made last stays: the answer of an older call that comes back after the one
+      // of a newer call does not flip the records the newer one decided back.
+      const decided = Object.keys(body).filter((type) => order.claim(call, `set.${type}`));
+      storeWrite(
+        call,
+        (/** @type {ReadonlyArray<Consent>|null} */ known) =>
+          Object.freeze(
+            consents.map((c) => {
+              const kept = order.superseded(call, `set.${c.type}`) && known;
+              return (kept && kept.find((k) => k.type === c.type)) || c;
+            })
+          ),
+        'account/consents'
+      );
+      // A grant that arrives after the user changed belongs to nobody on this client any more,
+      // and one that arrives after a later decision on analytics does not undo that decision.
+      if (body.analytics === true && decided.includes('analytics')) {
+        const recorded = consents.find((c) => c.type === 'analytics');
+        telemetryConsent(recorded ? recorded.granted : true);
+      }
+      return consents.map((c) => clone(c));
+    });
   }
 
   // ── data portability / deletion ──
@@ -2271,7 +2712,7 @@ export function createAccountModule(ctx) {
     const id = requireId(requestId, 'requestId');
     const res = await ctx.http.get(
       ctx.endpoints.get('account.exportStatus', { id }),
-      requestOpts(opts, { cache: false })
+      requestOpts(opts)
     );
     const data = isPlainObject(res.data) ? res.data : {};
     const status = str(data.status);
@@ -2284,8 +2725,9 @@ export function createAccountModule(ctx) {
 
   /**
    * Delete the account, confirmed by the password or a verified one‑time challenge, then sign out
-   * locally (`auth.logout()`: session, guest identity and the per‑user slices are reset). Effects:
-   * net `POST /v1/me/delete`, then those of `auth.logout()` · emit `auth:logout`.
+   * locally (`auth.logout()`: session, guest identity and the per‑user slices are reset; skipped
+   * when the session that asked is no longer the one signed in). Effects: net `POST /v1/me/delete`,
+   * then those of `auth.logout()` · emit `auth:logout`.
    * @param {{ password?: string, otpChallenge?: string|{ challengeId: string, code?: string }, reason?: string }} [input]
    * @param {RequestOpts} [opts]
    * @returns {Promise<void>}
@@ -2323,9 +2765,11 @@ export function createAccountModule(ctx) {
       } else if (i.reason.trim() !== '') body.reason = i.reason.trim();
     }
     if (issues.length > 0) throw invalid('The account deletion input is invalid', issues);
-    await ctx.http.post(ctx.endpoints.get('account.delete'), body, requestOpts(opts));
-    // The account is gone: end the local session whatever the caller's `opts` were for.
-    await ctx.auth.logout();
+    const who = sessionKey();
+    await ctx.http.post(ctx.endpoints.get('account.delete'), body, sealed(requestOpts(opts)));
+    // The account is gone: end the local session whatever the caller's `opts` were for — unless
+    // it ended meanwhile, or somebody else signed in (whose session is not this call's to end).
+    if (sessionKey() === who) await ctx.auth.logout();
   }
 
   // ── lifecycle ──
