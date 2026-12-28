@@ -351,7 +351,7 @@ function watchKey(params) {
   const pax = isObject(params.passengers) ? params.passengers : {};
   return JSON.stringify([
     'search',
-    params.slices.map((s) => [code(s.origin), code(s.destination), s.date]),
+    params.slices.map((s) => (isObject(s) ? [code(s.origin), code(s.destination), s.date] : null)),
     COUNT_KEYS.map((key) => (key === 'adults' ? (pax[key] ?? 1) : pax[key] || 0)),
     params.cabin || 'economy',
   ]);
@@ -379,6 +379,7 @@ function defaultQuote(params) {
   const legs = Array.isArray(params.slices) ? params.slices : [params];
   let total = 0;
   for (const leg of legs) {
+    if (!isObject(leg)) continue;
     const pair = `${code(leg.origin)}${code(leg.destination)}`;
     let sum = 0;
     for (const letter of pair) sum += letter.charCodeAt(0);
@@ -689,13 +690,19 @@ export function createHandlers(options = {}) {
   function dropPrices() {
     for (const alert of bag(ALERTS).values()) {
       if (alert.active === false || !isObject(alert.lastPrice)) continue;
-      const price = multiply(alert.lastPrice, PRICE_DROP);
-      alert.lastPrice = price;
-      if (!isObject(alert.lowestPrice) || compare(price, alert.lowestPrice) < 0) {
-        alert.lowestPrice = copy(price);
+      try {
+        const price = multiply(alert.lastPrice, PRICE_DROP);
+        const lowest =
+          isObject(alert.lowestPrice) && compare(alert.lowestPrice, price) <= 0
+            ? alert.lowestPrice
+            : copy(price);
+        alert.lastPrice = price;
+        alert.lowestPrice = lowest;
+        alert.updatedAt = iso(now());
+        recordPrice(alert.id, price);
+      } catch {
+        // a seeded price the money helpers refuse (or two currencies) stays as it is
       }
-      alert.updatedAt = iso(now());
-      recordPrice(alert.id, price);
     }
   }
 
