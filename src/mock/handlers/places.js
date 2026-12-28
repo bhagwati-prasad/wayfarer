@@ -8,11 +8,14 @@
  * popular places per market, geo‑IP / coordinate lookup, batch lookup by code (50 at most), single
  * lookup, popular routes, airlines (+ logo image), alliances, aircraft, countries, currencies and
  * cross‑computed FX rates. The catalogues are the state: they live in the `places.catalog`,
- * `places.airlines`, `places.alliances`, `places.aircraft`, `places.countries` and
- * `places.currencies` collections of the mock db (`options.db`, else a private one), seeded from
- * the fixtures without overwriting what is there, and read on every request — so another handlers
- * file sharing the db can resolve a code, and a test can add or remove a record at run time. URLs
- * are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer `{ data, meta? }`
+ * `places.airlines`, `places.alliances`, `places.aircraft`, `places.countries`,
+ * `places.currencies`, `places.popular` (`default` / market → codes), `places.routes`
+ * (`ORIGIN-DESTINATION` → route) and `places.fx` (currency → units per one fixture base)
+ * collections of the mock db (`options.db`, else a private one), seeded once per db from the
+ * fixtures without overwriting what is there (again after `db.reset()`), and looked up on every
+ * request — so another handlers file sharing the db can resolve a code, and a test can add or
+ * remove a record at run time. Request ids come from the id sequence of the db. URLs are
+ * `baseUrl` + the path of `createEndpoints().get(key)`; successes answer `{ data, meta? }`
  * envelopes with the shapes of `src/types.js` (and a `Cache-Control` header), failures RFC 9457
  * `application/problem+json` documents `{ type, title, status, detail, code, requestId }`.
  * Error scenarios: an unknown place / airline / aircraft code answers `404 NOT_FOUND`; a missing or
@@ -22,7 +25,8 @@
  * (500), `unavailable` (503 + `Retry-After`), `rate-limited` (429 + `Retry-After`) or `empty` (an
  * empty list / `null`); the header `X-Mock-Geo: <IATA>|none` (or `options.geo`) decides what the
  * geo‑IP route finds. Dev / test only: no module‑level mutable state (everything lives in the db
- * of one `createHandlers()` call), never imported by `src/index.js`.
+ * of one `createHandlers()` call), no route outside the `places.*` endpoint keys, never imported
+ * by `src/index.js`.
  */
 
 import { http, HttpResponse, delay } from 'msw';
@@ -55,7 +59,8 @@ import routesFixture from '../fixtures/places/popular-routes.json';
  *   route here is public reference data, so it changes nothing.
  * @property {import('../db.js').MockDb} [db]  Shared backend state (default: a private db).
  * @property {Place[]} [places]  Catalogue seeded instead of the fixture (flat: airports carry
- *   `cityCode`, cities / metros are entries of their own, without `airports`).
+ *   `cityCode`, cities / metros are entries of their own, without `airports`). Like every seed it
+ *   applies once per db: a db another handler set seeded already keeps its catalogue.
  * @property {string|null} [geo]  Code the geo‑IP route finds for a request without coordinates
  *   (default `'DEL'`); `null` = the caller cannot be located (`data: null`).
  * @property {Record<string, PlacesMockScenario>} [scenarios]  Endpoint key (`'places.search'`) or
@@ -79,6 +84,17 @@ const PLACE_TYPES = Object.freeze(['airport', 'city', 'metro']);
 const SCENARIOS = Object.freeze(['server-error', 'unavailable', 'rate-limited', 'empty']);
 const LOGO_KEY = 'places.airlines.logoUrl';
 const LOGO_PATH = '/v1/airlines/{code}/logo';
+/** Collections of the mock db this file owns. */
+const CATALOG = 'places.catalog';
+const AIRLINES = 'places.airlines';
+const ALLIANCES = 'places.alliances';
+const AIRCRAFT = 'places.aircraft';
+const COUNTRIES = 'places.countries';
+const CURRENCIES = 'places.currencies';
+const POPULAR = 'places.popular';
+const ROUTES = 'places.routes';
+const FX = 'places.fx';
+const META = 'places.meta';
 const CACHE_DAY = 'public, max-age=86400';
 const CACHE_HOUR = 'public, max-age=3600';
 const CACHE_NONE = 'private, no-store';
@@ -232,36 +248,73 @@ export function createHandlers(options = {}) {
   const scenarios = isObject(o.scenarios) ? { ...o.scenarios } : {};
   const retryAfterSec =
     typeof o.retryAfterSec === 'number' && o.retryAfterSec >= 0 ? o.retryAfterSec : 1;
-  let requestSeq = 0;
 
   // ── state: the catalogues, in the shared db ──
 
   /**
-   * Seed a collection from `records` (keyed by upper‑cased `code`) without replacing what another
-   * handlers file or a test already put there.
+   * Add `entries` to a collection without replacing what another handlers file or a test already
+   * put there.
    * @param {string} name
-   * @param {Array<Record<string, any>>} records
-   * @param {(code: string) => string} [keyOf]
+   * @param {Array<[string, unknown]>} entries
    */
-  function seed(name, records, keyOf = (code) => code.toUpperCase()) {
-    const collection = db.collection(name);
-    for (const record of records) {
-      const code = isObject(record) ? str(record.code) : undefined;
-      if (code && !collection.has(keyOf(code))) collection.set(keyOf(code), copy(record));
-    }
-    return collection;
+  function seed(name, entries) {
+    const target = db.collection(name);
+    for (const [key, value] of entries) if (!target.has(key)) target.set(key, copy(value));
   }
 
-  const catalog = seed('places.catalog', Array.isArray(o.places) ? o.places : placesFixture);
-  const airlines = seed('places.airlines', airlinesFixture);
-  const alliances = seed('places.alliances', alliancesFixture, (code) => code.toLowerCase());
-  const aircraft = seed('places.aircraft', aircraftFixture);
-  const countries = seed('places.countries', countriesFixture);
-  const currencies = seed('places.currencies', currenciesFixture);
+  /**
+   * Records keyed by their `code`.
+   * @param {unknown} records
+   * @param {(code: string) => string} [keyOf]
+   * @returns {Array<[string, unknown]>}
+   */
+  function byCode(records, keyOf = (code) => code.toUpperCase()) {
+    /** @type {Array<[string, unknown]>} */
+    const out = [];
+    for (const record of Array.isArray(records) ? records : []) {
+      const code = isObject(record) ? str(record.code) : undefined;
+      if (code) out.push([keyOf(code), record]);
+    }
+    return out;
+  }
+
+  /**
+   * A collection of this file, seeded from the fixtures once per db — and again after
+   * `db.reset()`, which drops the marker along with the data. Looked up on every use, never held.
+   * @param {string} name
+   * @returns {Map<string, any>}
+   */
+  function collection(name) {
+    const meta = db.collection(META);
+    if (meta.get('seeded') !== true) {
+      meta.set('seeded', true);
+      seed(CATALOG, byCode(Array.isArray(o.places) ? o.places : placesFixture));
+      seed(AIRLINES, byCode(airlinesFixture));
+      seed(
+        ALLIANCES,
+        byCode(alliancesFixture, (code) => code.toLowerCase())
+      );
+      seed(AIRCRAFT, byCode(aircraftFixture));
+      seed(COUNTRIES, byCode(countriesFixture));
+      seed(CURRENCIES, byCode(currenciesFixture));
+      seed(POPULAR, [
+        ['default', popularFixture.default],
+        ...Object.entries(popularFixture.markets),
+      ]);
+      seed(
+        ROUTES,
+        routesFixture.map((r) => [`${r.origin}-${r.destination}`, r])
+      );
+      seed(FX, Object.entries(fxFixture.rates));
+    }
+    return db.collection(name);
+  }
+
+  collection(CATALOG); // seed now, so the records are there before the first request
 
   /** @returns {Place[]} every catalogue entry, in insertion order */
   function allPlaces() {
-    return Array.from(catalog.values());
+    return Array.from(collection(CATALOG).values());
   }
 
   /** @param {Place} place @returns {boolean} a city / metro entry (a group of airports) */
@@ -297,7 +350,7 @@ export function createHandlers(options = {}) {
   /** @param {unknown} code @returns {Place|undefined} */
   function placeByCode(code) {
     const key = str(code);
-    return key ? catalog.get(key.toUpperCase()) : undefined;
+    return key ? collection(CATALOG).get(key.toUpperCase()) : undefined;
   }
 
   // ── responses ──
@@ -312,8 +365,7 @@ export function createHandlers(options = {}) {
    * @param {Record<string, string>} [headers]
    */
   function problem(request, status, code, detail, extensions = {}, headers = {}) {
-    requestSeq += 1;
-    const requestId = request.headers.get('x-request-id') || `req_mock_${requestSeq}`;
+    const requestId = request.headers.get('x-request-id') || db.nextId('req_mock');
     return HttpResponse.json(
       {
         type: `${DEFAULT_BASE_URL}/problems/${code.toLowerCase().replace(/_/g, '-')}`,
@@ -556,7 +608,10 @@ export function createHandlers(options = {}) {
     if (code) {
       origin = placeByCode(code);
       if (!origin) throw notFound('place', code.toUpperCase());
-      from = { lat: Number(origin.lat), lng: Number(origin.lng) };
+      if (typeof origin.lat !== 'number' || typeof origin.lng !== 'number') {
+        throw invalid('code', 'must name a place with coordinates');
+      }
+      from = { lat: origin.lat, lng: origin.lng };
     }
     if (!from) throw invalid('code', 'or lat and lng is required');
     let radiusKm = DEFAULT_RADIUS_KM;
@@ -587,14 +642,16 @@ export function createHandlers(options = {}) {
     const market = (str(query.get('market')) || str(request.headers.get('x-market')) || '')
       .slice(0, 2)
       .toUpperCase();
-    const listed = popularFixture.markets[market] || popularFixture.default;
+    const lists = collection(POPULAR);
+    const known = market !== '' && Array.isArray(lists.get(market));
+    const listed = known ? lists.get(market) : lists.get('default');
     const exclude = new Set(from ? [from.code, from.cityCode].filter(Boolean) : []);
-    const data = listed
+    const data = (Array.isArray(listed) ? listed : [])
       .map((code) => placeByCode(code))
       .filter((p) => p && !exclude.has(p.code))
       .slice(0, limit)
       .map((p) => view(/** @type {Place} */ (p)));
-    return ok(data, { meta: { market: popularFixture.markets[market] ? market : null } });
+    return ok(data, { meta: { market: known ? market : null } });
   });
 
   /** `GET /v1/places/geoip[?lat=&lng=]` (header `X-Mock-Geo: <IATA>|none`) */
@@ -626,7 +683,7 @@ export function createHandlers(options = {}) {
     if (malformed) throw invalid('codes', 'must be three-letter IATA codes');
     const found = codes.map((c) => placeByCode(c)).filter(Boolean);
     const data = found.map((p) => view(/** @type {Place} */ (p)));
-    const missing = codes.filter((c) => !catalog.has(c));
+    const missing = codes.filter((c) => !placeByCode(c));
     return ok(data, { meta: { missing } });
   });
 
@@ -649,8 +706,8 @@ export function createHandlers(options = {}) {
     const from = fromCode ? placeByCode(fromCode) : undefined;
     if (fromCode && !from) throw notFound('place', fromCode.toUpperCase());
     const origins = new Set(from ? [from.code, from.cityCode].filter(Boolean) : []);
-    const data = routesFixture
-      .filter((r) => origins.size === 0 || origins.has(r.origin))
+    const data = Array.from(collection(ROUTES).values())
+      .filter((r) => isObject(r) && (origins.size === 0 || origins.has(r.origin)))
       .map((r) => ({
         origin: placeByCode(r.origin),
         destination: placeByCode(r.destination),
@@ -668,7 +725,7 @@ export function createHandlers(options = {}) {
 
   /** `GET /v1/airlines` */
   const airlineList = handle('places.airlines.list', () =>
-    ok(Array.from(airlines.values()).map(copy))
+    ok(Array.from(collection(AIRLINES).values()).map(copy))
   );
 
   /** `GET /v1/airlines/{code}` */
@@ -676,7 +733,7 @@ export function createHandlers(options = {}) {
     'places.airlines.get',
     ({ params }) => {
       const code = String(params.code || '').toUpperCase();
-      const airline = airlines.get(code);
+      const airline = collection(AIRLINES).get(code);
       if (!airline) throw notFound('airline', code);
       return ok(copy(airline));
     },
@@ -689,7 +746,7 @@ export function createHandlers(options = {}) {
   ) => {
     if (delayMs > 0) await delay(delayMs);
     const code = String(info.params.code || '').toUpperCase();
-    if (!airlines.has(code)) {
+    if (!collection(AIRLINES).has(code)) {
       return problem(info.request, 404, 'NOT_FOUND', `Unknown airline ${code}`);
     }
     const size = Number(new URL(info.request.url).searchParams.get('size')) || 64;
@@ -701,7 +758,7 @@ export function createHandlers(options = {}) {
 
   /** `GET /v1/alliances` */
   const allianceList = handle('places.alliances', () =>
-    ok(Array.from(alliances.values()).map(copy))
+    ok(Array.from(collection(ALLIANCES).values()).map(copy))
   );
 
   /** `GET /v1/aircraft/{code}` */
@@ -709,7 +766,7 @@ export function createHandlers(options = {}) {
     'places.aircraft.get',
     ({ params }) => {
       const code = String(params.code || '').toUpperCase();
-      const type = aircraft.get(code);
+      const type = collection(AIRCRAFT).get(code);
       if (!type) throw notFound('aircraft', code);
       return ok(copy(type));
     },
@@ -718,12 +775,12 @@ export function createHandlers(options = {}) {
 
   /** `GET /v1/countries` */
   const countryList = handle('places.countries', () =>
-    ok(Array.from(countries.values()).map(copy))
+    ok(Array.from(collection(COUNTRIES).values()).map(copy))
   );
 
   /** `GET /v1/currencies` */
   const currencyList = handle('places.currencies', () =>
-    ok(Array.from(currencies.values()).map(copy))
+    ok(Array.from(collection(CURRENCIES).values()).map(copy))
   );
 
   /** `GET /v1/fx?base=` (base also from `X-Currency`; default the fixture's base) */
@@ -735,11 +792,15 @@ export function createHandlers(options = {}) {
         str(request.headers.get('x-currency')) ||
         fxFixture.base
       ).toUpperCase();
-      const perBase = fxFixture.rates[base];
-      if (typeof perBase !== 'number') throw invalid('base', 'must be a supported currency code');
+      const table = collection(FX);
+      const perBase = table.get(base);
+      if (typeof perBase !== 'number' || !(perBase > 0)) {
+        throw invalid('base', 'must be a supported currency code');
+      }
       /** @type {Record<string, number>} */
       const rates = {};
-      for (const [code, rate] of Object.entries(fxFixture.rates)) {
+      for (const [code, rate] of table.entries()) {
+        if (typeof rate !== 'number' || !(rate > 0)) continue;
         rates[code] = code === base ? 1 : Number((rate / perBase).toPrecision(8));
       }
       return ok({ base, rates, asOf: iso(now()) }, { cache: CACHE_HOUR });

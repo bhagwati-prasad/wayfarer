@@ -1,7 +1,8 @@
 // Tests for src/mock/handlers/places.js: every route of the in-memory reference-data backend
 // answers with the shapes of src/types.js ({ data, meta? } envelopes on success, RFC 9457 problem
 // documents on failure), the fixtures match those shapes, the autocomplete matches as documented,
-// the catalogues are shared through options.db and the error scenarios are selectable.
+// the catalogues are shared through options.db (looked up on every request, seeded again after
+// db.reset()) and the error scenarios are selectable.
 // Requests go through the MSW server of test/setup.js with plain fetch (no SDK code in between).
 import { describe, it, expect, beforeEach } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -457,6 +458,22 @@ describe('GET /v1/places/nearby', () => {
     expectProblem(await call('/v1/places/nearby?code=DEL&radiusKm=0'), 422, 'VALIDATION_FAILED');
     expectProblem(await call('/v1/places/nearby?code=DEL&limit=x'), 422, 'VALIDATION_FAILED');
   });
+
+  it('answers 422 for an origin that has no coordinates instead of an empty list', async () => {
+    const db = createMockDb();
+    server.use(...createHandlers({ db }));
+    const bare = { ...db.collection('places.catalog').get('LON') };
+    delete bare.lat;
+    delete bare.lng;
+    db.collection('places.catalog').set('LON', bare);
+    const res = await call('/v1/places/nearby?code=LON');
+    expectProblem(res, 422, 'VALIDATION_FAILED');
+    expect(res.body.fieldErrors).toEqual({ code: ['must name a place with coordinates'] });
+    // a group with coordinates still works
+    expect(codes((await call('/v1/places/nearby?code=PAR&radiusKm=60')).body.data)).toEqual(
+      expect.arrayContaining(['CDG', 'ORY'])
+    );
+  });
 });
 
 describe('GET /v1/places/popular', () => {
@@ -701,11 +718,20 @@ describe('state (options.db)', () => {
       'aircraft',
       'countries',
       'currencies',
+      'popular',
+      'routes',
+      'fx',
     ]) {
       expect(db.has(`places.${name}`)).toBe(true);
       expect(db.collection(`places.${name}`).size).toBeGreaterThan(0);
     }
     expect(db.collection('places.catalog').size).toBe(fixture('places.json').length);
+    expect(db.collection('places.routes').size).toBe(fixture('popular-routes.json').length);
+    expect([...db.collection('places.popular').keys()]).toEqual([
+      'default',
+      ...Object.keys(fixture('popular.json').markets),
+    ]);
+    expect(Object.fromEntries(db.collection('places.fx'))).toEqual(fixture('fx.json').rates);
 
     expectProblem(await call('/v1/places/XXA'), 404, 'NOT_FOUND');
     db.collection('places.catalog').set('XXA', XXA);
@@ -720,6 +746,93 @@ describe('state (options.db)', () => {
     expect((await call('/v1/airlines/ZZ')).body.data.name).toBe('Zed Air');
     db.collection('places.aircraft').delete('320');
     expectProblem(await call('/v1/aircraft/320'), 404, 'NOT_FOUND');
+  });
+
+  it('serves the popular lists, routes and FX rates from their collections', async () => {
+    const db = createMockDb();
+    server.use(...createHandlers({ db }));
+    db.collection('places.popular').set('FR', ['PAR', 'ZZZ', 'LON']);
+    const france = await call('/v1/places/popular?market=fr');
+    expect(codes(france.body.data)).toEqual(['PAR', 'LON']);
+    expect(france.body.meta).toEqual({ market: 'FR' });
+    db.collection('places.popular').set('default', ['SYD']);
+    expect(codes((await call('/v1/places/popular?market=ZZ')).body.data)).toEqual(['SYD']);
+    db.collection('places.popular').delete('default');
+    expect((await call('/v1/places/popular')).body.data).toEqual([]);
+
+    db.collection('places.routes').clear();
+    db.collection('places.routes').set('SYD-SIN', {
+      origin: 'SYD',
+      destination: 'SIN',
+      price: { amount: '612.00', currency: 'AUD' },
+    });
+    const routes = await call('/v1/routes/popular');
+    expect(routes.body.data).toHaveLength(1);
+    expect(routes.body.data[0]).toMatchObject({
+      origin: { code: 'SYD' },
+      destination: { code: 'SIN' },
+      price: { amount: '612.00', currency: 'AUD' },
+    });
+    // the stored route is not the object that was answered
+    routes.body.data[0].price.amount = '1.00';
+    expect(db.collection('places.routes').get('SYD-SIN').price.amount).toBe('612.00');
+
+    db.collection('places.fx').set('INR', 100);
+    db.collection('places.fx').set('XTS', 2);
+    db.collection('places.fx').delete('EUR');
+    const fx = (await call('/v1/fx')).body.data;
+    expect(fx.rates.INR).toBe(100);
+    expect(fx.rates.XTS).toBe(2);
+    expect(fx.rates.EUR).toBeUndefined();
+    expect((await call('/v1/fx?base=XTS')).body.data.rates.INR).toBe(50);
+    expectProblem(await call('/v1/fx?base=EUR'), 422, 'VALIDATION_FAILED');
+  });
+
+  it('seeds again after db.reset() and never serves a collection it held before', async () => {
+    const db = createMockDb();
+    server.use(...createHandlers({ db }));
+    db.collection('places.catalog').set('XXA', XXA);
+    expect((await call('/v1/places/XXA')).status).toBe(200);
+
+    db.reset();
+    expect(db.has('places.catalog')).toBe(false);
+    expect((await call('/v1/places/DEL')).body.data.code).toBe('DEL');
+    expect(db.collection('places.catalog').size).toBe(fixture('places.json').length);
+    expect(db.collection('places.airlines').size).toBe(fixture('airlines.json').length);
+    // what was added before the reset is gone, what is added after it is served
+    expectProblem(await call('/v1/places/XXA'), 404, 'NOT_FOUND');
+    db.collection('places.airlines').set('ZZ', { code: 'ZZ', name: 'Zed Air', lowCost: true });
+    expect((await call('/v1/airlines/ZZ')).body.data.name).toBe('Zed Air');
+    expect((await call('/v1/airlines/ZZ/logo')).status).toBe(200);
+    expect(codes((await call('/v1/places/popular')).body.data)).toEqual(
+      fixture('popular.json').default
+    );
+    expect((await call('/v1/routes/popular')).body.data).toHaveLength(10);
+    expect((await call('/v1/fx')).body.data.rates.INR).toBe(83.2);
+  });
+
+  it('seeds once per db: a second handler set does not bring back what a test removed', async () => {
+    const db = createMockDb();
+    server.use(...createHandlers({ db, baseUrl: 'https://one.example.test' }));
+    db.collection('places.catalog').delete('DEL');
+    db.collection('places.aircraft').delete('320');
+    server.use(...createHandlers({ db, baseUrl: 'https://two.example.test' }));
+    for (const base of ['https://one.example.test', 'https://two.example.test']) {
+      expectProblem(await call('/v1/places/DEL', { base }), 404, 'NOT_FOUND');
+      expectProblem(await call('/v1/aircraft/320', { base }), 404, 'NOT_FOUND');
+      expect((await call('/v1/places/BOM', { base })).status).toBe(200);
+    }
+  });
+
+  it('numbers its request ids from the id sequence of the db', async () => {
+    const db = createMockDb();
+    server.use(...createHandlers({ db }));
+    expect((await call('/v1/places/ZZZ')).body.requestId).toBe('req_mock_1');
+    expect((await call('/v1/airlines/ZZ')).body.requestId).toBe('req_mock_2');
+    expect(db.nextId('req_mock')).toBe('req_mock_3');
+    // a private backend counts on its own
+    server.use(...createHandlers());
+    expect((await call('/v1/places/ZZZ')).body.requestId).toBe('req_mock_1');
   });
 
   it('shares one db between handler sets and isolates private ones', async () => {

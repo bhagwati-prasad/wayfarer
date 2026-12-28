@@ -1,7 +1,8 @@
 // Tests for src/modules/places.js (docs/api/04-reference-data.md §1): every documented function
 // against the mock backend of src/mock/handlers/places.js (through the MSW server of test/setup.js),
 // plus a controllable fake fetch where the timing of a request matters (debounce, geolocation
-// timeout, cache expiry). Each context and module is destroyed after its test.
+// timeout, cache expiry, aborts, answers that arrive late). Each context and module is destroyed
+// after its test.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { http as msw, HttpResponse } from 'msw';
 import { server } from '../setup.js';
@@ -160,6 +161,13 @@ function fakeBackend(auto) {
       })
   );
   return { fetch, calls };
+}
+
+/** Answer the latest request of a fake backend once it went out, then await `promise`. */
+async function answer(backend, promise, data, headers) {
+  await macrotask();
+  backend.calls[backend.calls.length - 1].respond(data, headers);
+  return promise;
 }
 
 /** Fake timers that leave `setImmediate` / microtasks alone (Response bodies need them). */
@@ -502,6 +510,139 @@ describe('places.search', () => {
     expect(t.storage.keys('cache:')).toHaveLength(1);
   });
 
+  it('keeps an answer only as long as the server grants (max-age less Age), at most the default', async () => {
+    let now = Date.parse('2027-01-10T00:00:00Z');
+    const MINUTE = 60 * 1000;
+    const backend = fakeBackend();
+    const { t, places } = setup({ fetch: backend.fetch, now: () => now }, false);
+    const BOM = byFixture.BOM;
+
+    await answer(backend, places.search('mum'), [BOM], { 'cache-control': 'public, max-age=600' });
+    now += 9 * MINUTE;
+    expect(await places.search('mum')).toEqual([BOM]);
+    expect(backend.calls).toHaveLength(1);
+    now += 2 * MINUTE;
+    // expired after the ten minutes the server granted, not after the default 24 h
+    await answer(backend, places.search('mum'), [BOM], {
+      'cache-control': 'public, max-age=86400',
+      age: '82800',
+    });
+    expect(backend.calls).toHaveLength(2);
+    now += 59 * MINUTE;
+    await places.search('mum');
+    expect(backend.calls).toHaveLength(2);
+    now += 2 * MINUTE;
+    // a server that grants more than the default (or says nothing) gets the default
+    await answer(backend, places.search('mum'), [BOM], { 'cache-control': 'max-age=31536000' });
+    expect(backend.calls).toHaveLength(3);
+    now += DAY - MINUTE;
+    await places.search('mum');
+    expect(backend.calls).toHaveLength(3);
+    now += 2 * MINUTE;
+    await answer(backend, places.search('mum'), [BOM]);
+    expect(backend.calls).toHaveLength(4);
+    expect(t.storage.keys('cache:')).toHaveLength(1);
+
+    // the caller's own lifetime is only overruled by a server that forbids keeping
+    const own = { cache: { ttlMs: HOUR } };
+    await answer(backend, places.search('goa', {}, own), [], { 'cache-control': 'max-age=60' });
+    now += 30 * MINUTE;
+    await places.search('goa', {}, own);
+    expect(backend.calls).toHaveLength(5);
+    await answer(backend, places.search('doh', {}, own), [], { 'cache-control': 'no-cache' });
+    await answer(backend, places.search('doh', {}, own), [], { 'cache-control': 'max-age=0' });
+    expect(backend.calls).toHaveLength(7);
+  });
+
+  it('scopes the cache by the language the request carries and keeps foreign names out of the index', async () => {
+    const { t, places } = setup({ config: { locale: 'en-IN' } });
+    const seen = [];
+    server.use(
+      msw.get(`${BASE}/v1/places/search`, ({ request }) => {
+        const lang = request.headers.get('accept-language');
+        seen.push(lang);
+        return HttpResponse.json({ data: [{ ...byFixture.BOM, name: `Mumbai (${lang})` }] });
+      })
+    );
+    const inFrench = { headers: { 'accept-language': 'fr-FR' } };
+    expect((await places.search('mum', {}, inFrench))[0].name).toBe('Mumbai (fr-FR)');
+    expect(t.store.get('places').byCode).toEqual({});
+    // the client's own language is neither answered from the French entry nor poisoned by it
+    expect((await places.search('mum'))[0].name).toBe('Mumbai (en-IN)');
+    expect(seen).toEqual(['fr-FR', 'en-IN']);
+    expect(t.store.get('places').byCode.BOM.name).toBe('Mumbai (en-IN)');
+
+    expect((await places.search('mum', {}, inFrench))[0].name).toBe('Mumbai (fr-FR)');
+    expect((await places.search('mum'))[0].name).toBe('Mumbai (en-IN)');
+    expect(seen).toHaveLength(2);
+    const keys = t.storage.keys('cache:').map((k) => t.storage.get(k).key);
+    expect(keys.map((k) => k.split(':').slice(0, 3).join(':')).sort()).toEqual([
+      'places:search:en-IN',
+      'places:search:fr-FR',
+    ]);
+
+    // lookups by code: a foreign-language caller is not answered from the index either
+    const french = await places.get('BOM', { headers: { 'Accept-Language': 'fr-FR' } });
+    expect(french).toEqual(byFixture.BOM);
+    expect(network(t).slice(2)).toEqual(['/v1/places/BOM']);
+    expect(t.store.get('places').byCode.BOM.name).toBe('Mumbai (en-IN)');
+    expect(Object.keys(await places.getMany(['BOM'], inFrench))).toEqual(['BOM']);
+    expect(network(t).slice(3)).toEqual(['/v1/places?codes=BOM']);
+    // the same language as the client (another region) is the client's own
+    expect((await places.get('BOM', { headers: { 'Accept-Language': 'en-GB' } })).name).toBe(
+      'Mumbai (en-IN)'
+    );
+    expect(network(t)).toHaveLength(4);
+  });
+
+  it('never writes a search around a position to the cache unless the caller asks', async () => {
+    const { t, places } = setup();
+    const near = { lat: 19.0712345, lng: 72.8712345 };
+    expect(codes(await places.search('mum', { near }))).toEqual(['BOM']);
+    await places.search('mum', { near });
+    expect(network(t)).toHaveLength(2);
+    expect(t.storage.keys('cache:')).toEqual([]);
+    const stored = () => JSON.stringify(t.storage.keys().map((k) => [k, t.storage.get(k)]));
+    expect(stored()).not.toContain('19.07');
+    // still indexed (reference data), without the distance
+    expect(t.store.get('places').byCode.BOM).toEqual(byFixture.BOM);
+
+    const optIn = { cache: { ttlMs: 60000 } };
+    await places.search('mum', { near }, optIn);
+    await places.search('mum', { near }, optIn);
+    expect(network(t)).toHaveLength(3);
+    expect(stored()).toContain('19.07');
+  });
+
+  it('does not share the request of a caller that can abort it', async () => {
+    const backend = fakeBackend();
+    const { places } = setup({ fetch: backend.fetch }, false);
+    const controller = new AbortController();
+    const first = settle(places.search('del', {}, { signal: controller.signal }));
+    const second = settle(places.search('del'));
+    const third = settle(places.search('del'));
+    await macrotask();
+    // the abortable read travels alone; the two others share one request
+    expect(backend.calls).toHaveLength(2);
+    controller.abort();
+    const aborted = await first;
+    expect(aborted.error).toBeInstanceOf(AbortError);
+    expect(backend.calls.map((c) => c.aborted)).toEqual([true, false]);
+    backend.calls[1].respond([DEL]);
+    expect((await second).value).toEqual([DEL]);
+    expect((await third).value).toEqual([DEL]);
+
+    // the caller can still ask for the shared request
+    const other = new AbortController();
+    const shared = settle(places.search('bom', {}, { signal: other.signal, dedupe: true }));
+    const follower = settle(places.search('bom'));
+    await macrotask();
+    expect(backend.calls).toHaveLength(3);
+    backend.calls[2].respond([byFixture.BOM]);
+    expect((await shared).value).toEqual([byFixture.BOM]);
+    expect((await follower).value).toEqual([byFixture.BOM]);
+  });
+
   it('tolerates paged and sparse answers', async () => {
     const { places } = setup();
     server.use(
@@ -552,6 +693,10 @@ describe('places.searchDebounced', () => {
     expect(r1).toEqual(r3);
     expect(r2).toEqual(r3);
     expect(r1).not.toBe(r3);
+    // every caller owns its places
+    expect(r1[0]).not.toBe(r3[0]);
+    r1[0].name = 'mutated';
+    expect(r2[0].name).toBe('London');
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -580,7 +725,8 @@ describe('places.searchDebounced', () => {
     backend.calls[1].respond([DEL]);
     expect(await p1).toEqual([DEL]);
     expect(await p2).toEqual([DEL]);
-    expect(t.emitted('http:abort').length + t.emitted('http:error').length).toBeGreaterThan(0);
+    expect(t.emitted('http:abort').map((e) => e.payload.reason)).toEqual(['superseded']);
+    expect(t.emitted('http:error')).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -727,6 +873,168 @@ describe('places.searchDebounced', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('debounces each opts.tag in its own lane', async () => {
+    useFakeTimers();
+    const backend = fakeBackend();
+    const { t, places } = setup({ fetch: backend.fetch }, false);
+    const origin = places.searchDebounced('del', {}, { tag: 'origin' });
+    const destination = places.searchDebounced('mum', {}, { tag: 'destination' });
+    const untagged = places.searchDebounced('lon');
+    expect(vi.getTimerCount()).toBe(3);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(backend.calls.map((c) => c.url)).toEqual([
+      '/v1/places/search?q=del&limit=8',
+      '/v1/places/search?q=mum&limit=8',
+      '/v1/places/search?q=lon&limit=8',
+    ]);
+    expect(t.emitted('http:request').map((e) => e.payload.tag)).toEqual([
+      'origin',
+      'destination',
+      'places',
+    ]);
+
+    // a newer call supersedes the search of its own lane only
+    const newer = places.searchDebounced('mumb', {}, { tag: 'destination' });
+    expect(backend.calls.map((c) => c.aborted)).toEqual([false, true, false]);
+    backend.calls[0].respond([DEL]);
+    backend.calls[2].respond([byFixture.LON]);
+    expect(await origin).toEqual([DEL]);
+    expect(codes(await untagged)).toEqual(['LON']);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(backend.calls[3].url).toBe('/v1/places/search?q=mumb&limit=8');
+    backend.calls[3].respond([byFixture.BOM]);
+    expect(await destination).toEqual([byFixture.BOM]);
+    expect(await newer).toEqual([byFixture.BOM]);
+
+    // a short query empties its own lane and leaves the others waiting
+    const kept = places.searchDebounced('goa', {}, { tag: 'origin' });
+    const dropped = places.searchDebounced('hyd', {}, { tag: 'destination' });
+    expect(await places.searchDebounced('h', {}, { tag: 'destination' })).toEqual([]);
+    expect(await dropped).toEqual([]);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(backend.calls[4].url).toBe('/v1/places/search?q=goa&limit=8');
+    backend.calls[4].respond([byFixture.GOI]);
+    expect(await kept).toEqual([byFixture.GOI]);
+    expect(backend.calls).toHaveLength(5);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('searches with the arguments as they were when the call was made', async () => {
+    useFakeTimers();
+    const backend = fakeBackend(() => [DEL]);
+    const { places } = setup({ fetch: backend.fetch }, false);
+    const options = { limit: 3, types: ['airport'] };
+    const opts = { headers: { 'X-Trace': 'first' }, query: { v: 1 } };
+    const pending = places.searchDebounced('del', options, opts);
+    options.limit = 9;
+    options.types.push('city');
+    opts.headers['X-Trace'] = 'changed';
+    opts.query.v = 2;
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await pending).toEqual([DEL]);
+    expect(backend.calls[0].url).toBe('/v1/places/search?v=1&q=del&types=airport&limit=3');
+    expect(new Headers(backend.calls[0].init.headers).get('x-trace')).toBe('first');
+    // the caller's objects are left as the caller made them
+    expect(options).toEqual({ limit: 9, types: ['airport', 'city'] });
+    expect(opts).toEqual({ headers: { 'X-Trace': 'changed' }, query: { v: 2 } });
+  });
+
+  it('never fails or joins an identical plain search when it is superseded', async () => {
+    useFakeTimers();
+    const backend = fakeBackend();
+    const { places } = setup({ fetch: backend.fetch }, false);
+    const debounced = places.searchDebounced('lon');
+    await vi.advanceTimersByTimeAsync(200);
+    const plain = settle(places.search('lon'));
+    await macrotask();
+    expect(backend.calls).toHaveLength(2);
+    const newer = places.searchDebounced('lond');
+    expect(backend.calls.map((c) => c.aborted)).toEqual([true, false]);
+    backend.calls[1].respond([byFixture.LON]);
+    const result = await plain;
+    expect(result.ok).toBe(true);
+    expect(codes(result.value)).toEqual(['LON']);
+    await vi.advanceTimersByTimeAsync(200);
+    backend.calls[2].respond([byFixture.LON]);
+    expect(codes(await debounced)).toEqual(['LON']);
+    expect(codes(await newer)).toEqual(['LON']);
+  });
+
+  it('schedules the debounce through the injected timers and clears it on destroy', async () => {
+    const scheduled = [];
+    const timers = {
+      setTimeout: vi.fn((fn, ms) => {
+        const handle = { fn, ms, cleared: false, fired: false };
+        scheduled.push(handle);
+        return handle;
+      }),
+      clearTimeout: vi.fn((handle) => {
+        if (handle) handle.cleared = true;
+      }),
+      setInterval: vi.fn(),
+      clearInterval: vi.fn(),
+    };
+    const debounces = () => scheduled.filter((h) => h.ms === 200 && !h.cleared && !h.fired);
+    const fire = (handle) => {
+      handle.fired = true;
+      handle.fn();
+    };
+    const backend = fakeBackend(() => [DEL]);
+    const { places } = setup({ fetch: backend.fetch, timers }, false);
+    const first = places.searchDebounced('de');
+    expect(debounces()).toHaveLength(1);
+    const second = places.searchDebounced('del');
+    // the first timer was cleared, not left to fire
+    expect(scheduled.filter((h) => h.ms === 200)).toHaveLength(2);
+    expect(debounces()).toHaveLength(1);
+    expect(backend.calls).toHaveLength(0);
+    fire(debounces()[0]);
+    expect(await first).toEqual([DEL]);
+    expect(await second).toEqual([DEL]);
+    expect(backend.calls.map((c) => c.url)).toEqual(['/v1/places/search?q=del&limit=8']);
+
+    const pending = settle(places.searchDebounced('mum'));
+    expect(debounces()).toHaveLength(1);
+    places.destroy();
+    expect(debounces()).toHaveLength(0);
+    expect((await pending).error).toBeInstanceOf(AbortError);
+  });
+
+  it('leaves no abort listener on the caller signal once the caller is settled', async () => {
+    useFakeTimers();
+    const backend = fakeBackend(() => [DEL]);
+    const { places } = setup({ fetch: backend.fetch }, false);
+    const listeners = new Set();
+    // a long-lived signal of another realm (no AbortSignal.any shortcut applies to it)
+    const signal = {
+      aborted: false,
+      reason: undefined,
+      addEventListener: vi.fn((_type, fn) => listeners.add(fn)),
+      removeEventListener: vi.fn((_type, fn) => listeners.delete(fn)),
+    };
+    const first = places.searchDebounced('de', {}, { signal });
+    const second = places.searchDebounced('del', {}, { signal });
+    expect(listeners.size).toBe(2);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await first).toEqual([DEL]);
+    expect(await second).toEqual([DEL]);
+    expect(listeners.size).toBe(0);
+
+    const third = places.searchDebounced('mum', {}, { signal });
+    expect(listeners.size).toBe(1);
+    expect(await places.searchDebounced('m', {}, { signal })).toEqual([]);
+    expect(await third).toEqual([]);
+    expect(listeners.size).toBe(0);
+
+    const fourth = settle(places.searchDebounced('goa', {}, { signal }));
+    expect(listeners.size).toBe(1);
+    places.destroy();
+    expect((await fourth).error).toBeInstanceOf(AbortError);
+    expect(listeners.size).toBe(0);
+    expect(signal.addEventListener).toHaveBeenCalledTimes(4);
+  });
+
   it('works against the mock backend with real timers', async () => {
     const { t, places } = setup();
     const p1 = places.searchDebounced('he');
@@ -752,6 +1060,28 @@ describe('places.searchDebounced', () => {
     expect(backend.calls).toHaveLength(0);
     const after = await settle(places.searchDebounced('lon'));
     expect(after.error).toBeInstanceOf(AbortError);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('destroy() rejects the callers of every lane, pending or in flight', async () => {
+    useFakeTimers();
+    const backend = fakeBackend();
+    const { places } = setup({ fetch: backend.fetch }, false);
+    const running = settle(places.searchDebounced('del', {}, { tag: 'origin' }));
+    await vi.advanceTimersByTimeAsync(200);
+    const waiting = settle(places.searchDebounced('mum', {}, { tag: 'destination' }));
+    const untagged = settle(places.searchDebounced('lon'));
+    expect(backend.calls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(3); // two debounces + the request timeout of http
+    places.destroy();
+    // the request is tagged by its caller: only the module's own abort handle reaches it
+    expect(backend.calls[0].aborted).toBe(true);
+    for (const r of await Promise.all([running, waiting, untagged])) {
+      expect(r.error).toBeInstanceOf(AbortError);
+      expect(r.error.reason).toBe('destroyed');
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(backend.calls).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -809,6 +1139,40 @@ describe('places.get', () => {
     expect(await places.get('DEL')).toEqual(DEL);
     expect(network(t)).toHaveLength(1);
     expect(cached(t)).toHaveLength(1);
+  });
+
+  it('does not let a trimmed autocomplete record stand in for the lookup', async () => {
+    const { t, places } = setup();
+    server.use(
+      msw.get(`${BASE}/v1/places/search`, () =>
+        HttpResponse.json({ data: [{ code: 'DEL', name: 'Delhi', city: 'New Delhi' }] })
+      )
+    );
+    expect(await places.search('delhi')).toEqual([
+      { code: 'DEL', type: 'airport', name: 'Delhi', city: 'New Delhi' },
+    ]);
+    // no time zone: not what get() / getMany() exist to supply
+    expect(t.store.get('places').byCode).toEqual({});
+    expect(await places.get('DEL')).toEqual(DEL);
+    expect((await places.getMany(['DEL'])).DEL.tz).toBe('Asia/Kolkata');
+    expect(network(t)).toEqual(['/v1/places/search?q=delhi&limit=8', '/v1/places/DEL']);
+  });
+
+  it('does not index an answer that was requested before the locale changed', async () => {
+    const backend = fakeBackend();
+    const { t, places } = setup({ fetch: backend.fetch, config: { locale: 'en-IN' } }, false);
+    const pending = places.get('DEL');
+    await macrotask();
+    const previous = t.store.get('prefs');
+    t.store.set('prefs', { locale: 'fr-FR' });
+    t.events.emit('prefs:change', { prefs: t.store.get('prefs'), previous, changed: ['locale'] });
+    backend.calls[0].respond(DEL);
+    // the caller gets what it asked for; the index of the new language stays clean
+    expect(await pending).toEqual(DEL);
+    expect(t.store.get('places').byCode).toEqual({});
+    await answer(backend, places.get('DEL'), { ...DEL, name: 'Aéroport de Delhi' });
+    expect(t.store.get('places').byCode.DEL.name).toBe('Aéroport de Delhi');
+    expect(backend.calls).toHaveLength(2);
   });
 
   it('rejects with NotFoundError for an unknown code', async () => {
@@ -914,6 +1278,26 @@ describe('places.getMany', () => {
     expect(Object.keys(t.store.get('places').byCode)).toHaveLength(120);
   });
 
+  it('hands every code its own copy, also for an airport only listed under its metro', async () => {
+    const { places } = setup();
+    // a backend that answers an airport through its metro record only
+    server.use(
+      msw.get(`${BASE}/v1/places`, () =>
+        HttpResponse.json({ data: [{ ...byFixture.LON, airports: [byFixture.LHR] }] })
+      )
+    );
+    const fresh = await places.getMany(['LON', 'LHR']);
+    expect(fresh.LHR).toEqual(byFixture.LHR);
+    expect(fresh.LHR).toEqual(fresh.LON.airports[0]);
+    expect(fresh.LHR).not.toBe(fresh.LON.airports[0]);
+    fresh.LHR.name = 'mutated';
+    expect(fresh.LON.airports[0].name).toBe(byFixture.LHR.name);
+    // and from the slice
+    const known = await places.getMany(['LON', 'LHR']);
+    expect(known.LHR).toEqual(byFixture.LHR);
+    expect(known.LHR).not.toBe(known.LON.airports[0]);
+  });
+
   it('resolves {} for an empty list and validates the codes', async () => {
     const { t, places } = setup();
     expect(await places.getMany([])).toEqual({});
@@ -971,6 +1355,27 @@ describe('places.resolveMetro', () => {
     expect(await places.resolveMetro('XXC')).toEqual([]);
   });
 
+  it('does not answer from the cache entry of places.get when its endpoint is another one', async () => {
+    const { t, places } = setup({
+      config: { endpoints: { 'places.resolveMetro': '/v1/metros/{code}' } },
+    });
+    server.use(
+      msw.get(`${BASE}/v1/metros/:code`, () =>
+        HttpResponse.json({ data: { ...byFixture.LON, airports: [byFixture.LHR] } })
+      )
+    );
+    expect(codes((await places.get('LON')).airports)).toEqual(LON_AIRPORTS);
+    t.store.reset('places');
+    expect(codes(await places.resolveMetro('LON'))).toEqual(['LHR']);
+    expect(network(t)).toEqual(['/v1/places/LON', '/v1/metros/LON']);
+    // with the default table both share the entry
+    const shared = setup();
+    await shared.places.get('LON');
+    shared.t.store.reset('places');
+    expect(codes(await shared.places.resolveMetro('LON'))).toEqual(LON_AIRPORTS);
+    expect(network(shared.t)).toEqual(['/v1/places/LON']);
+  });
+
   it('rejects unknown and malformed codes', async () => {
     const { places } = setup();
     expect((await settle(places.resolveMetro('ZZZ'))).error).toBeInstanceOf(NotFoundError);
@@ -1011,6 +1416,25 @@ describe('places.nearby', () => {
     expect(network(t)).toHaveLength(4);
     await places.nearby('DEL', { radiusKm: 500 }, { cache: false });
     expect(network(t)).toHaveLength(5);
+  });
+
+  it('never writes the answer for a position to the cache unless the caller asks', async () => {
+    const { t, places } = setup();
+    const here = { lat: 19.0712345, lng: 72.8712345 };
+    expect(codes(await places.nearby(here))).toEqual(['BOM']);
+    await places.nearby(here);
+    expect(network(t)).toEqual([
+      '/v1/places/nearby?lat=19.0712345&lng=72.8712345&radiusKm=200&limit=5',
+      '/v1/places/nearby?lat=19.0712345&lng=72.8712345&radiusKm=200&limit=5',
+    ]);
+    expect(t.storage.keys('cache:')).toEqual([]);
+    const stored = () => JSON.stringify(t.storage.keys().map((k) => [k, t.storage.get(k)]));
+    expect(stored()).not.toContain('19.07');
+    const optIn = { cache: { ttlMs: 60000 } };
+    await places.nearby(here, {}, optIn);
+    await places.nearby(here, {}, optIn);
+    expect(network(t)).toHaveLength(3);
+    expect(t.storage.keys('cache:')).toHaveLength(1);
   });
 
   it('validates origin, radius and limit', async () => {
@@ -1106,11 +1530,67 @@ describe('places.popular / places.popularRoutes', () => {
       { query: { v: 2 }, cache: { ttlMs: 1000, key: 'r' } }
     );
     expect(routes).toEqual([
-      { origin: DEL, destination: byFixture.BOM, price: { amount: '4850', currency: 'INR' } },
+      { origin: DEL, destination: byFixture.BOM, price: { amount: '4850.00', currency: 'INR' } },
       { origin: byFixture.BOM, destination: { code: 'QQQ', type: 'airport' } },
     ]);
+    // every route owns its places
+    expect(routes[0].destination).not.toBe(routes[1].origin);
     // the hydration request carries neither the caller's extra query nor its cache key
     expect(network(t)).toEqual(['/v1/routes/popular?v=2', '/v1/places?codes=BOM%2CDEL%2CQQQ']);
+  });
+});
+
+describe('places.popularRoutes prices', () => {
+  it('normalises amounts to the decimals of their currency and drops what is not a price', async () => {
+    const { places } = setup();
+    const route = (price) => ({ origin: DEL, destination: byFixture.BOM, price });
+    server.use(
+      msw.get(`${BASE}/v1/routes/popular`, () =>
+        HttpResponse.json({
+          data: [
+            route({ amount: 0.1 + 0.2, currency: 'inr' }),
+            route({ amount: '1200.4', currency: 'JPY' }),
+            route({ amount: 'abc', currency: 'INR' }),
+            route({ amount: '100', currency: 'rupees' }),
+            route({ amount: -5, currency: 'INR' }),
+            route({ amount: null, currency: 'INR' }),
+            route('4850 INR'),
+          ],
+        })
+      )
+    );
+    const routes = await places.popularRoutes();
+    expect(routes.map((r) => r.price)).toEqual([
+      { amount: '0.30', currency: 'INR' },
+      { amount: '1200', currency: 'JPY' },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(routes.map((r) => 'price' in r)).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  it('hydrates route ends that come back as trimmed records', async () => {
+    const { t, places } = setup();
+    server.use(
+      msw.get(`${BASE}/v1/routes/popular`, () =>
+        HttpResponse.json({
+          data: [{ origin: { code: 'DEL', name: 'Delhi' }, destination: byFixture.BOM }],
+        })
+      )
+    );
+    expect(await places.popularRoutes()).toEqual([{ origin: DEL, destination: byFixture.BOM }]);
+    expect(network(t)).toEqual(['/v1/routes/popular', '/v1/places?codes=DEL']);
   });
 });
 
@@ -1299,6 +1779,62 @@ describe('places.detectLocation', () => {
     expect(r.error.reason).toBe('destroyed');
     expect(vi.getTimerCount()).toBe(0);
     expect(backend.calls).toHaveLength(0);
+  });
+
+  it('once destroyed, rejects without prompting, locating or writing the preference', async () => {
+    useFakeTimers();
+    const { t, places } = setup({ fetch: fakeBackend(() => DEL).fetch }, false);
+    const navigator = stubGeolocation(
+      (ok) => ok({ coords: { latitude: 19, longitude: 72 } }),
+      'granted'
+    );
+    places.destroy();
+    for (const via of ['geolocation', 'auto', 'ip']) {
+      const r = await settle(places.detectLocation({ via }));
+      expect(r.error, via).toBeInstanceOf(AbortError);
+      expect(r.error.reason).toBe('destroyed');
+    }
+    expect(navigator.geolocation.getCurrentPosition).not.toHaveBeenCalled();
+    expect(navigator.permissions.query).not.toHaveBeenCalled();
+    expect(t.emitted('http:request')).toEqual([]);
+    expect(t.store.get('prefs').homeAirport).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not write a suggestion that arrives after destroy()', async () => {
+    const backend = fakeBackend();
+    const { t, places } = setup({ fetch: backend.fetch }, false);
+    const pending = settle(places.detectLocation({ via: 'ip' }, { tag: 'kept' }));
+    await macrotask();
+    expect(backend.calls).toHaveLength(1);
+    places.destroy();
+    backend.calls[0].respond(DEL);
+    expect((await pending).value).toEqual(DEL);
+    expect(t.store.get('prefs').homeAirport).toBeNull();
+    expect(t.store.get('places').byCode).toEqual({});
+  });
+
+  it('resolves null, and keeps the preference unset, for a suggestion that is not an IATA code', async () => {
+    const { t, places } = setup();
+    server.use(
+      msw.get(`${BASE}/v1/places/geoip`, () =>
+        HttpResponse.json({ data: { code: 'not-a-code', name: 'Somewhere', tz: 'UTC' } })
+      )
+    );
+    expect(await places.detectLocation({ via: 'ip' })).toBeNull();
+    expect(t.store.get('prefs').homeAirport).toBeNull();
+    expect(t.store.get('places').byCode).toEqual({});
+  });
+
+  it('never keeps the position it sent, in the cache or anywhere in storage', async () => {
+    const { t, places } = setup();
+    stubGeolocation((ok) => ok({ coords: { latitude: 12.971599, longitude: 77.594566 } }));
+    expect((await places.detectLocation({ via: 'geolocation' })).code).toBe('BLR');
+    await flush();
+    expect(t.storage.keys('cache:')).toEqual([]);
+    const stored = JSON.stringify(t.storage.keys().map((k) => [k, t.storage.get(k)]));
+    expect(stored).not.toContain('12.97');
+    expect(stored).not.toContain('77.59');
   });
 
   it('validates via and does not keep an answer the server marks no-store', async () => {
@@ -1502,6 +2038,25 @@ describe('places.alliances / aircraft / countries / currencies / exchangeRates',
     expect(rates.rates.INR).toBe(83.2);
     expect(network(t)).toEqual(['/v1/fx']);
     expect(await places.exchangeRates(null, { cache: false })).toMatchObject({ base: 'USD' });
+  });
+
+  it('keys a base-less quote by the currency the request carries', async () => {
+    const { t, places } = setup();
+    const inEuro = { headers: { 'X-Currency': 'EUR' } };
+    expect((await places.exchangeRates(undefined, inEuro)).base).toBe('EUR');
+    // not answered from the entry of the caller that overrode the currency
+    expect((await places.exchangeRates()).base).toBe('USD');
+    expect((await places.exchangeRates(undefined, inEuro)).base).toBe('EUR');
+    expect(network(t)).toEqual(['/v1/fx', '/v1/fx']);
+    const keys = t.storage.keys('cache:').map((k) => t.storage.get(k).key);
+    expect(keys.map((k) => k.split(':').slice(0, 3).join(':')).sort()).toEqual([
+      'places:fx:-',
+      'places:fx:EUR',
+    ]);
+    // with a base the answer does not depend on anything else
+    await places.exchangeRates('INR');
+    await places.exchangeRates('INR', inEuro);
+    expect(network(t)).toHaveLength(3);
   });
 
   it('validates the base and maps a rejected base to UnprocessableError', async () => {

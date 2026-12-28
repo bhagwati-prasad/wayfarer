@@ -1,25 +1,31 @@
 /**
  * `places` module of the Wayfarer SDK (docs/api/04-reference-data.md §1, docs/BACKEND-MAPPING.md
- * §2.1): airport / city / metro autocomplete (plain, and debounced with cancellation of the
- * superseded call), place lookup by code (single, batched 50 codes per request, metro → airports),
- * nearby and popular places, popular routes, home‑airport detection (geo‑IP, or the browser
- * geolocation looked up at call time only), the airline / alliance / aircraft / country / currency /
- * FX reference lists and the most‑recently‑used places kept in storage. Every read is a GET through
- * `ctx.http` with explicit `cache` options (logical keys `places:<name>:…`, scoped by the locale /
- * market / currency the answer depends on; 24 h by default, 1 h for FX, none for the caller‑specific
- * geo‑IP lookup; a caller's `opts.cache` wins, `false` forces a fresh read, and an answer the server
- * marks `no-store` is dropped again) and the client's in‑flight dedupe. Full places seen in any
+ * §2.1): airport / city / metro autocomplete (plain, and debounced per `opts.tag` with cancellation
+ * of the superseded call), place lookup by code (single, batched 50 codes per request, metro →
+ * airports), nearby and popular places, popular routes, home‑airport detection (geo‑IP, or the
+ * browser geolocation looked up at call time only), the airline / alliance / aircraft / country /
+ * currency / FX reference lists and the most‑recently‑used places kept in storage. Every read is a
+ * GET through `ctx.http` with explicit `cache` options: logical keys `places:<name>:…`, scoped by the
+ * locale / market / currency the answer depends on (the caller's `Accept-Language` / `X-Market` /
+ * `X-Currency` header when it overrides the preference); 24 h by default, 1 h for FX, less when the
+ * server grants less (`Cache-Control: max-age`, `no-store`), and none for a read that carries a
+ * position (the geo‑IP lookup, `near`, a `{ lat, lng }` origin) so that a location is never
+ * persisted unless the caller asks with `opts.cache`. A caller's `opts.cache` wins and `false`
+ * forces a fresh read. Identical concurrent reads share one request (the dedupe of `http`), except
+ * a read that carries a `signal`: its abort must not reject another caller. Full places seen in any
  * answer are indexed in the `places` slice (`{ byCode }`, memory only, dropped when the locale
  * changes) so `get` / `getMany` skip codes that are already known and other modules can hydrate the
  * partial places of Amadeus responses. It must not keep module‑level mutable state, touch
- * `navigator` / `window` at import time, call `fetch` itself, persist anything but `recentPlaces`,
- * log through `console`, or throw anything but the classes of `src/errors/index.js`; every timer
- * and listener it starts is released by `destroy()`.
+ * `navigator` / `window` at import time, call `fetch` itself, persist anything of its own but
+ * `recentPlaces` (the response cache belongs to `http`; the module only shortens or drops its
+ * entries there), index names of another language than the client's, log through `console`, or
+ * throw anything but the classes of `src/errors/index.js`; every timer (through `ctx.timers`) and
+ * listener it starts is released by `destroy()`.
  */
 
 import { AbortError, NotFoundError, ValidationError, isSdkError } from '../errors/index.js';
-import { combineSignals, debounce } from '../utils/async.js';
-import { chunk, deepEqual, isPlainObject, stableStringify } from '../utils/object.js';
+import { money } from '../utils/money.js';
+import { chunk, deepEqual, hash, isPlainObject, stableStringify } from '../utils/object.js';
 import { joinUrl, withParams } from '../utils/url.js';
 import { isIata } from '../utils/validation.js';
 
@@ -81,6 +87,35 @@ import { isIata } from '../utils/validation.js';
  */
 
 /**
+ * Validated arguments of `search` / `searchDebounced`.
+ * @typedef {Object} SearchInput
+ * @property {Record<string, unknown>} params  query of the request
+ * @property {number} limit
+ * @property {string|undefined} lang  language asked for through `options.lang`
+ * @property {boolean} belowMin  the query is shorter than 2 characters
+ * @property {boolean} positioned  the query carries a position (`options.near`)
+ */
+
+/**
+ * One debounce lane of `searchDebounced` (one per `opts.tag`; lives in the factory closure and is
+ * dropped when idle).
+ * @typedef {Object} Lane
+ * @property {Waiter[]} waiters  callers waiting for the surviving search
+ * @property {Waiter|null} driver  the latest caller: its arguments are the ones searched
+ * @property {{ input: SearchInput, opts: RequestOpts }|null} pending  arguments of the latest call
+ * @property {unknown} timer  pending debounce timer (`null` when none)
+ * @property {AbortController|null} inflight  abort handle of the search in flight
+ * @property {number} sequence  bumped by every call: a search started under an older value is superseded
+ */
+
+/**
+ * What a read may do with the index of known places, decided before its request goes out.
+ * @typedef {Object} IndexUse
+ * @property {number} generation  generation of the index the read started under
+ * @property {boolean} own  the names asked for are in the language of the client
+ */
+
+/**
  * Public API of the module (`client.places`).
  * @typedef {Object} PlacesApi
  * @property {(query: string, options?: PlaceSearchOptions, opts?: RequestOpts) => Promise<Place[]>} search
@@ -105,6 +140,8 @@ import { isIata } from '../utils/validation.js';
 const SLICE = 'places';
 const TAG = 'places';
 const CACHE_PREFIX = 'places:';
+/** Storage namespace of the response cache of `http` (docs: storage `cache:*`). */
+const HTTP_CACHE_PREFIX = 'cache:';
 const RECENT_KEY = 'recentPlaces';
 const RECENT_MAX = 10;
 const MIN_CHARS = 2;
@@ -145,7 +182,7 @@ const LANG_RE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
 const MARKET_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/;
 const AIRLINE_RE = /^[A-Za-z0-9]{2,3}$/;
 const AIRCRAFT_RE = /^[A-Za-z0-9]{3,4}$/;
-const NO_STORE_RE = /(^|[\s,])(no-store|no-cache|max-age=0)($|[\s,])/i;
+const MAX_AGE_RE = /^max-age\s*=\s*"?(\d+)"?$/;
 
 /** @type {Readonly<PlacesState>} */
 const INITIAL = Object.freeze({ byCode: Object.freeze({}) });
@@ -382,12 +419,14 @@ function copyPlace(place, keepDistance = true) {
 }
 
 /**
- * Whether a place is hydrated (BACKEND-MAPPING §2.1: partial places have no `name`).
+ * Whether a place is hydrated: it carries what the partial places of Amadeus answers lack and
+ * `get` / `getMany` exist to supply (BACKEND-MAPPING §2.1: `name` and `tz`). A trimmed
+ * autocomplete record without a time zone is not, so it never stands in for the real lookup.
  * @param {Place} place
  * @returns {boolean}
  */
 function isFullPlace(place) {
-  return typeof place.name === 'string' && place.name !== '' && isIata(place.code);
+  return !!str(place.name) && !!str(place.tz) && isIata(place.code);
 }
 
 /** @param {unknown} raw @returns {Airline|undefined} */
@@ -455,12 +494,21 @@ function toCurrency(raw) {
   };
 }
 
-/** @param {unknown} raw @returns {Money|undefined} */
+/**
+ * Wire price → `Money`, normalised to the decimals of its currency by `utils/money` (a numeric
+ * amount never leaks its float digits); `undefined` for anything that is not a non‑negative
+ * decimal amount with an ISO‑4217 code.
+ * @param {unknown} raw
+ * @returns {Money|undefined}
+ */
 function toPrice(raw) {
   if (!isPlainObject(raw)) return undefined;
-  const amount = typeof raw.amount === 'number' ? String(raw.amount) : str(raw.amount);
-  const currency = str(raw.currency);
-  return amount && currency ? { amount, currency: currency.toUpperCase() } : undefined;
+  try {
+    const price = money(raw.amount, raw.currency);
+    return price.amount.startsWith('-') ? undefined : price;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -498,13 +546,57 @@ function sameLanguage(a, b) {
 }
 
 /**
+ * Lifetime the server grants an answer: `Cache-Control: max-age` less `Age`, `0` for `no-store` /
+ * `no-cache` (it cannot be revalidated here), `undefined` when the server says nothing.
  * @param {unknown} headers
- * @returns {boolean} whether the server forbids keeping the answer (`Cache-Control: no-store`, …)
+ * @returns {number|undefined} ms
  */
-function forbidsCaching(headers) {
+function serverTtlMs(headers) {
   const h = /** @type {any} */ (headers);
-  const value = h && typeof h.get === 'function' ? h.get('cache-control') : undefined;
-  return typeof value === 'string' && NO_STORE_RE.test(value);
+  if (!h || typeof h.get !== 'function') return undefined;
+  const value = h.get('cache-control');
+  if (typeof value !== 'string' || value.trim() === '') return undefined;
+  const directives = value
+    .toLowerCase()
+    .split(',')
+    .map((d) => d.trim());
+  if (directives.includes('no-store') || directives.includes('no-cache')) return 0;
+  const maxAge = directives.map((d) => MAX_AGE_RE.exec(d)).find(Boolean);
+  if (!maxAge) return undefined;
+  const age = Number(h.get('age'));
+  const seconds = Number(maxAge[1]) - (Number.isFinite(age) && age > 0 ? age : 0);
+  return Math.max(0, seconds) * 1000;
+}
+
+/**
+ * A header the caller set in `opts.headers` (a record or a `Headers`), whatever its case.
+ * @param {unknown} headers
+ * @param {string} name  lower‑cased header name
+ * @returns {string|undefined}
+ */
+function callerHeader(headers, name) {
+  const h = /** @type {any} */ (headers);
+  if (!h || typeof h !== 'object') return undefined;
+  if (typeof h.get === 'function') return str(h.get(name));
+  for (const key of Object.keys(h)) {
+    if (key.toLowerCase() === name) return str(h[key]);
+  }
+  return undefined;
+}
+
+/**
+ * Copy of the caller's `opts` for a request that starts later (the debounce): the containers a
+ * caller could change meanwhile are copied, the `signal` is kept.
+ * @param {RequestOpts} opts
+ * @returns {RequestOpts}
+ */
+function snapshotOpts(opts) {
+  /** @type {Record<string, any>} */
+  const out = { ...opts };
+  for (const key of ['headers', 'query', 'cache', 'meta']) {
+    if (isPlainObject(out[key])) out[key] = { ...out[key] };
+  }
+  return /** @type {RequestOpts} */ (out);
 }
 
 /**
@@ -548,16 +640,14 @@ export function createPlacesModule(ctx) {
   if (!ctx.endpoints.has(LOGO_KEY)) ctx.endpoints.set(LOGO_KEY, { method: 'GET', path: LOGO_PATH });
 
   let destroyed = false;
-  /** Guard timers of pending geolocation waits. @type {Set<unknown>} */
+  /** Every pending timer of the module: debounces and geolocation guards. @type {Set<unknown>} */
   const timers = new Set();
   /** Cancels of pending geolocation waits. @type {Set<() => void>} */
   const geoWaits = new Set();
-  /** Callers of `searchDebounced` waiting for the surviving search. @type {Waiter[]} */
-  let waiters = [];
-  /** Abort handle of the debounced search in flight. @type {AbortController|null} */
-  let inflight = null;
-  /** Bumped by every `searchDebounced` call: a search started under an older value is superseded. */
-  let sequence = 0;
+  /** Debounce lanes of `searchDebounced`, by `opts.tag` (`''` without one). @type {Map<string, Lane>} */
+  const lanes = new Map();
+  /** Bumped when the locale changes: an answer requested before must not be indexed after. */
+  let generation = 0;
 
   // ── context reads ──
 
@@ -594,13 +684,39 @@ export function createPlacesModule(ctx) {
   // ── index of known places ──
 
   /**
+   * What a read may do with the index: nothing when it asks for names in another language than
+   * the client's (`options.lang`, or an `Accept-Language` header of the caller), and nothing any
+   * more once the locale changed while its request was in flight.
+   * @param {RequestOpts} opts
+   * @param {string} [lang]
+   * @returns {IndexUse}
+   */
+  function indexUse(opts, lang) {
+    const language = lang || callerHeader(opts.headers, 'accept-language');
+    return { generation, own: !language || sameLanguage(language, str(prefs().locale)) };
+  }
+
+  /**
+   * The index a read may answer from: empty when the caller forces a fresh read or asks for
+   * another language.
+   * @param {RequestOpts} opts
+   * @param {IndexUse} use
+   * @returns {Readonly<Record<IATA, Place>>}
+   */
+  function knownTo(opts, use) {
+    return opts.cache === false || !use.own ? INITIAL.byCode : byCode();
+  }
+
+  /**
    * Index the full places of an answer (nested airports included) in `places.byCode`. A record
    * that brings nothing new is not written; a known city keeps its `airports` when the new record
-   * has none. Effects: state `places`.
+   * has none. Nothing is written for another language, after a locale change or after `destroy()`.
+   * Effects: state `places`.
    * @param {Place[]} places
+   * @param {IndexUse} use
    */
-  function remember(places) {
-    if (destroyed || places.length === 0) return;
+  function remember(places, use) {
+    if (destroyed || !use.own || use.generation !== generation || places.length === 0) return;
     const known = byCode();
     /** @type {Record<string, Place>} */
     const added = {};
@@ -636,7 +752,9 @@ export function createPlacesModule(ctx) {
     const p = /** @type {Record<string, any>} */ (payload || {});
     const next = isPlainObject(p.prefs) ? p.prefs.locale : undefined;
     const previous = isPlainObject(p.previous) ? p.previous.locale : undefined;
-    if (next !== previous) forget();
+    if (next === previous) return;
+    generation += 1;
+    forget();
   });
 
   // ── network ──
@@ -644,16 +762,19 @@ export function createPlacesModule(ctx) {
   /**
    * Cache options of one GET: `false` when the caller disabled it or the read is not cached by
    * default, the caller's own `{ ttlMs, key }` when it names a key, else the default TTL under a
-   * logical key `places:<name>:<prefs the answer varies with>:<path params + query>`.
+   * logical key `places:<name>:<what the answer varies with>:<path + query>`. The scope is the
+   * locale / market / currency the request really carries: the caller's `Accept-Language` /
+   * `X-Market` / `X-Currency` header when it sets one, else the preference.
    * @param {string} name  logical name of the read
-   * @param {Record<string, unknown>|undefined} params  path parameters
+   * @param {string} path  resolved endpoint path
    * @param {Record<string, unknown>} query  final query
    * @param {number} ttlMs  default TTL; `0` = not cached unless the caller asks
-   * @param {string} vary  prefs the answer varies with: `l`ocale, `m`arket, `c`urrency
-   * @param {RequestOpts['cache']} given  the caller's `opts.cache`
+   * @param {string} vary  what the answer varies with: `l`ocale, `m`arket, `c`urrency
+   * @param {RequestOpts} opts  the caller's `opts` (`cache`, `headers`)
    * @returns {RequestOpts['cache']}
    */
-  function cacheOptions(name, params, query, ttlMs, vary, given) {
+  function cacheOptions(name, path, query, ttlMs, vary, opts) {
+    const given = opts.cache;
     if (given === false) return false;
     if (!isNil(given) && !isPlainObject(given)) return given; // malformed: `http` reports it
     const custom = /** @type {{ ttlMs: number, key?: string }|undefined} */ (given || undefined);
@@ -661,10 +782,14 @@ export function createPlacesModule(ctx) {
     if (custom && str(custom.key)) return { ...custom };
     const p = prefs();
     const scope = [];
-    if (vary.includes('l')) scope.push(str(p.locale) || '-');
-    if (vary.includes('m')) scope.push(str(p.market) || '-');
-    if (vary.includes('c')) scope.push(str(p.currency) || '-');
-    const identity = stableStringify({ p: params || null, q: query });
+    for (const [flag, header, pref] of [
+      ['l', 'accept-language', p.locale],
+      ['m', 'x-market', p.market],
+      ['c', 'x-currency', p.currency],
+    ]) {
+      if (vary.includes(flag)) scope.push(callerHeader(opts.headers, header) || str(pref) || '-');
+    }
+    const identity = stableStringify({ q: query, u: path });
     return {
       ttlMs: custom ? custom.ttlMs : ttlMs,
       key: `${CACHE_PREFIX}${name}:${scope.join(':')}:${identity}`,
@@ -672,9 +797,39 @@ export function createPlacesModule(ctx) {
   }
 
   /**
+   * Give the cache entry of a fresh answer the lifetime the server granted, when that is less
+   * than the one it was stored with. The response cache of `http` takes its lifetime before the
+   * answer is known and offers no way to shorten it, so the entry (`cache:<hash of the logical
+   * key>` in `ctx.storage`, carrying its logical `key`) is stored again with the granted lifetime;
+   * when it is not where it is expected it is removed instead, so an answer is never served for
+   * longer than the server allows. Effects: storage cache.
+   * @param {string} logicalKey
+   * @param {number} ttlMs  granted lifetime (> 0)
+   */
+  function shortenLifetime(logicalKey, ttlMs) {
+    try {
+      const storageKey = `${HTTP_CACHE_PREFIX}${hash(logicalKey)}`;
+      const entry = ctx.storage.get(storageKey);
+      if (isPlainObject(entry) && entry.key === logicalKey) {
+        ctx.storage.set(storageKey, entry, { ttlMs });
+        return;
+      }
+    } catch (e) {
+      ctx.logger?.debug?.('places: could not shorten a cache entry', { error: e });
+    }
+    ctx.http.cache.invalidate(logicalKey);
+  }
+
+  /**
    * One GET of the module: endpoint key → path, the function's query over the caller's extra
-   * `opts.query`, tag `places` unless the caller set one, explicit cache options. An answer the
-   * server marks `Cache-Control: no-store | no-cache | max-age=0` is removed from the cache again.
+   * `opts.query`, tag `places` unless the caller set one, explicit cache options. The lifetime the
+   * server grants a fresh answer overrules the default one: an answer it forbids keeping
+   * (`Cache-Control: no-store | no-cache | max-age=0`) is removed from the cache again, one it
+   * grants less for (`max-age` less `Age`) is kept for that long only. A caller's own
+   * `opts.cache.ttlMs` is only overruled by a server that forbids keeping. A read that carries
+   * the caller's `signal` is sent with `dedupe: false` unless the caller decides otherwise: `http`
+   * rejects the followers of an aborted request, and one caller's abort must not fail another
+   * caller's identical read.
    * Effects: net · storage cache.
    * @param {string} key  endpoint key
    * @param {Record<string, string>|undefined} params  path parameters
@@ -686,23 +841,26 @@ export function createPlacesModule(ctx) {
   async function read(key, params, query, cache, opts) {
     const { cache: given, query: extra, ...rest } = opts;
     const fullQuery = { ...(isPlainObject(extra) ? extra : {}), ...query };
+    const path = ctx.endpoints.get(key, params);
     const cacheOpts = cacheOptions(
       cache.name,
-      params,
+      path,
       fullQuery,
       cache.ttlMs,
-      cache.vary || 'l',
-      given
+      cache.vary ?? 'l',
+      opts
     );
-    const res = await ctx.http.get(ctx.endpoints.get(key, params), {
-      tag: TAG,
-      ...rest,
-      query: fullQuery,
-      cache: cacheOpts,
-    });
-    if (isPlainObject(cacheOpts) && res.fromCache !== true && forbidsCaching(res.headers)) {
-      const logicalKey = str(/** @type {{ key?: string }} */ (cacheOpts).key);
-      if (logicalKey) ctx.http.cache.invalidate(logicalKey);
+    /** @type {RequestOpts} */
+    const spec = { tag: TAG, ...rest, query: fullQuery, cache: cacheOpts };
+    if (!isNil(rest.signal) && isNil(rest.dedupe)) spec.dedupe = false;
+    const res = await ctx.http.get(path, spec);
+    const logicalKey = isPlainObject(cacheOpts) ? str(cacheOpts.key) : undefined;
+    if (logicalKey && res.fromCache !== true) {
+      const granted = serverTtlMs(res.headers);
+      if (granted === 0) ctx.http.cache.invalidate(logicalKey);
+      else if (granted !== undefined && !isPlainObject(given) && granted < cacheOpts.ttlMs) {
+        shortenLifetime(logicalKey, granted);
+      }
     }
     return res;
   }
@@ -727,10 +885,11 @@ export function createPlacesModule(ctx) {
   // ── autocomplete ──
 
   /**
-   * Validate and normalise the arguments of `search` / `searchDebounced`.
+   * Validate and normalise the arguments of `search` / `searchDebounced` (nothing of the caller's
+   * `options` is kept by reference).
    * @param {unknown} query
    * @param {unknown} options
-   * @returns {{ params: Record<string, unknown>, limit: number, lang: string|undefined, belowMin: boolean }}
+   * @returns {SearchInput}
    * @throws {ValidationError}
    */
   function searchInput(query, options) {
@@ -771,11 +930,13 @@ export function createPlacesModule(ctx) {
         );
       } else params.country = country.toUpperCase();
     }
+    let positioned = false;
     if (!isNil(o.near)) {
       const near = coordsOf(o.near, 'options.near', issues);
       if (near) {
         params.lat = near.lat;
         params.lng = near.lng;
+        positioned = true;
       }
     }
     /** @type {string|undefined} */
@@ -789,12 +950,36 @@ export function createPlacesModule(ctx) {
       } else params.lang = lang;
     }
     if (issues.length > 0) fail(issues);
-    return { params, limit, lang, belowMin: Array.from(q).length < MIN_CHARS };
+    return { params, limit, lang, belowMin: Array.from(q).length < MIN_CHARS, positioned };
+  }
+
+  /**
+   * The autocomplete request behind `search` and `searchDebounced`, from validated arguments.
+   * Effects: net `GET /v1/places/search` · storage cache · state `places`.
+   * @param {SearchInput} input
+   * @param {RequestOpts} opts
+   * @returns {Promise<Place[]>}
+   */
+  async function runSearch(input, opts) {
+    if (input.belowMin) return [];
+    const use = indexUse(opts, input.lang);
+    const res = await read(
+      'places.search',
+      undefined,
+      input.params,
+      { name: 'search', ttlMs: input.positioned ? 0 : DAY_MS },
+      opts
+    );
+    const list = placesOf(res.data).slice(0, input.limit);
+    remember(list, use);
+    return list;
   }
 
   /**
    * Airport / city / metro autocomplete; metros and cities carry their `airports`. A query shorter
-   * than 2 characters resolves `[]` without a request.
+   * than 2 characters resolves `[]` without a request. Names asked for in another language than
+   * the client's (`options.lang`) are not indexed in the slice, and a search around a position
+   * (`options.near`) is not written to the cache unless the caller asks with `opts.cache`.
    * Effects: net `GET /v1/places/search` · storage cache (`places:search:*`, 24 h) · state `places`.
    * @param {string} query
    * @param {PlaceSearchOptions} [options]
@@ -804,36 +989,56 @@ export function createPlacesModule(ctx) {
    */
   async function search(query, options = {}, opts = {}) {
     const input = searchInput(query, options);
-    const r = requestOpts(opts);
-    if (input.belowMin) return [];
-    const res = await read(
-      'places.search',
-      undefined,
-      input.params,
-      { name: 'search', ttlMs: DAY_MS },
-      r
-    );
-    const list = placesOf(res.data).slice(0, input.limit);
-    // Names in another language than the client's would poison the index.
-    if (!input.lang || sameLanguage(input.lang, str(prefs().locale))) remember(list);
-    return list;
-  }
-
-  /** Abort the debounced search in flight, if any. @param {string} reason */
-  function abortInflight(reason) {
-    if (!inflight) return;
-    const controller = inflight;
-    inflight = null;
-    controller.abort(aborted(reason));
+    return runSearch(input, requestOpts(opts));
   }
 
   /**
-   * Take every waiting caller off the list and settle it.
+   * The lane of a tag, created on first use.
+   * @param {string} key
+   * @returns {Lane}
+   */
+  function laneFor(key) {
+    let lane = lanes.get(key);
+    if (!lane) {
+      lane = { waiters: [], driver: null, pending: null, timer: null, inflight: null, sequence: 0 };
+      lanes.set(key, lane);
+    }
+    return lane;
+  }
+
+  /** Forget a lane nothing is waiting on, pending or running in. @param {string} key @param {Lane} lane */
+  function releaseLane(key, lane) {
+    const idle = lane.waiters.length === 0 && lane.timer === null && lane.inflight === null;
+    if (idle && lanes.get(key) === lane) lanes.delete(key);
+  }
+
+  /** Drop the pending debounce of a lane and its timer. Effects: timer clear. @param {Lane} lane */
+  function cancelPending(lane) {
+    if (lane.timer !== null) {
+      ctx.timers.clearTimeout(lane.timer);
+      timers.delete(lane.timer);
+      lane.timer = null;
+    }
+    lane.pending = null;
+  }
+
+  /** Abort the search a lane has in flight, if any. @param {Lane} lane @param {unknown} error */
+  function abortInflight(lane, error) {
+    if (!lane.inflight) return;
+    const controller = lane.inflight;
+    lane.inflight = null;
+    controller.abort(error);
+  }
+
+  /**
+   * Take every waiting caller off a lane and settle it.
+   * @param {Lane} lane
    * @param {(waiter: Waiter) => void} settle
    */
-  function settleWaiters(settle) {
-    const list = waiters;
-    waiters = [];
+  function settleWaiters(lane, settle) {
+    const list = lane.waiters;
+    lane.waiters = [];
+    lane.driver = null;
     for (const waiter of list) {
       waiter.release();
       settle(waiter);
@@ -841,72 +1046,98 @@ export function createPlacesModule(ctx) {
   }
 
   /**
-   * Add a caller of `searchDebounced` to the waiting list. Its own `signal` rejects it alone, at
-   * once, with the `AbortError` of that signal; when it was the last caller waiting, the pending
-   * debounce and the search in flight are cancelled too.
+   * Stop everything in a lane (pending debounce, search in flight) and settle its callers.
+   * Effects: timer clear · net abort.
+   * @param {string} key
+   * @param {Lane} lane
+   * @param {unknown} error  abort reason of the search in flight
+   * @param {(waiter: Waiter) => void} settle
+   */
+  function cancelLane(key, lane, error, settle) {
+    lane.sequence += 1;
+    cancelPending(lane);
+    abortInflight(lane, error);
+    settleWaiters(lane, settle);
+    releaseLane(key, lane);
+  }
+
+  /**
+   * Add a caller of `searchDebounced` to a lane as its latest caller. When its own `signal`
+   * aborts it rejects at once with the `AbortError` of that signal: alone while a newer call
+   * drives the lane, together with the callers it superseded (and the pending / running search)
+   * when it is still the latest one — nothing is left to search for then.
+   * @param {string} key
+   * @param {Lane} lane
    * @param {AbortSignal|undefined} signal
    * @returns {Promise<Place[]>}
    */
-  function enlist(signal) {
+  function enlist(key, lane, signal) {
     return new Promise((resolve, reject) => {
       /** @type {Waiter} */
       const waiter = { resolve, reject, release: () => {} };
       if (signal) {
         const onAbort = () => {
-          waiters = waiters.filter((w) => w !== waiter);
-          reject(abortErrorOf(signal));
-          if (waiters.length === 0) {
-            // nobody is left to receive the result: drop the pending and the running search
-            runDebounced.cancel();
-            abortInflight('aborted');
+          const error = abortErrorOf(signal);
+          if (lane.driver === waiter) {
+            cancelLane(key, lane, error, (w) => w.reject(error));
+            return;
           }
+          lane.waiters = lane.waiters.filter((w) => w !== waiter);
+          reject(error);
         };
         signal.addEventListener('abort', onAbort, { once: true });
         waiter.release = () => signal.removeEventListener('abort', onAbort);
       }
-      waiters.push(waiter);
+      lane.waiters.push(waiter);
+      lane.driver = waiter;
     });
   }
 
-  const runDebounced = debounce(
-    (/** @type {string} */ query, /** @type {unknown} */ options, /** @type {unknown} */ opts) => {
-      const mine = sequence;
-      const controller = new AbortController();
-      inflight = controller;
-      /**
-       * Hand the outcome to the waiting callers, unless a newer call superseded this search
-       * meanwhile (the newer search settles them).
-       * @param {(waiter: Waiter) => void} settle
-       */
-      const finish = (settle) => {
-        if (inflight === controller) inflight = null;
-        if (mine === sequence) settleWaiters(settle);
-      };
-      Promise.resolve()
-        .then(() => {
-          const r = requestOpts(opts);
-          const signal = r.signal ? combineSignals(r.signal, controller.signal) : controller.signal;
-          return search(query, /** @type {PlaceSearchOptions} */ (options), { ...r, signal });
-        })
-        .then(
-          (places) => finish((w) => w.resolve(places.slice())),
-          (error) => finish((w) => w.reject(error))
-        );
-    },
-    DEBOUNCE_MS
-  );
+  /**
+   * The debounce of a lane elapsed: run the search of its latest call and hand the outcome to
+   * every waiting caller, unless a newer call superseded this search meanwhile (the newer search
+   * settles them). The request follows the lane's own abort handle only, and is therefore never
+   * shared with (nor able to fail) an identical read of another caller.
+   * @param {string} key
+   * @param {Lane} lane
+   */
+  function runLane(key, lane) {
+    timers.delete(lane.timer);
+    lane.timer = null;
+    const pending = lane.pending;
+    lane.pending = null;
+    if (!pending) {
+      releaseLane(key, lane);
+      return;
+    }
+    const mine = lane.sequence;
+    const controller = new AbortController();
+    lane.inflight = controller;
+    /** @param {(waiter: Waiter) => void} settle */
+    const finish = (settle) => {
+      if (lane.inflight === controller) lane.inflight = null;
+      if (mine === lane.sequence) settleWaiters(lane, settle);
+      releaseLane(key, lane);
+    };
+    runSearch(pending.input, { ...pending.opts, signal: controller.signal }).then(
+      (places) => finish((w) => w.resolve(places.map((p) => copyPlace(p)))),
+      (error) => finish((w) => w.reject(error))
+    );
+  }
 
   /**
-   * `search` behind a 200 ms trailing debounce. Calls made while one is waiting collapse into a
-   * single search with the latest arguments, and a debounced search still in flight is aborted by
-   * the next call. A superseded caller is not rejected: its promise settles with the outcome of
-   * the call that superseded it (results or error), so every pending promise ends up with the
-   * latest results. A query below 2 characters cancels what is pending and resolves every caller
-   * with `[]` at once. A caller whose own `opts.signal` aborts is rejected alone with
-   * `AbortError` (the signal of the latest call also aborts the shared search, and with it the
-   * callers it superseded); `destroy()` rejects pending callers with
-   * `AbortError{reason:'destroyed'}`. The debounce timer is the one of `utils/async.debounce`
-   * (global `setTimeout`).
+   * `search` behind a 200 ms trailing debounce, one lane per `opts.tag` (like `search.create`: a
+   * call supersedes only calls with the same tag, so two inputs that pass different tags never
+   * cancel each other; without a tag every call shares one lane). Calls made while one is waiting
+   * collapse into a single search with the latest arguments (as they were at call time), and a
+   * debounced search still in flight is aborted by the next call. A superseded caller is not
+   * rejected: its promise settles with the outcome of the call that superseded it (results or
+   * error), so every pending promise of a lane ends up with the latest results. A query below 2
+   * characters cancels what is pending and resolves every caller with `[]` at once. A caller whose
+   * own `opts.signal` aborts is rejected with `AbortError` — alone when a newer call superseded
+   * it, together with the callers it superseded when it is the latest one (the search is
+   * cancelled then); `destroy()` rejects pending callers with `AbortError{reason:'destroyed'}`.
+   * The timer is one of `ctx.timers`.
    * Effects: as `search` · timer.
    * @param {string} query
    * @param {PlaceSearchOptions} [options]
@@ -925,28 +1156,35 @@ export function createPlacesModule(ctx) {
     }
     if (destroyed) return Promise.reject(aborted('destroyed'));
     if (r.signal && r.signal.aborted) return Promise.reject(abortErrorOf(r.signal));
-    sequence += 1;
-    abortInflight('superseded');
+    const key = str(r.tag) || '';
+    const lane = laneFor(key);
     if (input.belowMin) {
-      runDebounced.cancel();
-      settleWaiters((w) => w.resolve([]));
+      cancelLane(key, lane, aborted('superseded'), (w) => w.resolve([]));
       return Promise.resolve([]);
     }
-    const promise = enlist(r.signal);
-    runDebounced(query, options, opts);
+    lane.sequence += 1;
+    cancelPending(lane);
+    abortInflight(lane, aborted('superseded'));
+    const promise = enlist(key, lane, r.signal);
+    lane.pending = { input, opts: snapshotOpts(r) };
+    const timer = ctx.timers.setTimeout(() => runLane(key, lane), DEBOUNCE_MS);
+    lane.timer = timer;
+    timers.add(timer);
     return promise;
   }
 
   // ── lookups by code ──
 
   /**
-   * Fetch one place by code (shared by `get` and `resolveMetro`, same URL and cache entry).
+   * Fetch one place by code. `get` and `resolveMetro` share the cache entry as long as their
+   * endpoint keys resolve to the same path (the default); an override of one gets its own entry.
    * @param {string} key  endpoint key
    * @param {IATA} code
    * @param {RequestOpts} opts
+   * @param {IndexUse} use
    * @returns {Promise<Place>}
    */
-  async function fetchPlace(key, code, opts) {
+  async function fetchPlace(key, code, opts, use) {
     const res = await read(key, { code }, {}, { name: 'place', ttlMs: DAY_MS }, opts);
     const place = toPlace(isPlainObject(res.data) ? { code, ...res.data } : undefined);
     if (!place) {
@@ -955,7 +1193,7 @@ export function createPlacesModule(ctx) {
         details: { code },
       });
     }
-    remember([place]);
+    remember([place], use);
     return place;
   }
 
@@ -972,9 +1210,10 @@ export function createPlacesModule(ctx) {
   async function get(code, opts = {}) {
     const c = requireIata(code, 'code');
     const r = requestOpts(opts);
-    const known = r.cache === false ? undefined : byCode()[c];
+    const use = indexUse(r);
+    const known = knownTo(r, use)[c];
     if (known) return copyPlace(known);
-    return fetchPlace('places.get', c, r);
+    return fetchPlace('places.get', c, r, use);
   }
 
   /**
@@ -1005,7 +1244,8 @@ export function createPlacesModule(ctx) {
     });
     if (issues.length > 0) fail(issues);
 
-    const known = r.cache === false ? INITIAL.byCode : byCode();
+    const use = indexUse(r);
+    const known = knownTo(r, use);
     const missing = wanted.filter((code) => !known[code]).sort();
     /** @type {Map<IATA, Place>} */
     const fetched = new Map();
@@ -1025,7 +1265,7 @@ export function createPlacesModule(ctx) {
       /** @type {Place[]} */
       const found = [];
       for (const res of answers) found.push(...placesOf(res.data));
-      remember(found);
+      remember(found, use);
       for (const place of found) {
         for (const airport of place.airports || []) {
           if (!fetched.has(airport.code)) fetched.set(airport.code, airport);
@@ -1036,8 +1276,9 @@ export function createPlacesModule(ctx) {
     /** @type {Record<IATA, Place>} */
     const out = {};
     for (const code of wanted) {
-      const place = known[code] ? copyPlace(known[code]) : fetched.get(code);
-      if (place) out[code] = place;
+      // every entry is the caller's own copy (an airport is also listed under its metro)
+      const place = known[code] || fetched.get(code);
+      if (place) out[code] = copyPlace(place);
     }
     return out;
   }
@@ -1056,10 +1297,11 @@ export function createPlacesModule(ctx) {
   async function resolveMetro(code, opts = {}) {
     const c = requireIata(code, 'code');
     const r = requestOpts(opts);
-    const known = r.cache === false ? undefined : byCode()[c];
+    const use = indexUse(r);
+    const known = knownTo(r, use)[c];
     const usable =
       known && (known.type === 'airport' || (known.airports && known.airports.length > 0));
-    const place = usable ? copyPlace(known) : await fetchPlace('places.resolveMetro', c, r);
+    const place = usable ? copyPlace(known) : await fetchPlace('places.resolveMetro', c, r, use);
     if (Array.isArray(place.airports) && place.airports.length > 0) return place.airports;
     return place.type === 'airport' ? [place] : [];
   }
@@ -1068,7 +1310,9 @@ export function createPlacesModule(ctx) {
 
   /**
    * Airports around a point or around another airport, nearest first, each with `distanceKm`.
-   * Effects: net `GET /v1/places/nearby` · storage cache (24 h) · state `places`.
+   * Around an airport code the answer is cached for 24 h; around a `{ lat, lng }` point (possibly
+   * the user's position) it is not written to the cache unless the caller asks with `opts.cache`.
+   * Effects: net `GET /v1/places/nearby` · storage cache (code origin only) · state `places`.
    * @param {IATA | { lat: number, lng: number }} origin
    * @param {{ radiusKm?: number, limit?: number }} [options]
    * @param {RequestOpts} [opts]
@@ -1080,6 +1324,7 @@ export function createPlacesModule(ctx) {
     const issues = [];
     /** @type {Record<string, unknown>} */
     const query = {};
+    let positioned = false;
     if (typeof origin === 'string') {
       const code = iata(origin);
       if (code) query.code = code;
@@ -1089,6 +1334,7 @@ export function createPlacesModule(ctx) {
       if (point) {
         query.lat = point.lat;
         query.lng = point.lng;
+        positioned = true;
       }
     } else {
       issues.push(issue('origin', 'type', 'origin must be an IATA code or { lat, lng }'));
@@ -1115,9 +1361,16 @@ export function createPlacesModule(ctx) {
     const r = requestOpts(opts);
     query.radiusKm = radiusKm;
     query.limit = limit;
-    const res = await read('places.nearby', undefined, query, { name: 'nearby', ttlMs: DAY_MS }, r);
+    const use = indexUse(r);
+    const res = await read(
+      'places.nearby',
+      undefined,
+      query,
+      { name: 'nearby', ttlMs: positioned ? 0 : DAY_MS },
+      r
+    );
     const list = placesOf(res.data).slice(0, limit);
-    remember(list);
+    remember(list, use);
     return list;
   }
 
@@ -1130,6 +1383,7 @@ export function createPlacesModule(ctx) {
    * @returns {Promise<{ lat: number, lng: number }|null>}
    */
   function currentPosition(signal) {
+    if (destroyed) return Promise.reject(aborted('destroyed'));
     const geo = geolocationApi();
     if (!geo) return Promise.resolve(null);
     if (signal && signal.aborted) return Promise.reject(abortErrorOf(signal));
@@ -1180,14 +1434,17 @@ export function createPlacesModule(ctx) {
    * browser), denied, fails or stays unanswered for 10 s it falls back to the IP lookup. `'auto'`
    * (default) never prompts: it uses the browser position only when the permission is already
    * granted, the IP lookup otherwise. Resolves `null` when the backend cannot place the caller
-   * (a `null` answer or a 404). Not cached by default. When `prefs.homeAirport` is still unset
-   * the code of the suggestion is written there.
+   * (a `null` answer, a 404, or an answer without an IATA code). Not cached by default (the
+   * answer is the caller's own, and the request may carry its position). When `prefs.homeAirport`
+   * is still unset the code of the suggestion is written there. Once the module is destroyed it
+   * rejects without prompting, and a suggestion that arrives after `destroy()` is not written.
    * Effects: net `GET /v1/places/geoip` · browser geolocation prompt · timer · state `places`,
    * `prefs.homeAirport` only if unset.
    * @param {{ via?: 'ip'|'geolocation'|'auto' }} [options]
    * @param {RequestOpts} [opts]
    * @returns {Promise<Place|null>}
    * @throws {ValidationError} for an unknown `via`
+   * @throws {AbortError} when the signal aborts or the module is destroyed
    */
   async function detectLocation(options = {}, opts = {}) {
     /** @type {ValidationIssue[]} */
@@ -1203,6 +1460,7 @@ export function createPlacesModule(ctx) {
     }
     if (issues.length > 0) fail(issues);
     const r = requestOpts(opts);
+    if (destroyed) throw aborted('destroyed'); // never prompt on behalf of a dead module
 
     /** @type {{ lat: number, lng: number }|null} */
     let position = null;
@@ -1210,6 +1468,7 @@ export function createPlacesModule(ctx) {
       position = await currentPosition(r.signal);
     }
     if (destroyed) throw aborted('destroyed');
+    const use = indexUse(r);
 
     /** @type {Record<string, unknown>} */
     const query = {};
@@ -1231,8 +1490,9 @@ export function createPlacesModule(ctx) {
     } catch (e) {
       if (!(e instanceof NotFoundError)) throw e;
     }
-    if (!place) return null;
-    remember([place]);
+    // a suggestion that is not an IATA code can neither be searched from nor kept as a preference
+    if (!place || !iata(place.code)) return null;
+    remember([place], use);
     if (!destroyed && ctx.store.hasSlice('prefs') && isNil(prefs().homeAirport)) {
       ctx.store.set('prefs', { homeAirport: place.code }, { action: 'places/detectLocation' });
     }
@@ -1270,6 +1530,7 @@ export function createPlacesModule(ctx) {
     if (limit !== undefined) query.limit = limit;
     if (issues.length > 0) fail(issues);
     const r = requestOpts(opts);
+    const use = indexUse(r);
     const res = await read(
       'places.popular',
       undefined,
@@ -1278,13 +1539,14 @@ export function createPlacesModule(ctx) {
       r
     );
     const list = placesOf(res.data);
-    remember(list);
+    remember(list, use);
     return limit === undefined ? list : list.slice(0, limit);
   }
 
   /**
-   * Popular routes (optionally from one origin) with an indicative price. A route whose ends come
-   * back as bare codes is hydrated through `getMany`.
+   * Popular routes (optionally from one origin) with an indicative price (normalised to the
+   * decimals of its currency; dropped when it is not a valid amount). A route whose ends come
+   * back as bare codes or trimmed records is hydrated through `getMany`.
    * Effects: net `GET /v1/routes/popular` (+ `GET /v1/places?codes=` for bare codes) · storage
    * cache (24 h) · state `places`.
    * @param {{ from?: IATA, limit?: number }} [options]
@@ -1309,6 +1571,7 @@ export function createPlacesModule(ctx) {
     if (limit !== undefined) query.limit = limit;
     if (issues.length > 0) fail(issues);
     const r = requestOpts(opts);
+    const use = indexUse(r);
     const res = await read(
       'places.popularRoutes',
       undefined,
@@ -1326,12 +1589,16 @@ export function createPlacesModule(ctx) {
       /** @type {Place} */ (x.origin),
       /** @type {Place} */ (x.destination),
     ]);
-    remember(ends);
+    remember(ends, use);
     const bare = [
       ...new Set(ends.filter((p) => !isFullPlace(p) && iata(p.code)).map((p) => p.code)),
     ];
-    const hydrated = bare.length > 0 ? await getMany(bare, derivedOpts(r)) : {};
-    const full = (/** @type {Place} */ p) => (isFullPlace(p) ? p : hydrated[p.code] || p);
+    /** @type {Map<string, Place>} */
+    const hydrated = new Map(
+      bare.length > 0 ? Object.entries(await getMany(bare, derivedOpts(r))) : []
+    );
+    const full = (/** @type {Place} */ p) =>
+      isFullPlace(p) || !hydrated.has(p.code) ? p : copyPlace(hydrated.get(p.code));
     const out = routes.map((x) => {
       /** @type {PopularRoute} */
       const route = {
@@ -1532,7 +1799,8 @@ export function createPlacesModule(ctx) {
       'places.exchangeRates',
       undefined,
       code ? { base: code } : {},
-      { name: 'fx', ttlMs: HOUR_MS, vary: '' },
+      // without a base the backend picks one from the currency the request carries
+      { name: 'fx', ttlMs: HOUR_MS, vary: code ? '' : 'c' },
       r
     );
     return toRates(res.data, code);
@@ -1626,19 +1894,20 @@ export function createPlacesModule(ctx) {
   // ── lifecycle ──
 
   /**
-   * Stop everything the module started: the pending debounce, the debounced search in flight and
-   * every request tagged `places` (callers reject with `AbortError{reason:'destroyed'}`), pending
-   * geolocation waits and their timers, the `prefs:change` listener. Idempotent.
+   * Stop everything the module started: the pending debounces, the debounced searches in flight
+   * and every request tagged `places` (callers reject with `AbortError{reason:'destroyed'}`),
+   * pending geolocation waits and their timers, the `prefs:change` listener. A request the caller
+   * tagged itself is left to finish, but its answer no longer writes the store. Idempotent.
    * Effects: timer clear · net abort tag `places`.
    * @returns {void}
    */
   function destroy() {
     if (destroyed) return;
     destroyed = true;
-    sequence += 1;
-    runDebounced.cancel();
-    abortInflight('destroyed');
-    settleWaiters((w) => w.reject(aborted('destroyed')));
+    for (const [key, lane] of Array.from(lanes)) {
+      cancelLane(key, lane, aborted('destroyed'), (w) => w.reject(aborted('destroyed')));
+    }
+    lanes.clear();
     for (const cancel of Array.from(geoWaits)) cancel();
     for (const timer of timers) ctx.timers.clearTimeout(timer);
     timers.clear();
