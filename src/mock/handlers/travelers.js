@@ -9,8 +9,11 @@
  * `travelers` collection of the mock db (`options.db`, else a private one), seeded once per db with
  * three profiles — a default adult, a child and an infant — unless records are there already; the
  * import route reads the `bookings` collection the booking handlers own (domain `Booking`s or
- * Amadeus flight orders), then `options.bookings`, whose default holds the ticketed‑order fixture
- * as `bkg_sample`. URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer
+ * Amadeus flight orders, converted through `fromTravelerRecord`), then `options.bookings`, whose
+ * default holds the ticketed‑order fixture as `bkg_sample`; a booking traveler that cannot be a
+ * `TravelerProfile` (no name, gender or date of birth) is skipped and counted in `meta.skipped`,
+ * and documents / loyalty accounts that are not valid are left out. Document ids are always issued
+ * here. URLs are `baseUrl` + the path of `createEndpoints().get(key)`; successes answer
  * `{ data, meta? }` envelopes with the shapes of `src/types.js`, failures RFC 9457
  * `application/problem+json` documents `{ type, title, status, detail, code, requestId }`. Error
  * scenarios: `/v1/me/*` without an `Authorization` header answers `401 UNAUTHENTICATED` (unless
@@ -22,8 +25,9 @@
  * CONFLICT`; `options.scenarios` (endpoint key or `'*'` → scenario) or the request header
  * `X-Mock-Scenario` select `server-error` (500), `unavailable` (503 + `Retry-After`),
  * `rate-limited` (429 + `Retry-After`) or `empty` (an empty list; ignored by routes that answer one
- * record). Dev / test only: no module‑level mutable state (everything lives in the db of one
- * `createHandlers()` call), never imported by `src/index.js`.
+ * record). Dev / test only: no module‑level mutable state (everything, the request counter
+ * included, lives in the db of one `createHandlers()` call), no route outside the `travelers.*`
+ * endpoint keys, never imported by `src/index.js`.
  */
 
 import { http, HttpResponse, delay } from 'msw';
@@ -189,7 +193,6 @@ export function createHandlers(options = {}) {
   const scenarios = isObject(o.scenarios) ? { ...o.scenarios } : {};
   const retryAfterSec =
     typeof o.retryAfterSec === 'number' && o.retryAfterSec >= 0 ? o.retryAfterSec : 1;
-  let requestSeq = 0;
 
   // ── state: the profiles, in the shared db ──
 
@@ -214,6 +217,8 @@ export function createHandlers(options = {}) {
               id: str(d.id) || newDocumentId(),
             }));
           }
+          if (!str(record.type) && isDate(record.dob)) record.type = typeFor(record.dob);
+          record.isDefault = record.isDefault === true;
           if (!str(record.updatedAt)) record.updatedAt = iso(now());
           collection.set(record.id, record);
         }
@@ -257,8 +262,7 @@ export function createHandlers(options = {}) {
    * @param {Record<string, string>} [headers]
    */
   function problem(request, status, code, detail, extensions = {}, headers = {}) {
-    requestSeq += 1;
-    const requestId = request.headers.get('x-request-id') || `req_mock_${requestSeq}`;
+    const requestId = request.headers.get('x-request-id') || db.nextId('req_mock');
     return HttpResponse.json(
       {
         type: `${DEFAULT_BASE_URL}/problems/${code.toLowerCase().replace(/_/g, '-')}`,
@@ -560,18 +564,28 @@ export function createHandlers(options = {}) {
   }
 
   /**
-   * Apply a (validated) body to a profile record: `null` clears a field, documents get ids, airline
-   * codes are upper‑cased, `updatedAt` is stamped.
+   * Apply a (validated) body to a profile record: `null` clears a field, documents keep the id they
+   * had on this profile and get a new one otherwise (ids are issued here, never by the client),
+   * airline codes are upper‑cased, `updatedAt` is stamped.
    * @param {Record<string, any>} target @param {Record<string, any>} body
    */
   function assign(target, body) {
+    const onFile = new Set(
+      (Array.isArray(target.documents) ? target.documents : []).map((d) => d.id)
+    );
     for (const [key, value] of Object.entries(body)) {
       if (READ_ONLY.includes(key)) continue;
       if (value === null || value === undefined) delete target[key];
       else target[key] = copy(value);
     }
     if (Array.isArray(target.documents)) {
-      target.documents = target.documents.map((d) => ({ ...d, id: str(d.id) || newDocumentId() }));
+      const kept = new Set();
+      target.documents = target.documents.map((d) => {
+        const own = str(d.id) && onFile.has(d.id) && !kept.has(d.id);
+        const id = own ? d.id : newDocumentId();
+        kept.add(id);
+        return { ...d, id };
+      });
     }
     if (Array.isArray(target.loyalty)) {
       target.loyalty = target.loyalty.map((a) => ({
@@ -659,22 +673,43 @@ export function createHandlers(options = {}) {
   }
 
   /**
-   * Save a booking traveler: a profile of the same person is completed (documents by type + number,
-   * loyalty by airline), anyone else becomes a new profile.
+   * What a booking traveler would be saved as: the fields a profile takes, without the documents
+   * and loyalty accounts the profile routes would refuse (at most ten accounts). `null` for a
+   * traveler who cannot be a `TravelerProfile` at all (no name, gender or date of birth).
    * @param {Record<string, any>} traveler
-   * @returns {{ profile: TravelerProfile, created: boolean }}
+   * @returns {Record<string, any>|null}
    */
-  function importTraveler(traveler) {
+  function importBody(traveler) {
     /** @type {Record<string, any>} */
     const body = {};
     for (const [key, value] of Object.entries(traveler)) {
       if (!BOOKING_ONLY.includes(key) && !READ_ONLY.includes(key)) body[key] = value;
     }
-    const existing = [...profiles().values()].find((p) => personKey(p) === personKey(body));
-    if (!existing) {
-      rejectOverLimit();
-      return { profile: insert(body), created: true };
-    }
+    if (Array.isArray(body.documents)) {
+      body.documents = body.documents.filter((d) => documentErrors(d, '', false).length === 0);
+    } else delete body.documents;
+    if (Array.isArray(body.loyalty)) {
+      body.loyalty = body.loyalty
+        .filter((a) => loyaltyErrors(a, '').length === 0)
+        .slice(0, MAX_LOYALTY);
+    } else delete body.loyalty;
+    return profileErrors(body, false).length > 0 ? null : body;
+  }
+
+  /** @param {Record<string, any>} body @returns {TravelerProfile|undefined} the saved profile of the same person */
+  function samePerson(body) {
+    return [...profiles().values()].find((p) => personKey(p) === personKey(body));
+  }
+
+  /**
+   * Save an import body: a profile of the same person is completed (documents by type + number,
+   * loyalty by airline), anyone else becomes a new profile.
+   * @param {Record<string, any>} body
+   * @returns {{ profile: TravelerProfile, created: boolean }}
+   */
+  function importTraveler(body) {
+    const existing = samePerson(body);
+    if (!existing) return { profile: insert(body), created: true };
     /** @type {Record<string, any>} */
     const patch = {};
     const documents = Array.isArray(existing.documents) ? copy(existing.documents) : [];
@@ -749,11 +784,20 @@ export function createHandlers(options = {}) {
         }
         chosen = travelers.filter((t) => wanted.includes(t.id) || wanted.includes(t.slotId));
       }
-      const results = chosen.map(importTraveler);
+      const bodies = chosen.map(importBody).filter((body) => body !== null);
+      // All or nothing: the limit is checked before the first profile is touched.
+      const fresh = new Set(bodies.filter((body) => !samePerson(body)).map(personKey));
+      if (profiles().size + fresh.size > maxProfiles) {
+        throw new Reply(409, 'CONFLICT', `No more than ${maxProfiles} travelers can be saved`, {
+          limit: maxProfiles,
+        });
+      }
+      const results = bodies.map(importTraveler);
       return ok(copy(results.map((r) => r.profile)), 201, {
         bookingId,
         created: results.filter((r) => r.created).length,
         updated: results.filter((r) => !r.created).length,
+        skipped: chosen.length - bodies.length,
       });
     },
     true
@@ -900,7 +944,7 @@ export function createHandlers(options = {}) {
     if (!airline || !AIRLINE_RE.test(airline)) {
       throw invalid([
         {
-          code: 'required',
+          code: airline ? 'pattern' : 'required',
           detail: 'airline must be a 2-character airline code',
           source: { parameter: 'airline' },
         },

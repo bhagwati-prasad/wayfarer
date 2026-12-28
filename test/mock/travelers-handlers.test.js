@@ -304,6 +304,34 @@ describe('profiles', () => {
     expect((await call('POST', '/v1/me/travelers', { body: PRIYA })).json.data.id).toBe('trv_5');
   });
 
+  it('issues the document ids itself, keeping only those the profile already had', async () => {
+    const created = await call('POST', '/v1/me/travelers', {
+      body: { ...PRIYA, documents: [{ ...PASSPORT, id: 'doc_1' }] },
+    });
+    const [first] = created.json.data.documents;
+    // doc_1 belongs to trv_1: a client cannot claim it
+    expect(first.id).toMatch(/^doc_/);
+    expect(first.id).not.toBe('doc_1');
+    const visa = { type: 'visa', number: 'V1234567', issuingCountry: 'US', expiry: '2030-01-01' };
+    const patched = await call('PATCH', `/v1/me/travelers/${created.json.data.id}`, {
+      body: {
+        documents: [
+          first,
+          { ...visa, id: 'doc_2' },
+          { ...PASSPORT, number: 'M7654321', id: first.id },
+        ],
+      },
+    });
+    const ids = patched.json.data.documents.map((d) => d.id);
+    expect(ids[0]).toBe(first.id);
+    expect(new Set(ids).size).toBe(3);
+    expect(ids).not.toContain('doc_2');
+    const everyId = [...db.collection('travelers').values()].flatMap((p) =>
+      (p.documents || []).map((d) => d.id)
+    );
+    expect(new Set(everyId).size).toBe(everyId.length);
+  });
+
   it('derives the passenger type and keeps exactly one default', async () => {
     const infant = await call('POST', '/v1/me/travelers', {
       body: {
@@ -546,6 +574,10 @@ describe('loyalty', () => {
     const missing = await call('DELETE', '/v1/me/travelers/trv_1/loyalty');
     expectProblem(missing, 422, 'VALIDATION_FAILED');
     expect(pointers(missing)).toEqual(['airline:required']);
+    const malformed = await call('DELETE', '/v1/me/travelers/trv_1/loyalty?airline=BAW');
+    expectProblem(malformed, 422, 'VALIDATION_FAILED');
+    expect(pointers(malformed)).toEqual(['airline:pattern']);
+    expect(db.collection('travelers').get('trv_1').loyalty).toHaveLength(1);
 
     for (const airline of ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9']) {
       expect(
@@ -581,7 +613,12 @@ describe('import from a booking', () => {
       body: { bookingId: 'bkg_sample' },
     });
     expect(res.status).toBe(201);
-    expect(res.json.meta).toEqual({ bookingId: 'bkg_sample', created: 1, updated: 3 });
+    expect(res.json.meta).toEqual({
+      bookingId: 'bkg_sample',
+      created: 1,
+      updated: 3,
+      skipped: 0,
+    });
     res.json.data.forEach(expectProfile);
     expect(res.json.data.map((p) => [p.id, p.firstName])).toEqual([
       ['trv_1', 'Rohan'],
@@ -664,6 +701,41 @@ describe('import from a booking', () => {
     ).toEqual([]);
   });
 
+  it('skips travelers that cannot be a profile and leaves invalid documents and accounts out', async () => {
+    backend();
+    db.collection('bookings').set('bkg_odd', {
+      id: 'bkg_odd',
+      travelers: [
+        // no gender, no date of birth: not a TravelerProfile
+        { id: 'p1', slotId: 's1', type: 'ADT', firstName: 'Nameless', lastName: 'Guest' },
+        {
+          id: 'p2',
+          slotId: 's2',
+          type: 'ADT',
+          ...PRIYA,
+          documents: [
+            { ...PASSPORT, id: 'doc_1' },
+            { type: 'passport', number: 'X1' },
+            'not a document',
+          ],
+          loyalty: [{ airline: 'BA', number: '12AB' }, { airline: 'TK', number: 'TK-1' }, null],
+        },
+      ],
+    });
+    const res = await call('POST', '/v1/me/travelers/import', { body: { bookingId: 'bkg_odd' } });
+    expect(res.status).toBe(201);
+    expect(res.json.meta).toEqual({ bookingId: 'bkg_odd', created: 1, updated: 0, skipped: 1 });
+    expect(res.json.data).toHaveLength(1);
+    const [profile] = res.json.data;
+    expectProfile(profile);
+    expect(profile.firstName).toBe('Priya');
+    expect(profile.documents.map((d) => d.number)).toEqual(['M1234567']);
+    // the id is issued here: the booking's own would collide with the seeded doc_1
+    expect(profile.documents[0].id).not.toBe('doc_1');
+    expect(profile.loyalty).toEqual([{ airline: 'TK', number: 'TK-1' }]);
+    expect(db.collection('travelers').size).toBe(4);
+  });
+
   it('rejects a missing booking id, an unknown selection and too many profiles', async () => {
     backend({ maxProfiles: 3 });
     expect(pointers(await call('POST', '/v1/me/travelers/import', { body: {} }))).toEqual([
@@ -688,12 +760,14 @@ describe('import from a booking', () => {
       404,
       'NOT_FOUND'
     );
-    // Priya would be a fourth profile
-    expectProblem(
-      await call('POST', '/v1/me/travelers/import', { body: { bookingId: 'bkg_sample' } }),
-      409,
-      'CONFLICT'
-    );
+    // Priya would be a fourth profile: the import is refused as a whole, nothing is half saved
+    const before = JSON.stringify([...db.collection('travelers').values()]);
+    const full = await call('POST', '/v1/me/travelers/import', {
+      body: { bookingId: 'bkg_sample' },
+    });
+    expectProblem(full, 409, 'CONFLICT');
+    expect(full.json.limit).toBe(3);
+    expect(JSON.stringify([...db.collection('travelers').values()])).toBe(before);
   });
 });
 
@@ -949,6 +1023,45 @@ describe('options', () => {
     // a reset db is seeded again on the next request
     shared.reset();
     expect(await ids('https://b.example.test')).toEqual(['trv_1', 'trv_2', 'trv_3']);
+  });
+
+  it('keeps its request counter in the db, so ids stay unique across backends that share one', async () => {
+    const shared = createMockDb({ now: () => NOW });
+    server.use(...createHandlers({ db: shared, baseUrl: 'https://a.example.test' }));
+    server.use(...createHandlers({ db: shared, baseUrl: 'https://b.example.test' }));
+    const ids = [];
+    for (const base of ['https://a.example.test', 'https://b.example.test']) {
+      const res = await call('GET', '/v1/me/travelers/trv_9', { base });
+      expectProblem(res, 404, 'NOT_FOUND');
+      ids.push(res.json.requestId);
+    }
+    expect(ids).toEqual(['req_mock_1', 'req_mock_2']);
+    // a reset db starts over, like every other sequence of the backend
+    shared.reset();
+    expect(
+      (await call('GET', '/v1/me/travelers/trv_9', { base: 'https://a.example.test' })).json
+        .requestId
+    ).toBe('req_mock_1');
+  });
+
+  it('completes seeded profiles: passenger type from the date of birth, a boolean default flag', async () => {
+    server.use(
+      ...createHandlers({
+        now: () => NOW,
+        profiles: [
+          { firstName: 'Asha', lastName: 'Rao', gender: 'F', dob: '1985-01-01', isDefault: 'yes' },
+          { firstName: 'Ira', lastName: 'Rao', gender: 'F', dob: '2020-06-01' },
+          'not a profile',
+        ],
+      })
+    );
+    const list = await call('GET', '/v1/me/travelers');
+    expect(list.json.data).toHaveLength(2);
+    list.json.data.forEach(expectProfile);
+    expect(list.json.data.map((p) => [p.id, p.type, p.isDefault])).toEqual([
+      ['trv_1', 'ADT', false],
+      ['trv_2', 'CHD', false],
+    ]);
   });
 
   it('ignores malformed options', async () => {

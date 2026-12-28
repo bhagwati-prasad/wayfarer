@@ -8,17 +8,27 @@
  * slice `{ profiles, loaded, drafts }` plus the memory‑only `draftSecrets` (documents, known‑traveler
  * / redress numbers and discount cards of a draft), so that `drafts` — the only part persisted, to
  * session storage and only when `config.persist.drafts` is on — never carries a travel document.
- * It must not: reach the network other than through `ctx.http` and the `travelers.*` endpoint keys,
- * import another domain module (siblings are reached through the store, read‑only), keep
- * module‑level mutable state, start timers, log through `console`, persist documents or throw
- * anything but the classes of `errors/index.js`. Profile requests carry the `travelers` tag and are
- * aborted — and their late answers kept out of the store — when the signed‑in user changes.
+ * Every request runs under an abort signal of the module: a change of the signed‑in user (or
+ * `destroy()`) stops the profile requests whatever tag the caller gave them, and an answer that
+ * still arrives is rejected, never stored or handed out. Answers reach the store in the order their
+ * requests were issued ("last issued wins" per profile), so a slow list or read never undoes a
+ * later change. It must not: reach the network other than through `ctx.http` and the `travelers.*`
+ * endpoint keys, let a profile answer into the HTTP cache (it is backed by storage, profiles are
+ * PII), import another domain module (siblings are reached through the store, read‑only), keep
+ * module‑level mutable state, start timers, log through `console`, persist documents, keep the
+ * drafts of a customer who signed out, or throw anything but the classes of `errors/index.js`.
  */
 
-import { AbortError, ApiError, ValidationError } from '../errors/index.js';
+import { AbortError, ApiError, NotFoundError, ValidationError } from '../errors/index.js';
+import { combineSignals } from '../utils/async.js';
 import { ageAt as ageAtDate, paxTypeForAge, today as todayIn } from '../utils/datetime.js';
-import { clone, deepFreeze, isPlainObject } from '../utils/object.js';
-import { isNameValid, schemas, validate as runSchema } from '../utils/validation.js';
+import { clone, deepFreeze, isPlainObject, stableStringify } from '../utils/object.js';
+import {
+  isNameValid,
+  schemas,
+  travelerMatchesSlot,
+  validate as runSchema,
+} from '../utils/validation.js';
 
 /** @typedef {import('../types.js').AgeRules} AgeRules */
 /** @typedef {import('../types.js').Contact} Contact */
@@ -56,8 +66,11 @@ import { isNameValid, schemas, validate as runSchema } from '../utils/validation
  * @typedef {Object} TravelerValidationOptions
  * @property {TravelerRequirements|Partial<TravelerRequirements>} [requirements]  `itinerary.requirements()`.
  * @property {Partial<PassengerSlot>} [slot]  Slot the traveler fills (its `type` wins over `traveler.type`).
- * @property {DateStr} [travelDate]  Departure date of the first segment.
- * @property {DateStr} [lastTravelDate]  Departure date of the last segment (defaults to `travelDate`).
+ * @property {DateStr} [travelDate]  Departure date of the first segment: ages are taken here
+ *   unless `requirements.ageRules.refDate` is `'return'`.
+ * @property {DateStr} [lastTravelDate]  Departure date of the last segment (defaults to
+ *   `travelDate`): documents must still be valid then, and ages are taken here when
+ *   `requirements.ageRules.refDate` is `'return'`.
  * @property {boolean} [international]  The itinerary crosses a border.
  */
 
@@ -129,9 +142,9 @@ import { isNameValid, schemas, validate as runSchema } from '../utils/validation
 // ── constants ────────────────────────────────────────────────────────────────────────────────────
 
 const SLICE = 'travelers';
-/** Tag of the profile requests (`/v1/me/travelers…`): aborted when the signed‑in user changes. */
+/** Default tag of the profile requests (`/v1/me/travelers…`); a caller's own `opts.tag` wins. */
 const TAG = 'travelers';
-/** Tag of the public reference lookups (programmes, SSR, meals): only `destroy()` aborts them. */
+/** Default tag of the public reference lookups (programmes, SSR, meals). */
 const REFERENCE_TAG = 'travelers.reference';
 /** How long a reference list is served from memory / the HTTP cache before it is fetched again. */
 const REFERENCE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -419,9 +432,10 @@ function profileBody(input) {
 /**
  * The requirements a traveler is validated against: the per‑traveler rules of the slot (when the
  * backend sent some) take the place of the per‑type ones, an itinerary without document rules gets
- * a permissive one that also accepts visas, a driving licence is never accepted across a border,
- * and — only when no requirements are known at all — an international trip asks for an identity
- * document and the nationality.
+ * a permissive one that also accepts visas, a driving licence is never accepted across a border (a
+ * rule left without any type by that falls back to passport / identity card / visa), and — only
+ * when no requirements are known at all — an international trip asks for an identity document and
+ * the nationality.
  * @param {Record<string, any>|undefined} requirements
  * @param {PaxType|undefined} type
  * @param {Partial<PassengerSlot>|undefined} slot
@@ -456,10 +470,16 @@ function effectiveRequirements(requirements, type, slot, international) {
       },
     ];
   } else if (international) {
-    documents = documents.map((rule) => ({
-      ...rule,
-      types: (Array.isArray(rule.types) ? rule.types : []).filter((t) => t !== 'driving_licence'),
-    }));
+    documents = documents.map((rule) => {
+      const types = (Array.isArray(rule.types) ? rule.types : []).filter(
+        (t) => t !== 'driving_licence'
+      );
+      // No type left would read as "any document": the licence must stay out.
+      return {
+        ...rule,
+        types: /** @type {any} */ (types.length > 0 ? types : [...TRAVEL_DOCUMENT_TYPES]),
+      };
+    });
   }
   if (type) perType[type] = { fields, documents };
   out.perType = perType;
@@ -610,7 +630,8 @@ function extraTravelerIssues(t, rules, env) {
     if (!code) return;
     const upper = code.toUpperCase();
     const known = env.assistance ? env.assistance.has(upper) : CODE_RE.test(code);
-    if (!known) out.push(issue(`assistance[${i}]`, 'assistanceCode', { code }));
+    // What was typed is not echoed: it may be free text about the traveler's health.
+    if (!known) out.push(issue(`assistance[${i}]`, 'assistanceCode'));
     if (seenCodes.has(upper)) {
       out.push(issue(`assistance[${i}]`, 'duplicate', { of: seenCodes.get(upper) }));
     } else seenCodes.set(upper, i);
@@ -621,7 +642,7 @@ function extraTravelerIssues(t, rules, env) {
   if (meal) {
     const upper = meal.toUpperCase();
     const known = env.meals ? env.meals.has(upper) : CODE_RE.test(meal);
-    if (!known) out.push(issue('mealPref', 'mealCode', { code: meal }));
+    if (!known) out.push(issue('mealPref', 'mealCode'));
   }
   return out;
 }
@@ -659,21 +680,34 @@ function travelerIssues(traveler, options, env) {
       },
     ]);
   }
-  // Ages and document validity are taken at the departure date of the last segment: an infant or a
-  // child must still fit its band, and a document still be valid, when the last flight leaves.
-  const refDate = lastTravelDate || travelDate;
+  // A document must still be valid when the last flight leaves. Ages are taken where the age rules
+  // say (`AgeRules.refDate`): at the departure of the trip, or — `'return'` — of its last segment.
+  const lastDate = lastTravelDate || travelDate;
+  const firstDate = travelDate || lastTravelDate;
+  const ageRules =
+    requirements && isPlainObject(requirements.ageRules) ? requirements.ageRules : undefined;
+  const ageDate = ageRules && ageRules.refDate === 'return' ? lastDate : firstDate;
   const source = isPlainObject(traveler) ? traveler : undefined;
   const type = paxTypeOf(slot && slot.type) || paxTypeOf(source && source.type);
   const effective = effectiveRequirements(requirements, type, slot, o.international === true);
 
   /** @type {import('../utils/validation.js').ValidationContext} */
   const context = { today: env.today };
-  if (refDate) context.travelDate = refDate;
-  const issues = runSchema(
+  if (lastDate) context.travelDate = lastDate;
+  let issues = runSchema(
     schemas.traveler(effective.requirements, type),
     traveler,
     context
   ).issues.slice();
+  if (source && type && ageDate && ageDate !== lastDate) {
+    // The schema knows one travel date (the documents'): the age check is redone at its own.
+    issues = issues.filter((it) => !(it.path === 'dob' && it.code === 'ageForType'));
+    if (isDateStr(source.dob) && source.dob <= env.today) {
+      for (const it of travelerMatchesSlot(source, { type }, ageRules, ageDate)) {
+        issues.push(issue(it.path, it.code, it.params));
+      }
+    }
+  }
   if (source) {
     issues.push(
       ...extraTravelerIssues(
@@ -683,7 +717,7 @@ function travelerIssues(traveler, options, env) {
           requirements: effective.requirements,
           documents: effective.documents,
           // A senior fare needs the age when the trip starts.
-          seniorDate: travelDate || refDate,
+          seniorDate: firstDate,
         },
         env
       )
@@ -1105,10 +1139,12 @@ function compileProgrammes(programmes) {
  * Create the `travelers` module (`client.travelers`). Registers the `travelers` slice (flagged
  * `secret`, so traveler PII stays out of `store.snapshot()` and devtools payloads; `drafts` is
  * persisted to session storage only when `config.persist.drafts` is on) and listens to
- * `auth:login|logout|expired` to drop the profiles of a previous user. The profile functions are
- * guarded under `travelers.<fn>` (`'auth'` by default); the pure helpers, the drafts and the
- * reference lookups stay `'open'` unless the access policy names them explicitly (docs/api/01-core.md
- * §1.1). Effects: state `travelers` (initial / hydrate) · listeners on `ctx.events` until `destroy()`.
+ * `auth:login|logout|expired`: the profiles of a previous user are dropped and their requests
+ * aborted, and the drafts go with a sign‑out or when another known user signs in (they survive a
+ * guest signing in and an expired session of the same user). The profile functions are guarded
+ * under `travelers.<fn>` (`'auth'` by default); the pure helpers, the drafts and the reference
+ * lookups stay `'open'` unless the access policy names them explicitly (docs/api/01-core.md §1.1).
+ * Effects: state `travelers` (initial / hydrate) · listeners on `ctx.events` until `destroy()`.
  * @param {import('../core/context.js').ModuleContext} ctx
  * @returns {TravelersApi}
  */
@@ -1123,8 +1159,26 @@ export function createTravelersModule(ctx) {
   });
 
   let destroyed = false;
-  /** Bumped when the signed‑in user changes: an answer of an older generation never reaches the store. */
+  /** Bumped when the signed‑in user changes: an answer of an older generation is never used. */
   let generation = 0;
+  /**
+   * Abort handles of the module's requests in flight (`profile`: a `/v1/me/travelers…` request,
+   * which belongs to the signed‑in user).
+   * @type {Set<{ controller: AbortController, profile: boolean }>}
+   */
+  const inflight = new Set();
+  /** Number of the profile request issued last: answers are stored in issue order, not arrival order. */
+  let issued = 0;
+  /** Issue number of the latest‑issued list in the store: it decided about every profile then. */
+  let listAt = 0;
+  /**
+   * Per profile id, the issue number of the request whose answer wrote — or removed — it after
+   * that list was asked for.
+   * @type {Map<string, number>}
+   */
+  const writtenAt = new Map();
+  /** The latest‑issued request that said which profile is the default (`''`: none / unknown). */
+  let defaultAt = { seq: 0, id: '' };
   /**
    * Reference lists fetched so far, with the locale their labels came in.
    * @type {Map<string, { at: number, locale: string, value: any, compiled?: any }>}
@@ -1148,23 +1202,44 @@ export function createTravelersModule(ctx) {
   }
 
   let owner = sessionKey();
+  /** The known user who was signed in last: the drafts in the slice were typed in their session. */
+  let draftOwner = owner || null;
 
-  /** Another user (or nobody) is signed in now: forget the profiles of the previous one. */
-  function onSessionChange() {
+  /**
+   * The session changed. Another user (or nobody) is signed in now: forget the profiles of the
+   * previous one and stop their requests. A sign‑out, or the arrival of another known user, also
+   * takes the drafts — they hold what the previous customer typed.
+   * @param {{ type?: string }} [event]
+   */
+  function onSessionChange(event) {
+    const type = isPlainObject(event) ? event.type : undefined;
     const next = sessionKey();
-    if (next === owner) return;
+    const signedOut = type === 'auth:logout';
+    // A login whose user is unknown cannot be told from another user's.
+    const replaced = signedOut || next !== owner || (next === '' && type === 'auth:login');
+    if (!replaced) return;
+    const stranger = Boolean(next) && draftOwner !== null && next !== draftOwner;
     owner = next;
+    if (signedOut) draftOwner = null;
+    else if (next) draftOwner = next;
     generation += 1;
-    try {
-      ctx.http.abort(TAG, 'session_changed');
-    } catch {
-      // nothing in flight to abort
-    }
-    commit(
-      (s) =>
-        s.loaded || s.profiles.length > 0 ? { ...s, profiles: INITIAL.profiles, loaded: false } : s,
-      'travelers/session'
-    );
+    abortRequests('session_changed', true);
+    writtenAt.clear();
+    listAt = issued;
+    defaultAt = { seq: issued, id: '' };
+    const dropDrafts = signedOut || stranger;
+    commit((s) => {
+      const hadProfiles = s.loaded || s.profiles.length > 0;
+      const hadDrafts =
+        dropDrafts && Object.keys(s.drafts).length + Object.keys(s.draftSecrets).length > 0;
+      if (!hadProfiles && !hadDrafts) return s;
+      return {
+        ...s,
+        profiles: INITIAL.profiles,
+        loaded: false,
+        ...(hadDrafts ? { drafts: INITIAL.drafts, draftSecrets: INITIAL.draftSecrets } : {}),
+      };
+    }, 'travelers/session');
   }
 
   const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
@@ -1201,32 +1276,93 @@ export function createTravelersModule(ctx) {
     );
   }
 
-  /** @param {number} gen @returns {boolean} whether an answer started at `gen` may still be stored */
-  function isCurrent(gen) {
-    return !destroyed && gen === generation;
+  /** @returns {number} the issue number of the profile request that is about to be sent */
+  function nextIssue() {
+    issued += 1;
+    return issued;
   }
 
   /**
-   * Insert or replace profiles; when one of them is the default, the others stop being it.
-   * @param {Readonly<TravelerProfile>[]} list @param {string} action
+   * Write answered profiles to the store, "last issued wins" per profile: a profile that a
+   * later‑issued request already wrote, removed or — a list — did not hold is left as it is, so a
+   * slow answer never undoes a newer one. A `whole` answer (the list) replaces everything else and
+   * marks the slice loaded. Exactly one profile is the default: the one named by the latest‑issued
+   * request that named any (`makeDefault`, else an answered profile flagged `isDefault`).
+   * @param {Readonly<TravelerProfile>[]} answered
+   * @param {number} seq  issue number of the answered request
+   * @param {string} action
+   * @param {{ whole?: boolean, makeDefault?: string }} [how]
    */
-  function putProfiles(list, action) {
-    commit((s) => {
-      const next = s.profiles.slice();
-      for (const profile of list) {
-        const at = next.findIndex((p) => p.id === profile.id);
-        if (at >= 0) next[at] = profile;
-        else next.push(profile);
+  function storeProfiles(answered, seq, action, how = {}) {
+    const whole = how.whole === true;
+    const overtaken = (/** @type {string} */ id) =>
+      (writtenAt.has(id) ? /** @type {number} */ (writtenAt.get(id)) : listAt) > seq;
+    const applied = answered.filter((p) => !overtaken(p.id));
+    if (!whole && !how.makeDefault && applied.length === 0) return;
+    const stored = slice().profiles;
+    /** @type {Readonly<TravelerProfile>[]} */
+    let next;
+    if (whole) {
+      const byId = new Map(stored.map((p) => [p.id, p]));
+      const listed = new Set(answered.map((p) => p.id));
+      next = [];
+      for (const p of answered) {
+        // Written since by a later request: that version stands. Removed since: it stays out.
+        const kept = overtaken(p.id) ? byId.get(p.id) : p;
+        if (kept) next.push(kept);
       }
-      const defaults = list.filter((p) => p.isDefault === true);
-      const chosen = defaults.length ? defaults[defaults.length - 1].id : null;
-      const profiles = chosen
-        ? next.map((p) =>
-            p.id !== chosen && p.isDefault === true ? deepFreeze({ ...p, isDefault: false }) : p
-          )
-        : next;
-      return { ...s, profiles: Object.freeze(profiles) };
-    }, action);
+      // Saved or read after the list was asked for.
+      for (const p of stored) if (!listed.has(p.id) && overtaken(p.id)) next.push(p);
+    } else {
+      next = stored.slice();
+      for (const p of applied) {
+        const at = next.findIndex((q) => q.id === p.id);
+        if (at >= 0) next[at] = p;
+        else next.push(p);
+      }
+    }
+    for (const p of applied) writtenAt.set(p.id, seq);
+    if (whole && seq > listAt) {
+      // The list speaks for every profile as of `seq`: older marks have done their job.
+      listAt = seq;
+      for (const [id, at] of writtenAt) if (at <= seq) writtenAt.delete(id);
+    }
+    if (seq > defaultAt.seq) {
+      const claims = applied.filter((p) => p.isDefault === true);
+      if (how.makeDefault) defaultAt = { seq, id: how.makeDefault };
+      else if (claims.length > 0) defaultAt = { seq, id: claims[claims.length - 1].id };
+      else if (whole || applied.some((p) => p.id === defaultAt.id)) defaultAt = { seq, id: '' };
+    }
+    if (defaultAt.id) {
+      const chosen = defaultAt.id;
+      next = next.map((p) =>
+        (p.isDefault === true) === (p.id === chosen)
+          ? p
+          : deepFreeze({ ...p, isDefault: p.id === chosen })
+      );
+    }
+    const profiles = Object.freeze(next);
+    commit((s) => (whole ? { ...s, profiles, loaded: true } : { ...s, profiles }), action);
+  }
+
+  /**
+   * A profile is gone on the backend (deleted, or a request for it answered "not found"): drop it
+   * from the store and keep the answer of every request issued so far from bringing it back.
+   * @param {string} id @param {string} action
+   * @returns {boolean} whether the store held it
+   */
+  function forgetProfile(id, action) {
+    const mark = nextIssue();
+    writtenAt.set(id, mark);
+    if (defaultAt.id === id) defaultAt = { seq: mark, id: '' };
+    const held = slice().profiles.some((p) => p.id === id);
+    if (held) {
+      commit(
+        (s) => ({ ...s, profiles: Object.freeze(s.profiles.filter((p) => p.id !== id)) }),
+        action
+      );
+    }
+    return held;
   }
 
   /** @param {string} id @returns {Readonly<TravelerProfile>|undefined} the cached profile */
@@ -1241,21 +1377,116 @@ export function createTravelersModule(ctx) {
 
   // ── plumbing ──
 
+  /** @param {string} reason @returns {AbortError} */
+  function aborted(reason) {
+    return new AbortError(
+      reason === 'destroyed'
+        ? 'The travelers module was destroyed'
+        : 'The signed-in user changed while the travelers request was running',
+      { reason }
+    );
+  }
+
   /** @throws {AbortError} once the module is destroyed */
   function alive() {
-    if (destroyed) {
-      throw new AbortError('The travelers module was destroyed', { reason: 'destroyed' });
+    if (destroyed) throw aborted('destroyed');
+  }
+
+  /**
+   * @param {number} gen  the generation a piece of work started in
+   * @throws {AbortError} when the module was destroyed or the signed‑in user changed since
+   */
+  function current(gen) {
+    alive();
+    if (gen !== generation) throw aborted('session_changed');
+  }
+
+  /**
+   * Abort the module's requests in flight (only the profile ones with `profileOnly`), each with an
+   * `AbortError` of its own carrying `reason`.
+   * @param {string} reason @param {boolean} profileOnly
+   */
+  function abortRequests(reason, profileOnly) {
+    for (const entry of Array.from(inflight)) {
+      if (profileOnly && !entry.profile) continue;
+      inflight.delete(entry);
+      try {
+        entry.controller.abort(aborted(reason));
+      } catch {
+        // a listener of the signal failed: the request is aborted all the same
+      }
     }
   }
 
   /**
-   * Options of one request: the module tag, then the caller's `RequestOpts`, then what the call fixes.
+   * Send one request and hand its outcome back only while it still belongs. The request runs under
+   * an abort signal of the module (next to the caller's `opts.signal`), so `destroy()` — and, for a
+   * profile request, a change of the signed‑in user — stops it whatever tag it carries, even
+   * before it reaches the network (it would otherwise leave with the next user's credentials); an
+   * answer or failure that still arrives afterwards is replaced by an `AbortError`.
+   * @template T
+   * @param {boolean} profile  a `/v1/me/travelers…` request (tied to the signed‑in user)
+   * @param {(options: Record<string, unknown>) => Promise<T>} run
+   * @param {Record<string, unknown>} options
+   * @returns {Promise<T>}
+   * @throws {AbortError}
+   * @throws {ValidationError} when `options.signal` is not an abort signal
+   */
+  async function send(profile, run, options) {
+    alive();
+    const gen = generation;
+    const given = /** @type {any} */ (options.signal);
+    if (given !== undefined && given !== null && typeof given.aborted !== 'boolean') {
+      throw invalid('signal must be an AbortSignal', [
+        issue('signal', 'type', { expected: 'AbortSignal' }),
+      ]);
+    }
+    const entry = { controller: new AbortController(), profile };
+    const signal = combineSignals(given, entry.controller.signal);
+    inflight.add(entry);
+    try {
+      const res = await run({ ...options, signal });
+      if (profile) current(gen);
+      else alive();
+      return res;
+    } catch (e) {
+      if (!(e instanceof AbortError)) {
+        if (profile) current(gen);
+        else alive();
+      }
+      throw e;
+    } finally {
+      inflight.delete(entry);
+      // Settled: aborting the handle now only releases what the combined signal holds on the
+      // caller's (a long‑lived `opts.signal` would otherwise collect one listener per request).
+      entry.controller.abort();
+    }
+  }
+
+  /**
+   * Options of one profile request: the module tag, then the caller's `RequestOpts`, then what the
+   * call fixes. Never cached, whatever the caller asks: the HTTP cache is backed by storage and a
+   * profile is PII.
    * @param {RequestOpts|undefined} opts @param {Record<string, unknown>} [extra]
    * @returns {Record<string, unknown>}
    */
-  function requestOpts(opts, extra) {
+  function profileOpts(opts, extra) {
     const given = isPlainObject(opts) ? opts : {};
-    return { tag: TAG, ...given, ...(extra || {}) };
+    return { tag: TAG, ...given, ...(extra || {}), cache: false };
+  }
+
+  /**
+   * The failure of a request for one profile, to be rethrown. When the backend says the profile
+   * does not exist, the cached copy is dropped first (emit `travelers:changed` when there was one):
+   * the store must not keep a profile nobody can read, change or delete.
+   * @param {unknown} error @param {string} id
+   * @returns {unknown} `error`
+   */
+  function missing(error, id) {
+    if (error instanceof NotFoundError && forgetProfile(id, 'travelers/missing')) {
+      emitChanged({ reason: 'removed', id, ids: [id] });
+    }
+    return error;
   }
 
   /** @returns {ValidationEnv} today and whatever reference lists were fetched so far */
@@ -1279,30 +1510,42 @@ export function createTravelersModule(ctx) {
   }
 
   /**
-   * The updated profile out of a sub‑resource answer; when the backend answered with the
-   * sub‑resource itself (or nothing) the profile is read back. Stored unless the user changed.
+   * The updated profile out of a sub‑resource answer, stored. When the backend answered with the
+   * sub‑resource itself (or nothing) the profile is read back; should that fail, the list is
+   * marked not loaded, so that the next `list()` fetches what the store could not be given.
    * @param {unknown} data @param {string} id @param {RequestOpts|undefined} opts
-   * @param {number} gen @param {string} action
+   * @param {number} seq  issue number of the request that changed the sub‑resource
+   * @param {string} action
    * @returns {Promise<Readonly<TravelerProfile>>}
    */
-  async function settleProfile(data, id, opts, gen, action) {
-    let profile = toProfile(data);
-    if (!profile || profile.id !== id) {
-      const res = await ctx.http.get(
-        ctx.endpoints.get('travelers.get', { id }),
-        requestOpts(opts, { cache: false })
-      );
-      profile = asProfile(res.data);
+  async function settleProfile(data, id, opts, seq, action) {
+    const answered = toProfile(data);
+    if (answered && answered.id === id) {
+      storeProfiles([answered], seq, action);
+      return answered;
     }
-    if (isCurrent(gen)) putProfiles([profile], action);
-    return profile;
+    const readSeq = nextIssue();
+    try {
+      const res = await send(
+        true,
+        (o) => ctx.http.get(ctx.endpoints.get('travelers.get', { id }), o),
+        profileOpts(opts)
+      );
+      const profile = asProfile(res.data);
+      storeProfiles([profile], readSeq, action);
+      return profile;
+    } catch (e) {
+      commit((s) => (s.loaded ? { ...s, loaded: false } : s), `${action}/unread`);
+      throw e;
+    }
   }
 
   // ── profiles ──
 
   /**
    * Saved profiles of the signed‑in customer, from the store once loaded (`fresh` refetches).
-   * Resolves `[]` without a request when nobody is signed in. Effects: net `GET /v1/me/travelers`
+   * Resolves `[]` without a request when nobody is signed in. A profile saved, changed or removed
+   * while the list was on its way keeps its newer state. Effects: net `GET /v1/me/travelers`
    * (first call or `fresh`) · state `travelers.profiles`, `travelers.loaded`.
    * @param {{ fresh?: boolean }} [options]
    * @param {RequestOpts} [opts]
@@ -1314,16 +1557,14 @@ export function createTravelersModule(ctx) {
     const o = isPlainObject(options) ? options : {};
     const s = slice();
     if (s.loaded && o.fresh !== true) return s.profiles.map((p) => clone(p));
-    const gen = generation;
-    const res = await ctx.http.get(ctx.endpoints.get('travelers.list'), requestOpts(opts));
-    const rows = asProfileList(res.data);
-    if (isCurrent(gen)) {
-      commit(
-        (prev) => ({ ...prev, profiles: Object.freeze(rows.slice()), loaded: true }),
-        'travelers/list'
-      );
-    }
-    return rows.map((p) => clone(p));
+    const seq = nextIssue();
+    const res = await send(
+      true,
+      (ro) => ctx.http.get(ctx.endpoints.get('travelers.list'), ro),
+      profileOpts(opts)
+    );
+    storeProfiles(asProfileList(res.data), seq, 'travelers/list', { whole: true });
+    return slice().profiles.map((p) => clone(p));
   }
 
   /**
@@ -1339,19 +1580,22 @@ export function createTravelersModule(ctx) {
     const key = requireId(id, 'id');
     const hit = cached(key);
     if (hit) return clone(hit);
-    const gen = generation;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('travelers.get', { id: key }),
-      requestOpts(opts)
+    const seq = nextIssue();
+    const res = await send(
+      true,
+      (ro) => ctx.http.get(ctx.endpoints.get('travelers.get', { id: key }), ro),
+      profileOpts(opts)
     );
     const profile = asProfile(res.data);
-    if (isCurrent(gen)) putProfiles([profile], 'travelers/get');
+    storeProfiles([profile], seq, 'travelers/get');
     return clone(profile);
   }
 
   /**
-   * Save a new profile. `type` defaults to the passenger type of the date of birth today.
-   * Effects: net `POST /v1/me/travelers` · state `travelers.profiles` · emit `travelers:changed`.
+   * Save a new profile. `type` defaults to the passenger type of the date of birth today. The
+   * request is sent once (no `Idempotency-Key`, so `http` never retries it) unless the caller
+   * passes `opts.idempotencyKey`. Effects: net `POST /v1/me/travelers` · state
+   * `travelers.profiles` · emit `travelers:changed`.
    * @param {Partial<Omit<TravelerProfile, 'id'|'updatedAt'>>} profile
    * @param {RequestOpts} [opts]
    * @returns {Promise<TravelerProfile>}
@@ -1371,19 +1615,22 @@ export function createTravelersModule(ctx) {
     }
     const issues = profileIssues(body, { partial: false, env });
     if (issues.length > 0) throw invalid('The traveler profile is invalid', issues);
-    const gen = generation;
-    const res = await ctx.http.post(ctx.endpoints.get('travelers.create'), body, requestOpts(opts));
+    const seq = nextIssue();
+    const res = await send(
+      true,
+      (ro) => ctx.http.post(ctx.endpoints.get('travelers.create'), body, ro),
+      profileOpts(opts)
+    );
     const created = asProfile(res.data);
-    if (isCurrent(gen)) {
-      putProfiles([created], 'travelers/create');
-      emitChanged({ reason: 'created', id: created.id, ids: [created.id] });
-    }
+    storeProfiles([created], seq, 'travelers/create');
+    emitChanged({ reason: 'created', id: created.id, ids: [created.id] });
     return clone(created);
   }
 
   /**
-   * Change fields of a saved profile (`null` clears an optional field). Effects: net
-   * `PATCH /v1/me/travelers/{id}` · state `travelers.profiles` · emit `travelers:changed`.
+   * Change fields of a saved profile (`null` clears an optional field). A profile the backend no
+   * longer knows is dropped from the store. Effects: net `PATCH /v1/me/travelers/{id}` · state
+   * `travelers.profiles` · emit `travelers:changed`.
    * @param {string} id
    * @param {Partial<TravelerProfile>} patch
    * @param {RequestOpts} [opts]
@@ -1402,23 +1649,27 @@ export function createTravelersModule(ctx) {
     }
     const issues = profileIssues(body, { partial: true, base: cached(key), env: validationEnv() });
     if (issues.length > 0) throw invalid('The traveler profile is invalid', issues);
-    const gen = generation;
-    const res = await ctx.http.patch(
-      ctx.endpoints.get('travelers.update', { id: key }),
-      body,
-      requestOpts(opts)
-    );
-    const updated = asProfile(res.data);
-    if (isCurrent(gen)) {
-      putProfiles([updated], 'travelers/update');
-      emitChanged({ reason: 'updated', id: updated.id, ids: [updated.id] });
+    const seq = nextIssue();
+    let res;
+    try {
+      res = await send(
+        true,
+        (ro) => ctx.http.patch(ctx.endpoints.get('travelers.update', { id: key }), body, ro),
+        profileOpts(opts)
+      );
+    } catch (e) {
+      throw missing(e, key);
     }
+    const updated = asProfile(res.data);
+    storeProfiles([updated], seq, 'travelers/update');
+    emitChanged({ reason: 'updated', id: updated.id, ids: [updated.id] });
     return clone(updated);
   }
 
   /**
-   * Delete a saved profile. Effects: net `DELETE /v1/me/travelers/{id}` · state
-   * `travelers.profiles` · emit `travelers:changed`.
+   * Delete a saved profile. A profile the backend no longer knows is dropped from the store all
+   * the same (the call still rejects with `NotFoundError`). Effects: net
+   * `DELETE /v1/me/travelers/{id}` · state `travelers.profiles` · emit `travelers:changed`.
    * @param {string} id
    * @param {RequestOpts} [opts]
    * @returns {Promise<void>}
@@ -1427,23 +1678,23 @@ export function createTravelersModule(ctx) {
   async function remove(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const gen = generation;
-    await ctx.http.delete(ctx.endpoints.get('travelers.remove', { id: key }), requestOpts(opts));
-    if (isCurrent(gen)) {
-      commit(
-        (s) =>
-          s.profiles.some((p) => p.id === key)
-            ? { ...s, profiles: Object.freeze(s.profiles.filter((p) => p.id !== key)) }
-            : s,
-        'travelers/remove'
+    try {
+      await send(
+        true,
+        (ro) => ctx.http.delete(ctx.endpoints.get('travelers.remove', { id: key }), ro),
+        profileOpts(opts)
       );
-      emitChanged({ reason: 'removed', id: key, ids: [key] });
+    } catch (e) {
+      throw missing(e, key);
     }
+    forgetProfile(key, 'travelers/remove');
+    emitChanged({ reason: 'removed', id: key, ids: [key] });
   }
 
   /**
-   * Make a profile the primary traveler (prefills slot 1). Effects: net
-   * `POST /v1/me/travelers/{id}/default` · state `travelers.profiles`.
+   * Make a profile the primary traveler (prefills slot 1): it becomes the only profile flagged
+   * `isDefault` in the store, whatever the backend answers (the profile, the list or nothing).
+   * Effects: net `POST /v1/me/travelers/{id}/default` · state `travelers.profiles`.
    * @param {string} id
    * @param {RequestOpts} [opts]
    * @returns {Promise<void>}
@@ -1452,26 +1703,29 @@ export function createTravelersModule(ctx) {
   async function setDefault(id, opts = {}) {
     alive();
     const key = requireId(id, 'id');
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('travelers.setDefault', { id: key }),
-      undefined,
-      requestOpts(opts)
-    );
-    if (!isCurrent(gen)) return;
-    if (Array.isArray(res.data)) {
-      const rows = asProfileList(res.data);
-      commit(
-        (s) => ({ ...s, profiles: Object.freeze(rows.slice()), loaded: true }),
-        'travelers/setDefault'
+    const seq = nextIssue();
+    let res;
+    try {
+      res = await send(
+        true,
+        (ro) =>
+          ctx.http.post(ctx.endpoints.get('travelers.setDefault', { id: key }), undefined, ro),
+        profileOpts(opts)
       );
+    } catch (e) {
+      throw missing(e, key);
+    }
+    if (Array.isArray(res.data)) {
+      storeProfiles(asProfileList(res.data), seq, 'travelers/setDefault', {
+        whole: true,
+        makeDefault: key,
+      });
       return;
     }
     const answered = toProfile(res.data);
-    const current = answered && answered.id === key ? answered : cached(key);
-    if (current) {
-      putProfiles([deepFreeze({ ...current, isDefault: true })], 'travelers/setDefault');
-    }
+    storeProfiles(answered && answered.id === key ? [answered] : [], seq, 'travelers/setDefault', {
+      makeDefault: key,
+    });
   }
 
   // ── documents ──
@@ -1495,14 +1749,14 @@ export function createTravelersModule(ctx) {
     const body = profileBody(doc);
     const issues = documentIssues(body, { partial: false, env: validationEnv() });
     if (issues.length > 0) throw invalid('The travel document is invalid', issues);
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('travelers.documents.add', { id }),
-      body,
-      requestOpts(opts)
+    const seq = nextIssue();
+    const res = await send(
+      true,
+      (ro) => ctx.http.post(ctx.endpoints.get('travelers.documents.add', { id }), body, ro),
+      profileOpts(opts)
     );
-    const profile = await settleProfile(res.data, id, opts, gen, 'travelers/documents.add');
-    if (isCurrent(gen)) emitChanged({ reason: 'documents', id, ids: [id] });
+    const profile = await settleProfile(res.data, id, opts, seq, 'travelers/documents.add');
+    emitChanged({ reason: 'documents', id, ids: [id] });
     return clone(profile);
   }
 
@@ -1535,14 +1789,19 @@ export function createTravelersModule(ctx) {
         : undefined;
     const issues = documentIssues(body, { partial: true, base, env: validationEnv() });
     if (issues.length > 0) throw invalid('The travel document is invalid', issues);
-    const gen = generation;
-    const res = await ctx.http.patch(
-      ctx.endpoints.get('travelers.documents.update', { id, docId: documentId }),
-      body,
-      requestOpts(opts)
+    const seq = nextIssue();
+    const res = await send(
+      true,
+      (ro) =>
+        ctx.http.patch(
+          ctx.endpoints.get('travelers.documents.update', { id, docId: documentId }),
+          body,
+          ro
+        ),
+      profileOpts(opts)
     );
-    const profile = await settleProfile(res.data, id, opts, gen, 'travelers/documents.update');
-    if (isCurrent(gen)) emitChanged({ reason: 'documents', id, ids: [id] });
+    const profile = await settleProfile(res.data, id, opts, seq, 'travelers/documents.update');
+    emitChanged({ reason: 'documents', id, ids: [id] });
     return clone(profile);
   }
 
@@ -1559,13 +1818,18 @@ export function createTravelersModule(ctx) {
     alive();
     const id = requireId(travelerId, 'travelerId');
     const documentId = requireId(docId, 'docId');
-    const gen = generation;
-    const res = await ctx.http.delete(
-      ctx.endpoints.get('travelers.documents.remove', { id, docId: documentId }),
-      requestOpts(opts)
+    const seq = nextIssue();
+    const res = await send(
+      true,
+      (ro) =>
+        ctx.http.delete(
+          ctx.endpoints.get('travelers.documents.remove', { id, docId: documentId }),
+          ro
+        ),
+      profileOpts(opts)
     );
-    const profile = await settleProfile(res.data, id, opts, gen, 'travelers/documents.remove');
-    if (isCurrent(gen)) emitChanged({ reason: 'documents', id, ids: [id] });
+    const profile = await settleProfile(res.data, id, opts, seq, 'travelers/documents.remove');
+    emitChanged({ reason: 'documents', id, ids: [id] });
     return clone(profile);
   }
 
@@ -1584,7 +1848,10 @@ export function createTravelersModule(ctx) {
 
   /**
    * One cached reference list: from memory while fresh and in the current locale, else through
-   * `http` with a storage‑backed cache entry (`opts.cache: false` skips both).
+   * `http` with a storage‑backed cache entry (`opts.cache: false` skips both). A call with a query
+   * of its own asks for another list: it is cached by `http` under a key of its own and never
+   * memoised. An answer that is not a list is taken out of the HTTP cache again, so that a broken
+   * response is not served for a day.
    * @param {string} key  memo key
    * @param {string} endpoint  endpoint key
    * @param {Record<string, unknown>|undefined} query
@@ -1597,7 +1864,11 @@ export function createTravelersModule(ctx) {
     alive();
     const given = isPlainObject(opts) ? opts : {};
     const locale = labelLocale();
-    const hit = memo.get(key);
+    const variant =
+      isPlainObject(given.query) && Object.keys(given.query).length > 0
+        ? stableStringify(given.query)
+        : '';
+    const hit = variant ? undefined : memo.get(key);
     if (
       hit &&
       hit.locale === locale &&
@@ -1606,17 +1877,33 @@ export function createTravelersModule(ctx) {
     ) {
       return clone(hit.value);
     }
+    // The HTTP cache keys by method + URL; the labels also depend on the locale.
+    const cache =
+      given.cache === false
+        ? false
+        : {
+            ttlMs: REFERENCE_TTL_MS,
+            key: `travelers.${key}|${locale}${variant ? `|${variant}` : ''}`,
+            ...(isPlainObject(given.cache) ? given.cache : {}),
+          };
     /** @type {Record<string, unknown>} */
-    const options = {
-      tag: REFERENCE_TAG,
-      // The HTTP cache keys by method + URL; the labels also depend on the locale.
-      cache: { ttlMs: REFERENCE_TTL_MS, key: `travelers.${key}|${locale}` },
-      ...given,
-    };
+    const options = { tag: REFERENCE_TAG, ...given, cache };
     if (query) options.query = { ...(isPlainObject(given.query) ? given.query : {}), ...query };
-    const res = await ctx.http.get(ctx.endpoints.get(endpoint), options);
-    const value = deepFreeze(parse(res.data));
-    if (!destroyed) {
+    const res = await send(false, (ro) => ctx.http.get(ctx.endpoints.get(endpoint), ro), options);
+    let value;
+    try {
+      value = deepFreeze(parse(res.data));
+    } catch (e) {
+      if (cache && typeof cache.key === 'string' && cache.key) {
+        try {
+          ctx.http.cache.invalidate(cache.key);
+        } catch {
+          // no cache to clean
+        }
+      }
+      throw e;
+    }
+    if (!variant) {
       memo.set(key, {
         at: ctx.now(),
         locale,
@@ -1694,9 +1981,10 @@ export function createTravelersModule(ctx) {
   // ── loyalty ──
 
   /**
-   * Add (or replace, per airline) a frequent‑flyer account on a saved profile. The number is checked
-   * against the programme's pattern (the programme list is looked up, cached, on the way; a failed
-   * lookup does not block the request). Effects: net `GET /v1/loyalty-programmes` (cached),
+   * Add (or replace, per airline) a frequent‑flyer account on a saved profile. The shape and the
+   * ten‑account limit are checked first, without any request; the number is then checked against
+   * the programme's pattern (the programme list is looked up, cached, on the way; a failed lookup
+   * does not block the request). Effects: net `GET /v1/loyalty-programmes` (cached),
    * `POST /v1/me/travelers/{id}/loyalty` · state `travelers.profiles`.
    * @param {string} travelerId
    * @param {LoyaltyAccount} account
@@ -1732,19 +2020,6 @@ export function createTravelersModule(ctx) {
     }
     if (issues.length > 0) throw invalid('The loyalty account is invalid', issues);
     const code = /** @type {string} */ (airline).toUpperCase();
-
-    const signal = isPlainObject(opts) ? opts.signal : undefined;
-    /** @type {LoyaltyProgramme[]} */
-    const known = await programmes(signal ? { signal } : {}).catch(() => []);
-    alive();
-    const programme = known.find((p) => p.airline === code);
-    const compiled = memo.get('programmes');
-    const rule = compiled && compiled.compiled ? compiled.compiled.get(code) : undefined;
-    if (rule && rule.re && !matchesProgramme(rule.re, /** @type {string} */ (number))) {
-      throw invalid('The loyalty account is invalid', [
-        issue('number', 'loyaltyNumber', { airline: code, pattern: rule.pattern }),
-      ]);
-    }
     const onFile = cached(id);
     const accounts = onFile && Array.isArray(onFile.loyalty) ? onFile.loyalty : [];
     if (
@@ -1756,17 +2031,32 @@ export function createTravelersModule(ctx) {
       ]);
     }
 
+    const gen = generation;
+    const signal = isPlainObject(opts) ? opts.signal : undefined;
+    /** @type {LoyaltyProgramme[]} */
+    const known = await programmes(signal ? { signal } : {}).catch(() => []);
+    // The lookup took a while: the account still has to belong to the user who asked.
+    current(gen);
+    const programme = known.find((p) => p.airline === code);
+    const compiled = memo.get('programmes');
+    const rule = compiled && compiled.compiled ? compiled.compiled.get(code) : undefined;
+    if (rule && rule.re && !matchesProgramme(rule.re, /** @type {string} */ (number))) {
+      throw invalid('The loyalty account is invalid', [
+        issue('number', 'loyaltyNumber', { airline: code, pattern: rule.pattern }),
+      ]);
+    }
+
     /** @type {LoyaltyAccount} */
     const body = { airline: code, number: /** @type {string} */ (number) };
     const name = str(account.programme) || (programme ? programme.name : undefined);
     if (name) body.programme = name;
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('travelers.loyalty.add', { id }),
-      body,
-      requestOpts(opts)
+    const seq = nextIssue();
+    const res = await send(
+      true,
+      (ro) => ctx.http.post(ctx.endpoints.get('travelers.loyalty.add', { id }), body, ro),
+      profileOpts(opts)
     );
-    return clone(await settleProfile(res.data, id, opts, gen, 'travelers/loyalty.add'));
+    return clone(await settleProfile(res.data, id, opts, seq, 'travelers/loyalty.add'));
   }
 
   /**
@@ -1786,14 +2076,15 @@ export function createTravelersModule(ctx) {
       throw invalid('airline must be a two-character airline code', [issue('airline', 'pattern')]);
     }
     const given = isPlainObject(opts) ? opts : {};
-    const gen = generation;
-    const res = await ctx.http.delete(
-      ctx.endpoints.get('travelers.loyalty.remove', { id }),
-      requestOpts(opts, {
+    const seq = nextIssue();
+    const res = await send(
+      true,
+      (ro) => ctx.http.delete(ctx.endpoints.get('travelers.loyalty.remove', { id }), ro),
+      profileOpts(opts, {
         query: { ...(isPlainObject(given.query) ? given.query : {}), airline: code },
       })
     );
-    return clone(await settleProfile(res.data, id, opts, gen, 'travelers/loyalty.remove'));
+    return clone(await settleProfile(res.data, id, opts, seq, 'travelers/loyalty.remove'));
   }
 
   // ── import ──
@@ -1823,15 +2114,15 @@ export function createTravelersModule(ctx) {
       body.select = [...new Set(o.select.map((s) => s.trim()))];
       if (body.select.length === 0) return [];
     }
-    const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('travelers.importFromBooking'),
-      body,
-      requestOpts(opts)
+    const seq = nextIssue();
+    const res = await send(
+      true,
+      (ro) => ctx.http.post(ctx.endpoints.get('travelers.importFromBooking'), body, ro),
+      profileOpts(opts)
     );
     const rows = asProfileList(res.data);
-    if (isCurrent(gen) && rows.length > 0) {
-      putProfiles(rows, 'travelers/import');
+    if (rows.length > 0) {
+      storeProfiles(rows, seq, 'travelers/import');
       emitChanged({ reason: 'imported', ids: rows.map((p) => p.id) });
     }
     return rows.map((p) => clone(p));
@@ -1851,9 +2142,9 @@ export function createTravelersModule(ctx) {
   }
 
   /**
-   * Passenger type by age on `travelDate` (pass the departure date of the last segment: an infant
-   * or child must still fit its band then): under `rules.infantMax` → `INF`, under `rules.childMax`
-   * → `CHD`, else `ADT`. Effects: none.
+   * Passenger type by age on `travelDate` (pass the date `rules.refDate` names: the departure of
+   * the trip, or — `'return'` — of its last segment): under `rules.infantMax` → `INF`, under
+   * `rules.childMax` → `CHD`, else `ADT`. Effects: none.
    * @param {DateStr} dob
    * @param {DateStr} travelDate
    * @param {Partial<AgeRules>} [rules]
@@ -1905,7 +2196,8 @@ export function createTravelersModule(ctx) {
    * years), those no other slot uses first, the default traveler first among equals. Effects: none
    * (reads the store).
    * @param {PassengerSlot} slot
-   * @param {DateStr} travelDate  date the age is taken at (departure of the last segment)
+   * @param {DateStr} travelDate  date the age is taken at (the departure of the trip, or of its
+   *   last segment when `rules.refDate` is `'return'`)
    * @param {Partial<AgeRules>} [rules]
    * @returns {TravelerProfile[]}
    * @throws {ValidationError} when the slot has no passenger type or `travelDate` is not a date
@@ -1971,12 +2263,14 @@ export function createTravelersModule(ctx) {
    * shape, validity `minValidityMonths` past the trip, an identity document — not only a visa —
    * when one is required), loyalty accounts (at most ten, one per airline, the programme's number
    * pattern once `loyalty.programmes()` ran), assistance and meal codes, contact fields, and the
-   * backend `FieldRule`s of the type or of the slot (`requirements.perTraveler`). Ages and document
-   * validity are taken at the departure date of the last segment (`lastTravelDate`, else
-   * `travelDate`; `ageRules.refDate` does not move it, an infant or child has to fit its band until
-   * the last flight leaves), the senior floor (`SRC` ≥ 60) at `travelDate`. `international` bars
-   * driving licences and — only when no `requirements` are given — asks for an identity document
-   * and the nationality. Issue paths are relative to the traveler. Effects: none.
+   * backend `FieldRule`s of the type or of the slot (`requirements.perTraveler`). Document validity
+   * is taken at the departure date of the last segment (`lastTravelDate`, else `travelDate`). Ages
+   * are taken where `requirements.ageRules.refDate` says: at `travelDate` (`'departure'`, the
+   * default — what the fare was priced on) or at `lastTravelDate` (`'return'`: an infant or child
+   * has to fit its band until the last flight leaves); the senior floor (`SRC` ≥ 60) always at
+   * `travelDate`. `international` bars driving licences and — only when no `requirements` are given
+   * — asks for an identity document and the nationality. Issue paths are relative to the traveler.
+   * Effects: none.
    * @param {Traveler|Partial<Traveler>} traveler
    * @param {TravelerValidationOptions} [options]
    * @returns {ValidationResult}
@@ -2164,23 +2458,34 @@ export function createTravelersModule(ctx) {
   // ── lifecycle ──
 
   /**
-   * Stop the module: unsubscribe from the session events, abort its requests and drop the cached
-   * reference lists. Later network calls reject with `AbortError`; nothing is written any more.
-   * Effects: http abort tags `travelers`, `travelers.reference` · listeners removed.
+   * Stop the module: unsubscribe from the session events, abort its own requests in flight
+   * (whatever tag they carry) and drop the cached reference lists. Later network calls reject with
+   * `AbortError` — without an access check, so nothing is emitted either; nothing is written any
+   * more. Effects: net abort (this module's requests) · listeners removed.
    * @returns {void}
    */
   function destroy() {
     if (destroyed) return;
     destroyed = true;
     if (typeof offSession === 'function') offSession();
-    for (const tag of [TAG, REFERENCE_TAG]) {
-      try {
-        ctx.http.abort(tag, 'destroyed');
-      } catch {
-        // the client may be gone already
-      }
-    }
+    abortRequests('destroyed', false);
     memo.clear();
+    writtenAt.clear();
+  }
+
+  /**
+   * A network function that does nothing at all once the module is destroyed: it rejects with
+   * `AbortError` before the access guard runs, so a late call emits no `auth:required`.
+   * @template {(...args: any[]) => Promise<any>} F
+   * @param {F} fn
+   * @returns {F}
+   */
+  function sealed(fn) {
+    /** @this {unknown} @param {...any} args */
+    function whileAlive(...args) {
+      return destroyed ? Promise.reject(aborted('destroyed')) : fn.apply(this, args);
+    }
+    return /** @type {F} */ (/** @type {unknown} */ (whileAlive));
   }
 
   // ── access ──
@@ -2230,7 +2535,6 @@ export function createTravelersModule(ctx) {
     documents: { add: addDocument, update: updateDocument, remove: removeDocument },
     loyalty: { add: addLoyalty, remove: removeLoyalty },
     importFromBooking,
-    destroy,
   });
 
   /**
@@ -2248,16 +2552,28 @@ export function createTravelersModule(ctx) {
       ctx.auth &&
       typeof ctx.auth.isGuest === 'function' &&
       ctx.auth.isGuest() === true;
-    if (guest && !destroyed && ctx.access.levelOf(`${SLICE}.list`) === 'auth') {
-      return Promise.resolve([]);
-    }
+    if (guest && ctx.access.levelOf(`${SLICE}.list`) === 'auth') return Promise.resolve([]);
     return gated.list(options, opts);
   }
 
   return {
-    ...gated,
-    list,
-    loyalty: { ...gated.loyalty, programmes: open('travelers.loyalty.programmes', programmes) },
+    list: sealed(list),
+    get: sealed(gated.get),
+    create: sealed(gated.create),
+    update: sealed(gated.update),
+    remove: sealed(gated.remove),
+    setDefault: sealed(gated.setDefault),
+    documents: {
+      add: sealed(gated.documents.add),
+      update: sealed(gated.documents.update),
+      remove: sealed(gated.documents.remove),
+    },
+    loyalty: {
+      add: sealed(gated.loyalty.add),
+      remove: sealed(gated.loyalty.remove),
+      programmes: sealed(open('travelers.loyalty.programmes', programmes)),
+    },
+    importFromBooking: sealed(gated.importFromBooking),
     suggestFor: open('travelers.suggestFor', suggestFor),
     toTraveler: open('travelers.toTraveler', toTraveler),
     validate: open('travelers.validate', validate),
@@ -2273,9 +2589,10 @@ export function createTravelersModule(ctx) {
     options: {
       titles: open('travelers.options.titles', titles),
       genders: open('travelers.options.genders', genders),
-      mealCodes: open('travelers.options.mealCodes', mealCodes),
-      assistanceCodes: open('travelers.options.assistanceCodes', assistanceCodes),
+      mealCodes: sealed(open('travelers.options.mealCodes', mealCodes)),
+      assistanceCodes: sealed(open('travelers.options.assistanceCodes', assistanceCodes)),
       documentTypes: open('travelers.options.documentTypes', documentTypes),
     },
+    destroy,
   };
 }

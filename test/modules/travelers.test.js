@@ -1,7 +1,8 @@
 // Tests for src/modules/travelers.js: every documented function of `client.travelers` against the
 // MSW handlers of src/mock/handlers/travelers.js — happy paths, local validation, problem documents
 // mapped to SdkError subclasses, events, slice transitions, drafts and their opt-in persistence,
-// the reference caches, access gating, session changes and destroy().
+// the reference caches, access gating, session changes, the races between answers (late lists,
+// out-of-order updates, a user change mid-flight) and destroy().
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { http, HttpResponse, delay } from 'msw';
 import { server } from '../setup.js';
@@ -14,6 +15,7 @@ import {
   ApiError,
   AuthError,
   ConflictError,
+  NetworkError,
   NotFoundError,
   RateLimitError,
   UnprocessableError,
@@ -90,6 +92,31 @@ function gated(path, data) {
   return release;
 }
 
+/**
+ * A handler that records each `METHOD path` request and holds it until its `release(i)` is called,
+ * then answers what `respond({ request, params, index })` returns.
+ * @returns {{ seen: Request[], release: (i?: number) => void, count: () => number }}
+ */
+function held(method, path, respond) {
+  const seen = [];
+  const releases = [];
+  server.use(
+    http[method](`${BASE}${path}`, async ({ request, params }) => {
+      const index = seen.length;
+      seen.push(request.clone());
+      await new Promise((resolve) => {
+        releases[index] = resolve;
+      });
+      return respond({ request, params, index });
+    })
+  );
+  return {
+    seen,
+    count: () => releases.filter(Boolean).length,
+    release: (i = 0) => releases[i](),
+  };
+}
+
 const paths = (error) => error.issues.map((i) => `${i.path}:${i.code}`);
 
 const ADULT = Object.freeze({
@@ -127,6 +154,12 @@ const PASSPORT = Object.freeze({
   number: 'M1234567',
   issuingCountry: 'IN',
   expiry: '2031-01-01',
+});
+const PRIYA = Object.freeze({
+  firstName: 'Priya',
+  lastName: 'Sharma',
+  gender: 'F',
+  dob: '1990-07-23',
 });
 
 // ── shape ────────────────────────────────────────────────────────────────────────────────────────
@@ -338,6 +371,41 @@ describe('travelers.list', () => {
   });
 });
 
+describe('profile requests', () => {
+  it('never reach the HTTP cache, whatever the caller asks (profiles are PII)', async () => {
+    const t = setup();
+    const cache = { cache: { ttlMs: 60_000 } };
+    await t.travelers.list({}, cache);
+    await t.travelers.list({ fresh: true }, cache);
+    t.store.reset('travelers');
+    await t.travelers.get('trv_1', cache);
+    // every call went to the network and nothing of it was written to storage
+    expect(calls(t)).toEqual([
+      'GET /v1/me/travelers',
+      'GET /v1/me/travelers',
+      'GET /v1/me/travelers/trv_1',
+    ]);
+    expect(t.emitted('http:request').some((e) => e.payload.fromCache)).toBe(false);
+    expect(t.storage.keys().filter((k) => k.startsWith('cache:'))).toEqual([]);
+    const stored = JSON.stringify(t.storage.keys().map((k) => t.storage.get(k)));
+    expect(stored).not.toContain('N4518723');
+    expect(stored).not.toContain('Sharma');
+    // the reference lists, which are public, do use it
+    await t.travelers.loyalty.programmes();
+    expect(t.storage.keys().filter((k) => k.startsWith('cache:'))).toHaveLength(1);
+  });
+
+  it("are sent once: a failed create is not retried behind the caller's back", async () => {
+    const t = setup({ backend: { scenarios: { 'travelers.create': 'unavailable' } } });
+    const error = await rejection(() => t.travelers.create({ ...PRIYA }, { retries: 2 }));
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.status).toBe(503);
+    expect(calls(t)).toEqual(['POST /v1/me/travelers']);
+    expect(t.emitted('http:retry')).toEqual([]);
+    expect(t.db.collection('travelers').size).toBe(3);
+  });
+});
+
 describe('travelers.get', () => {
   it('answers from the store, fetching only a profile it does not hold', async () => {
     const t = setup();
@@ -489,6 +557,11 @@ describe('travelers.create', () => {
       ])
     );
     expect(error.issues.every((i) => i.message === `validation.${i.code}`)).toBe(true);
+    // an error is logged and reported: it names the fields, never what the customer typed
+    const reported = JSON.stringify([error.message, error.issues, error.details, error.toJSON()]);
+    for (const typed of ['Z123', 'Sharma3', 'needs a wheelchair', 'no nuts please', '87654321']) {
+      expect(reported).not.toContain(typed);
+    }
     expect(await rejection(() => t.travelers.create(null))).toBeInstanceOf(ValidationError);
     expect(calls(t)).toEqual([]);
     expect(t.emitted('travelers:changed')).toEqual([]);
@@ -616,6 +689,46 @@ describe('travelers.remove', () => {
   });
 });
 
+describe('a profile the backend no longer knows', () => {
+  it('is dropped from the store when remove, update or setDefault answer 404', async () => {
+    const attempts = {
+      remove: (t) => t.travelers.remove('trv_2'),
+      update: (t) => t.travelers.update('trv_2', { middleName: 'Dev' }),
+      setDefault: (t) => t.travelers.setDefault('trv_2'),
+    };
+    for (const [name, attempt] of Object.entries(attempts)) {
+      const t = setup();
+      await t.travelers.list();
+      // deleted somewhere else (another tab, another device)
+      t.db.collection('travelers').delete('trv_2');
+      expect(await rejection(() => attempt(t)), name).toBeInstanceOf(NotFoundError);
+      expect(
+        t.state().profiles.map((p) => p.id),
+        name
+      ).toEqual(['trv_1', 'trv_3']);
+      expect(t.emitted('travelers:changed').map((e) => e.payload)).toMatchObject([
+        { reason: 'removed', id: 'trv_2', ids: ['trv_2'] },
+      ]);
+      // nothing left to drop the second time
+      expect(await rejection(() => attempt(t))).toBeInstanceOf(NotFoundError);
+      expect(t.emitted('travelers:changed')).toHaveLength(1);
+    }
+  });
+
+  it('is kept when the failure says nothing about it', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const failing = { headers: { 'X-Mock-Scenario': 'server-error' } };
+    expect(await rejection(() => t.travelers.remove('trv_2', failing))).toBeInstanceOf(ApiError);
+    // a missing document is not a missing profile
+    expect(await rejection(() => t.travelers.documents.remove('trv_1', 'doc_9'))).toBeInstanceOf(
+      NotFoundError
+    );
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_2', 'trv_3']);
+    expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+});
+
 describe('travelers.setDefault', () => {
   it('moves the default flag in the store without emitting travelers:changed', async () => {
     const t = setup();
@@ -655,6 +768,23 @@ describe('travelers.setDefault', () => {
     );
     await t.travelers.setDefault('trv_2');
     expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_2']);
+  });
+});
+
+describe('travelers.setDefault (profile not in the store)', () => {
+  it('leaves no stale default behind when the backend answers nothing', async () => {
+    const t = setup();
+    // only the old default is cached
+    await t.travelers.get('trv_1');
+    server.use(
+      http.post(
+        `${BASE}/v1/me/travelers/:id/default`,
+        () => new HttpResponse(null, { status: 204 })
+      )
+    );
+    await t.travelers.setDefault('trv_2');
+    expect(t.state().profiles.map((p) => [p.id, p.isDefault])).toEqual([['trv_1', false]]);
+    expect(t.emitted('travelers:changed')).toEqual([]);
   });
 });
 
@@ -776,6 +906,28 @@ describe('travelers.documents', () => {
   });
 });
 
+describe('travelers.documents (read-back)', () => {
+  it('marks the list not loaded when the changed profile cannot be read back', async () => {
+    const t = setup();
+    await t.travelers.list();
+    server.use(
+      http.post(`${BASE}/v1/me/travelers/:id/documents`, () =>
+        HttpResponse.json({ data: { id: 'doc_x', ...PASSPORT } }, { status: 201 })
+      ),
+      http.get(`${BASE}/v1/me/travelers/trv_2`, () => HttpResponse.error())
+    );
+    const error = await rejection(() => t.travelers.documents.add('trv_2', { ...PASSPORT }));
+    expect(error).toBeInstanceOf(NetworkError);
+    // the document was saved but the store could not be told: the next list() asks the backend
+    expect(t.state().loaded).toBe(false);
+    server.resetHandlers();
+    server.use(...createHandlers({ db: t.db, now: () => NOW }));
+    await t.travelers.list();
+    expect(calls(t).filter((c) => c === 'GET /v1/me/travelers')).toHaveLength(2);
+    expect(t.state().loaded).toBe(true);
+  });
+});
+
 // ── loyalty ──────────────────────────────────────────────────────────────────────────────────────
 
 describe('travelers.loyalty', () => {
@@ -880,7 +1032,8 @@ describe('travelers.loyalty', () => {
       t.travelers.loyalty.add('trv_1', { airline: 'TK', number: '123456' })
     );
     expect(paths(full)).toEqual(['loyalty:maxLength']);
-    expect(calls(t)).not.toContain('POST /v1/me/travelers/trv_1/loyalty');
+    // a local verdict: neither the programme lookup nor the account is sent
+    expect(calls(t)).toEqual(['GET /v1/me/travelers']);
   });
 
   it('still sends the account when the programme lookup fails, and maps the backend verdict', async () => {
@@ -1112,6 +1265,69 @@ describe('travelers.toTraveler', () => {
   });
 });
 
+describe('inputs', () => {
+  /** Freeze `value` and everything in it: any write to it throws in a module. */
+  const frozen = (value) => {
+    if (value && typeof value === 'object') {
+      Object.values(value).forEach(frozen);
+      Object.freeze(value);
+    }
+    return value;
+  };
+
+  it('are never changed: profiles, patches, drafts, travelers and requirements are read only', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const profile = frozen({
+      ...PRIYA,
+      documents: [{ ...PASSPORT, id: 'client' }],
+      loyalty: [{ airline: 'ba', number: '12345678' }],
+      phone: { countryCode: '91', number: '9811012345' },
+      id: 'ignored',
+    });
+    const created = await t.travelers.create(profile);
+    await t.travelers.update(created.id, frozen({ middleName: 'Devi', assistance: ['WCHR'] }));
+    await t.travelers.documents.add(
+      created.id,
+      frozen({ type: 'visa', number: 'V1234567', issuingCountry: 'US', expiry: '2030-01-01' })
+    );
+    await t.travelers.loyalty.add(created.id, frozen({ airline: 'tk', number: 'TK-1' }));
+    await t.travelers.importFromBooking('bkg_sample', frozen({ select: [' 2 ', '2'] }));
+
+    const slots = frozen(SLOTS.map((s) => ({ ...s })));
+    const requirements = frozen({
+      perType: { ADT: { fields: [{ path: 'gender', required: true }], documents: [] } },
+      perTraveler: { s1: { fields: [], documents: [{ types: ['passport'], required: false }] } },
+      ageRules: { infantMax: 2, childMax: 12, refDate: 'return', infantPerAdult: 1, maxPax: 9 },
+      nameRules: { maxLength: 60, charset: 'latin' },
+      contact: [],
+    });
+    const party = frozen([
+      { ...ADULT, documents: [{ ...PASSPORT }], loyalty: [{ airline: 'BA', number: '12345678' }] },
+      { ...CHILD },
+      { ...INFANT },
+    ]);
+    const context = frozen({
+      requirements,
+      slots,
+      travelDate: '2027-03-10',
+      lastTravelDate: '2027-03-20',
+      international: true,
+    });
+    expect(t.travelers.validateAll(party, frozen({ ...CONTACT }), context).valid).toBe(true);
+    expect(
+      t.travelers.validate(party[0], frozen({ ...context, slot: slots[0], slots: undefined })).valid
+    ).toBe(true);
+    const traveler = t.travelers.toTraveler(frozen(created), slots[0]);
+    traveler.firstName = 'Changed';
+    expect(created.firstName).toBe('Priya');
+    t.travelers.drafts.save('s1', frozen({ firstName: 'Ro', documents: [{ ...PASSPORT }] }));
+    t.travelers.drafts.get('s1').documents[0].number = 'changed';
+    expect(t.travelers.drafts.get('s1').documents[0].number).toBe('M1234567');
+    expect(t.travelers.suggestFor(slots[0], '2027-03-10', requirements.ageRules).length).toBe(2);
+  });
+});
+
 // ── validate ─────────────────────────────────────────────────────────────────────────────────────
 
 describe('travelers.validate', () => {
@@ -1166,15 +1382,32 @@ describe('travelers.validate', () => {
     expect(issuesOf(travelers.validate('x'))).toEqual([':type']);
   });
 
-  it('takes ages at the departure date of the last segment', () => {
+  it('takes ages where the age rules say: at departure, or at the last segment for refDate "return"', () => {
     const { travelers } = setup();
+    const atDeparture = { requirements: { ageRules: { refDate: 'departure' } } };
+    const atReturn = { requirements: { ageRules: { refDate: 'return' } } };
+    // still an infant when the trip starts, two years old when the last flight leaves
     const baby = { ...INFANT, dob: '2025-04-01' };
     const dates = { travelDate: '2027-03-10', lastTravelDate: '2027-04-05' };
-    // still an infant when the trip starts, two years old when the last flight leaves
+    const lapSlot = { id: 's3', type: 'INF' };
+    const childSlot = { id: 's2', type: 'CHD' };
+    // the default is the departure date, on which the fare was priced
+    expect(travelers.validate(baby, { slot: lapSlot, ...dates })).toEqual({
+      valid: true,
+      issues: [],
+    });
+    expect(travelers.validate(baby, { slot: lapSlot, ...dates, ...atDeparture }).valid).toBe(true);
     expect(
-      travelers.validate(baby, { slot: { id: 's3', type: 'INF' }, travelDate: '2027-03-10' }).valid
-    ).toBe(true);
-    const lap = travelers.validate(baby, { slot: { id: 's3', type: 'INF' }, ...dates });
+      travelers.validate({ ...baby, type: 'CHD' }, { slot: childSlot, ...dates }).issues
+    ).toMatchObject([
+      {
+        path: 'dob',
+        code: 'ageForType',
+        params: { expected: 'CHD', actual: 'INF', age: 1, travelDate: '2027-03-10' },
+      },
+    ]);
+    // refDate 'return': the band has to hold until the last flight leaves
+    const lap = travelers.validate(baby, { slot: lapSlot, ...dates, ...atReturn });
     expect(lap.issues).toMatchObject([
       {
         path: 'dob',
@@ -1183,19 +1416,41 @@ describe('travelers.validate', () => {
       },
     ]);
     expect(
-      travelers.validate({ ...baby, type: 'CHD' }, { slot: { id: 's2', type: 'CHD' }, ...dates })
-        .valid
+      travelers.validate({ ...baby, type: 'CHD' }, { slot: childSlot, ...dates, ...atReturn }).valid
     ).toBe(true);
-    // a child who turns twelve before the last flight travels as an adult
+
+    // a child who turns twelve during the trip stays a child at departure, an adult at return
     const tween = { ...CHILD, dob: '2015-03-20' };
     const last = { travelDate: '2027-03-10', lastTravelDate: '2027-03-25' };
+    expect(travelers.validate(tween, { slot: childSlot, ...last }).valid).toBe(true);
+    expect(issuesOf(travelers.validate(tween, { slot: childSlot, ...last, ...atReturn }))).toEqual([
+      'dob:ageForType',
+    ]);
     expect(
-      issuesOf(travelers.validate(tween, { slot: { id: 's2', type: 'CHD' }, ...last }))
-    ).toEqual(['dob:ageForType']);
-    expect(
-      travelers.validate({ ...tween, type: 'ADT' }, { slot: { id: 's1', type: 'ADT' }, ...last })
-        .valid
+      travelers.validate(
+        { ...tween, type: 'ADT' },
+        { slot: { id: 's1', type: 'ADT' }, ...last, ...atReturn }
+      ).valid
     ).toBe(true);
+    // one date only: it is the departure and the last segment at once
+    expect(
+      issuesOf(travelers.validate(tween, { slot: childSlot, lastTravelDate: '2027-03-25' }))
+    ).toEqual(['dob:ageForType']);
+    expect(travelers.validate(tween, { slot: childSlot, travelDate: '2027-03-10' }).valid).toBe(
+      true
+    );
+
+    // documents are judged at the last travel date whatever the age rules say
+    const expiring = { ...PASSPORT, expiry: '2027-03-20' };
+    expect(
+      travelers.validate({ ...tween, documents: [expiring] }, { slot: childSlot, ...last }).issues
+    ).toMatchObject([
+      {
+        path: 'documents[0].expiry',
+        code: 'documentExpiry',
+        params: { travelDate: '2027-03-25' },
+      },
+    ]);
     // the slot type wins over the traveler's own
     expect(
       issuesOf(
@@ -1354,6 +1609,30 @@ describe('travelers.validate', () => {
         )
       )
     ).toEqual(['documents[0].type:enum']);
+    // a rule that lists nothing but the licence does not turn into "any document" abroad
+    const licenceOnly = {
+      perType: { ADT: { fields: [], documents: [{ types: ['driving_licence'], required: true }] } },
+    };
+    expect(
+      issuesOf(
+        travelers.validate(
+          { ...ADULT, documents: [licence] },
+          { ...options, requirements: licenceOnly, international: true }
+        )
+      ).sort()
+    ).toEqual(['documents:documentRequired', 'documents[0].type:enum']);
+    expect(
+      travelers.validate(
+        { ...ADULT, documents: [licence] },
+        { ...options, requirements: licenceOnly, international: false }
+      ).valid
+    ).toBe(true);
+    expect(
+      travelers.validate(
+        { ...ADULT, documents: [{ ...PASSPORT }] },
+        { ...options, requirements: licenceOnly, international: true }
+      ).valid
+    ).toBe(true);
   });
 
   it('checks loyalty accounts, assistance and meal codes against the reference lists once loaded', async () => {
@@ -1486,6 +1765,25 @@ describe('travelers.validateAll', () => {
         'travelers:travelerCount',
       ])
     );
+  });
+
+  it('takes the ages of the party where the age rules of the requirements say', () => {
+    const { travelers } = setup();
+    // twelve years old five days into the trip
+    const party = [{ ...ADULT }, { ...CHILD, dob: '2015-03-15' }];
+    const context = { slots: SLOTS.slice(0, 2), ...DATES };
+    const rules = (refDate) => ({
+      requirements: {
+        ageRules: { infantMax: 2, childMax: 12, refDate, infantPerAdult: 1, maxPax: 9 },
+      },
+    });
+    expect(travelers.validateAll(party, { ...CONTACT }, context).valid).toBe(true);
+    expect(
+      travelers.validateAll(party, { ...CONTACT }, { ...context, ...rules('departure') }).valid
+    ).toBe(true);
+    expect(
+      issuesOf(travelers.validateAll(party, { ...CONTACT }, { ...context, ...rules('return') }))
+    ).toEqual(['travelers[1].dob:ageForType']);
   });
 
   it('prefixes the issues of each traveler and of the contact', () => {
@@ -1818,34 +2116,142 @@ describe('travelers.options', () => {
       'INVALID_RESPONSE'
     );
   });
+
+  it('does not serve a malformed answer from the HTTP cache for a day', async () => {
+    const t = setup();
+    server.use(
+      http.get(`${BASE}/v1/reference/ssr`, () => HttpResponse.json({ data: { nope: 1 } }), {
+        once: true,
+      })
+    );
+    expect((await rejection(() => t.travelers.options.assistanceCodes())).code).toBe(
+      'INVALID_RESPONSE'
+    );
+    // the backend recovered: the next call asks it again instead of replaying the broken answer
+    expect((await t.travelers.options.assistanceCodes()).length).toBeGreaterThan(3);
+    expect(calls(t)).toEqual(['GET /v1/reference/ssr', 'GET /v1/reference/ssr']);
+    // and that good answer is the one a new module finds in the cache
+    const again = createTravelersModule(t.ctx);
+    expect((await again.options.assistanceCodes()).length).toBeGreaterThan(3);
+    expect(calls(t)).toHaveLength(2);
+    again.destroy();
+  });
+
+  it('keeps a list asked for with a query of the caller apart from the memoised one', async () => {
+    const t = setup();
+    const all = await t.travelers.options.mealCodes();
+    server.use(
+      http.get(`${BASE}/v1/reference/meals`, ({ request }) =>
+        HttpResponse.json({
+          data: new URL(request.url).searchParams.get('market')
+            ? [{ code: 'MKML', label: 'Market meal' }]
+            : [],
+        })
+      )
+    );
+    const market = await t.travelers.options.mealCodes({ query: { market: 'IN' } });
+    expect(market).toEqual([{ code: 'MKML', label: 'Market meal' }]);
+    // the plain list is still the one fetched first, and the market list is cached under its own key
+    expect(await t.travelers.options.mealCodes()).toEqual(all);
+    expect(await t.travelers.options.mealCodes({ query: { market: 'IN' } })).toEqual(market);
+    expect(calls(t)).toEqual(['GET /v1/reference/meals', 'GET /v1/reference/meals?market=IN']);
+    // only the plain list feeds validation
+    expect(t.travelers.validate({ ...ADULT, mealPref: 'MKML' }).issues).toMatchObject([
+      { path: 'mealPref', code: 'mealCode' },
+    ]);
+  });
 });
 
 // ── session changes ──────────────────────────────────────────────────────────────────────────────
 
 describe('session changes', () => {
-  it('drops the profiles when another user signs in, keeping the drafts', async () => {
+  const DRAFT = Object.freeze({ firstName: 'Ro', documents: [{ ...PASSPORT }] });
+
+  /**
+   * A module whose session is scripted (`session.user`: `null` nobody, `{ id }` a known user, `{}`
+   * signed in but unknown), to reach the transitions the real auth only makes over the network.
+   */
+  function scripted(user) {
+    const t = createTestContext({ now: NOW });
+    open.push(t);
+    const session = { user };
+    const auth = {
+      isAuthenticated: () => session.user !== null,
+      getUser: () => session.user,
+      isGuest: () => false,
+    };
+    const travelers = createTravelersModule({ ...t.ctx, auth });
+    const become = (next, event) => {
+      session.user = next;
+      t.events.emit(event, {});
+    };
+    const seed = () =>
+      t.store.set('travelers', (s) => ({ ...s, profiles: [{ id: 'p1', ...ADULT }], loaded: true }));
+    return { ...t, travelers, become, seed, state: () => t.store.get('travelers') };
+  }
+
+  it('drops the profiles and the drafts when another user signs in', async () => {
     const t = setup();
     await t.travelers.list();
-    t.travelers.drafts.save('s1', { firstName: 'Ro' });
-    // the same user again: nothing changes
+    t.travelers.drafts.save('s1', { ...DRAFT });
+    // the same user again (a token rotation): nothing changes
     t.authenticateAs(TEST_USER);
     expect(t.state().loaded).toBe(true);
+    expect(t.travelers.drafts.get('s1')).toEqual(DRAFT);
+
     t.authenticateAs({ ...TEST_USER, id: 'u_other' });
-    expect(t.state()).toMatchObject({
-      profiles: [],
-      loaded: false,
-      drafts: { s1: { firstName: 'Ro' } },
-    });
+    // what the first customer typed is not shown to the second
+    expect(t.state()).toEqual({ profiles: [], loaded: false, drafts: {}, draftSecrets: {} });
     await t.travelers.list();
     expect(calls(t)).toEqual(['GET /v1/me/travelers', 'GET /v1/me/travelers']);
   });
 
-  it('drops the profiles when the session ends', async () => {
+  it('keeps the drafts when a guest signs in mid-checkout', async () => {
+    const t = setup({ authenticated: false });
+    t.travelers.drafts.save('s1', { ...DRAFT });
+    t.authenticateAs(TEST_USER);
+    expect(t.travelers.drafts.get('s1')).toEqual(DRAFT);
+    expect((await t.travelers.list()).length).toBe(3);
+  });
+
+  it('drops the profiles and the drafts when the customer signs out', async () => {
     const t = setup();
     await t.travelers.list();
+    t.travelers.drafts.save('s1', { ...DRAFT });
     t.auth.clearTokens();
-    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+    expect(t.emitted('auth:logout')).toHaveLength(1);
+    expect(t.state()).toEqual({ profiles: [], loaded: false, drafts: {}, draftSecrets: {} });
     expect(await rejection(() => t.travelers.list())).toBeInstanceOf(AuthError);
+  });
+
+  it('keeps the drafts over an expired session, but not for another user who signs in next', () => {
+    const t = scripted({ id: 'u1' });
+    t.seed();
+    t.travelers.drafts.save('s1', { ...DRAFT });
+    t.become(null, 'auth:expired');
+    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+    expect(t.travelers.drafts.get('s1')).toEqual(DRAFT);
+    // the same customer signs in again and finds the form as it was
+    t.become({ id: 'u1' }, 'auth:login');
+    expect(t.travelers.drafts.get('s1')).toEqual(DRAFT);
+
+    t.become(null, 'auth:expired');
+    t.become({ id: 'u2' }, 'auth:login');
+    expect(t.state()).toEqual({ profiles: [], loaded: false, drafts: {}, draftSecrets: {} });
+  });
+
+  it('treats a login whose user is unknown as another user', () => {
+    const t = scripted({});
+    t.seed();
+    t.travelers.drafts.save('s1', { firstName: 'Ro' });
+    // an event that changes nothing about the session is ignored
+    t.become({}, 'auth:expired');
+    expect(t.state().loaded).toBe(true);
+    // a login without an identity cannot be told from a login of somebody else
+    t.become({}, 'auth:login');
+    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+    // nobody known signed in: the drafts may be this person's own
+    expect(t.travelers.drafts.get('s1')).toEqual({ firstName: 'Ro' });
   });
 
   it('aborts a request of the previous user and keeps its answer out of the store', async () => {
@@ -1856,25 +2262,284 @@ describe('session changes', () => {
     await until(() => t.http.inflight('travelers') === 1);
     t.authenticateAs({ ...TEST_USER, id: 'u_other' });
     release();
-    expect(await settled).toBeInstanceOf(AbortError);
+    const error = await settled;
+    expect(error).toBeInstanceOf(AbortError);
+    expect(error.reason).toBe('session_changed');
     expect(t.http.inflight()).toBe(0);
     expect(t.state()).toMatchObject({ profiles: [], loaded: false });
     expect(t.emitted('travelers:changed')).toEqual([]);
   });
 
-  it('keeps a late answer out of the store even when the request could not be aborted', async () => {
+  it('lets the next user ask at once, while the same request of the previous user is still winding down', async () => {
     const t = setup();
-    // the session changes in the very tick the request is issued, before it is in flight
-    const pending = t.travelers.create({
-      firstName: 'Priya',
-      lastName: 'Sharma',
-      gender: 'F',
-      dob: '1990-07-23',
+    const list = held('get', '/v1/me/travelers', ({ index }) =>
+      HttpResponse.json({ data: [{ id: index === 0 ? 'old_1' : 'new_1', ...ADULT }] })
+    );
+    const previous = rejection(() => t.travelers.list());
+    await until(() => list.count() === 1);
+    // an app that loads the travelers from its auth:login listener asks in the very same tick,
+    // when http still has the aborted request of the previous user on record for that URL
+    let next;
+    const off = t.events.on('auth:login', () => {
+      next = t.travelers.list();
     });
     t.authenticateAs({ ...TEST_USER, id: 'u_other' });
-    await pending.catch(() => undefined);
+    off();
+    expect(await previous).toBeInstanceOf(AbortError);
+    await until(() => list.count() === 2);
+    list.release(1);
+    expect((await next).map((p) => p.id)).toEqual(['new_1']);
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['new_1']);
+  });
+
+  it('stops a request before it can leave with the credentials of the next user, whatever its tag', async () => {
+    const t = setup();
+    const authorizations = [];
+    server.use(
+      http.post(`${BASE}/v1/me/travelers`, ({ request }) => {
+        authorizations.push(request.headers.get('authorization'));
+        return HttpResponse.json({ data: { id: 'trv_x', type: 'ADT', ...PRIYA } }, { status: 201 });
+      })
+    );
+    // the session changes in the very tick the requests are issued; a caller tag is no way around
+    const own = rejection(() => t.travelers.create({ ...PRIYA }));
+    const tagged = rejection(() => t.travelers.create({ ...PRIYA }, { tag: 'traveler-form' }));
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' }, { accessToken: 'acc_other' });
+    for (const error of [await own, await tagged]) {
+      expect(error).toBeInstanceOf(AbortError);
+      expect(error.reason).toBe('session_changed');
+    }
+    await delay(20);
+    // nothing was saved into the account of the user who signed in
+    expect(authorizations).toEqual([]);
     expect(t.state()).toMatchObject({ profiles: [], loaded: false });
     expect(t.emitted('travelers:changed')).toEqual([]);
+  });
+
+  it('never hands the answer of a previous user to the caller', async () => {
+    const t = setup();
+    const list = held('get', '/v1/me/travelers', () =>
+      HttpResponse.json({ data: [{ id: 'old_1', ...ADULT }] })
+    );
+    const pending = rejection(() => t.travelers.list({}, { tag: 'mine' }));
+    await until(() => list.count() === 1);
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    list.release();
+    expect(await pending).toBeInstanceOf(AbortError);
+    expect(t.http.inflight()).toBe(0);
+    expect(t.state()).toMatchObject({ profiles: [], loaded: false });
+  });
+
+  it('does not send a loyalty account for a user who signed in during the programme lookup', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const lookup = held('get', '/v1/loyalty-programmes', () => HttpResponse.json({ data: [] }));
+    const pending = rejection(() =>
+      t.travelers.loyalty.add('trv_1', { airline: 'BA', number: '12345678' })
+    );
+    await until(() => lookup.count() === 1);
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    lookup.release();
+    const error = await pending;
+    expect(error).toBeInstanceOf(AbortError);
+    expect(error.reason).toBe('session_changed');
+    expect(calls(t)).toEqual(['GET /v1/me/travelers', 'GET /v1/loyalty-programmes']);
+  });
+
+  it('leaves no listener behind on a long-lived signal of the caller', async () => {
+    const t = setup();
+    const { signal } = new AbortController();
+    let listening = 0;
+    const add = signal.addEventListener.bind(signal);
+    const remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = (type, ...rest) => {
+      if (type === 'abort') listening += 1;
+      return add(type, ...rest);
+    };
+    signal.removeEventListener = (type, ...rest) => {
+      if (type === 'abort') listening -= 1;
+      return remove(type, ...rest);
+    };
+    // runtimes without AbortSignal.any combine signals through listeners: those must not pile up
+    const any = AbortSignal.any;
+    AbortSignal.any = undefined;
+    try {
+      for (let i = 0; i < 4; i++) await t.travelers.list({ fresh: true }, { signal });
+      await t.travelers.update('trv_2', { middleName: 'Dev' }, { signal });
+      await t.travelers.options.assistanceCodes({ signal, cache: false });
+      await rejection(() => t.travelers.get('trv_404', { signal }));
+    } finally {
+      AbortSignal.any = any;
+    }
+    expect(calls(t)).toHaveLength(7);
+    expect(listening).toBe(0);
+  });
+
+  it('honours the signal of the caller', async () => {
+    const t = setup();
+    const controller = new AbortController();
+    const list = held('get', '/v1/me/travelers', () => HttpResponse.json({ data: [] }));
+    const pending = rejection(() => t.travelers.list({}, { signal: controller.signal }));
+    await until(() => list.count() === 1);
+    controller.abort();
+    expect(await pending).toBeInstanceOf(AbortError);
+    list.release();
+    expect(t.state().loaded).toBe(false);
+    // an aborted signal never reaches the network
+    const before = calls(t).length;
+    expect(
+      await rejection(() => t.travelers.create({ ...PRIYA }, { signal: controller.signal }))
+    ).toBeInstanceOf(AbortError);
+    expect(calls(t)).toHaveLength(before);
+    expect(
+      paths(await rejection(() => t.travelers.list({ fresh: true }, { signal: 'nope' })))
+    ).toEqual(['signal:type']);
+  });
+});
+
+// ── answers out of order ─────────────────────────────────────────────────────────────────────────
+
+describe('answers that arrive late', () => {
+  /** Deep copy of the backend's profiles as they are right now. */
+  const snapshot = (t) => JSON.parse(JSON.stringify([...t.db.collection('travelers').values()]));
+
+  it('keeps what was saved, changed and removed while the list was on its way', async () => {
+    const t = setup();
+    const before = snapshot(t);
+    const list = held('get', '/v1/me/travelers', () => HttpResponse.json({ data: before }));
+    const pending = t.travelers.list();
+    await until(() => list.count() === 1);
+    const created = await t.travelers.create({ ...PRIYA });
+    await t.travelers.update('trv_3', { middleName: 'Dev' });
+    await t.travelers.remove('trv_2');
+    list.release();
+
+    // the stale list neither drops the new profile, nor undoes the change, nor brings trv_2 back
+    const listed = await pending;
+    expect(listed.map((p) => p.id)).toEqual(['trv_1', 'trv_3', created.id]);
+    expect(listed[1].middleName).toBe('Dev');
+    expect(t.state().loaded).toBe(true);
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_3', created.id]);
+    expect(t.state().profiles[1].middleName).toBe('Dev');
+
+    // a list asked for afterwards is the backend's word again
+    server.use(
+      http.get(`${BASE}/v1/me/travelers`, () =>
+        HttpResponse.json({ data: before.filter((p) => p.id !== 'trv_3') })
+      )
+    );
+    const fresh = await t.travelers.list({ fresh: true });
+    expect(fresh.map((p) => p.id)).toEqual(['trv_1', 'trv_2']);
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_2']);
+  });
+
+  it('lets a newer list stand against an older list and an older read', async () => {
+    const t = setup();
+    const before = snapshot(t);
+    // two lists and a read are on their way; trv_3 is deleted elsewhere before the second list
+    const list = held('get', '/v1/me/travelers', ({ index }) =>
+      HttpResponse.json({ data: index === 0 ? before : before.slice(0, 2) })
+    );
+    const read = held('get', '/v1/me/travelers/trv_3', () =>
+      HttpResponse.json({ data: before[2] })
+    );
+    const pendingRead = t.travelers.get('trv_3');
+    const older = t.travelers.list({ fresh: true }, { dedupe: false });
+    await until(() => list.count() === 1 && read.count() === 1);
+    const newer = t.travelers.list({ fresh: true }, { dedupe: false });
+    await until(() => list.count() === 2);
+    list.release(1);
+    expect((await newer).map((p) => p.id)).toEqual(['trv_1', 'trv_2']);
+    list.release(0);
+    read.release();
+    // both late answers still name trv_3; the store keeps the word of the newer list
+    expect((await older).map((p) => p.id)).toEqual(['trv_1', 'trv_2']);
+    expect(await pendingRead).toMatchObject({ id: 'trv_3' });
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_2']);
+    // a read issued afterwards is news again
+    server.use(
+      http.get(`${BASE}/v1/me/travelers/trv_3`, () => HttpResponse.json({ data: before[2] }))
+    );
+    await t.travelers.get('trv_3');
+    expect(t.state().profiles.map((p) => p.id)).toEqual(['trv_1', 'trv_2', 'trv_3']);
+  });
+
+  it('does not bring a removed profile back with a read that was on its way', async () => {
+    const t = setup();
+    const [, child] = snapshot(t);
+    const read = held('get', '/v1/me/travelers/trv_2', () => HttpResponse.json({ data: child }));
+    const pending = t.travelers.get('trv_2');
+    await until(() => read.count() === 1);
+    await t.travelers.remove('trv_2');
+    read.release();
+    // the caller gets what the backend answered; the store knows better
+    expect(await pending).toMatchObject({ id: 'trv_2' });
+    expect(t.state().profiles).toEqual([]);
+  });
+
+  it('stores the answers of two updates in the order they were issued', async () => {
+    const t = setup();
+    await t.travelers.list();
+    const patch = held('patch', '/v1/me/travelers/trv_2', async ({ request, index }) => {
+      const body = await request.json();
+      return HttpResponse.json({
+        data: { ...t.db.collection('travelers').get('trv_2'), ...body, revision: index + 1 },
+      });
+    });
+    const first = t.travelers.update('trv_2', { middleName: 'First' });
+    await until(() => patch.count() === 1);
+    const second = t.travelers.update('trv_2', { middleName: 'Second' });
+    await until(() => patch.count() === 2);
+    // the answer of the later update overtakes the earlier one
+    patch.release(1);
+    expect(await second).toMatchObject({ middleName: 'Second' });
+    patch.release(0);
+    expect(await first).toMatchObject({ middleName: 'First' });
+    expect(t.state().profiles[1]).toMatchObject({ middleName: 'Second', revision: 2 });
+    expect(t.emitted('travelers:changed').map((e) => e.payload.reason)).toEqual([
+      'updated',
+      'updated',
+    ]);
+  });
+
+  it('keeps the flag of a default chosen without an answer, against a read that was on its way', async () => {
+    const t = setup();
+    await t.travelers.get('trv_1');
+    server.use(
+      http.post(
+        `${BASE}/v1/me/travelers/:id/default`,
+        () => new HttpResponse(null, { status: 204 })
+      )
+    );
+    const read = held('get', '/v1/me/travelers/trv_3', () =>
+      HttpResponse.json({ data: { id: 'trv_3', ...INFANT, isDefault: false } })
+    );
+    const pending = t.travelers.get('trv_3');
+    await until(() => read.count() === 1);
+    await t.travelers.setDefault('trv_3');
+    read.release();
+    await pending;
+    expect(t.state().profiles.map((p) => [p.id, p.isDefault])).toEqual([
+      ['trv_1', false],
+      ['trv_3', true],
+    ]);
+  });
+
+  it('keeps the default chosen while the list was on its way', async () => {
+    const t = setup();
+    const before = snapshot(t);
+    const list = held('get', '/v1/me/travelers', () => HttpResponse.json({ data: before }));
+    const pending = t.travelers.list();
+    await until(() => list.count() === 1);
+    await t.travelers.setDefault('trv_2');
+    list.release();
+    await pending;
+    // the list still called trv_1 the default
+    expect(t.state().profiles.map((p) => [p.id, p.isDefault])).toEqual([
+      ['trv_1', false],
+      ['trv_2', true],
+      ['trv_3', false],
+    ]);
   });
 });
 
@@ -1948,6 +2613,67 @@ describe('destroy', () => {
 
     t.destroy();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('emits nothing afterwards: a late call is refused before the access check', async () => {
+    const guest = setup({ authenticated: false, guest: true });
+    guest.travelers.destroy();
+    const refused = await rejection(() => guest.travelers.list());
+    expect(refused).toBeInstanceOf(AbortError);
+    expect(refused.reason).toBe('destroyed');
+
+    const anonymous = setup({ authenticated: false });
+    anonymous.travelers.destroy();
+    for (const attempt of [
+      () => anonymous.travelers.list(),
+      () => anonymous.travelers.create({ ...PRIYA }),
+      () => anonymous.travelers.documents.add('trv_1', { ...PASSPORT }),
+      () => anonymous.travelers.loyalty.remove('trv_1', 'AI'),
+      () => anonymous.travelers.importFromBooking('bkg_sample'),
+      () => anonymous.travelers.options.mealCodes(),
+    ]) {
+      expect(await rejection(attempt)).toBeInstanceOf(AbortError);
+    }
+    expect(anonymous.emitted('auth:required')).toEqual([]);
+    expect(guest.emitted('auth:required')).toEqual([]);
+    expect(calls(anonymous)).toEqual([]);
+    // destroy() itself stays callable and returns nothing
+    expect(anonymous.travelers.destroy()).toBeUndefined();
+  });
+
+  it('refuses an answer that arrives after destroy even under a caller tag', async () => {
+    const t = setup();
+    const list = held('get', '/v1/me/travelers', () => HttpResponse.json({ data: [] }));
+    const codes = held('get', '/v1/reference/ssr', () => HttpResponse.json({ data: [] }));
+    const pendingList = rejection(() => t.travelers.list({}, { tag: 'mine' }));
+    const pendingCodes = rejection(() => t.travelers.options.assistanceCodes({ tag: 'mine' }));
+    await until(() => list.count() === 1 && codes.count() === 1);
+    t.travelers.destroy();
+    list.release();
+    codes.release();
+    for (const error of [await pendingList, await pendingCodes]) {
+      expect(error).toBeInstanceOf(AbortError);
+      expect(error.reason).toBe('destroyed');
+    }
+    expect(t.http.inflight()).toBe(0);
+    expect(t.emitted('http:abort').map((e) => e.payload.reason)).toEqual([
+      'destroyed',
+      'destroyed',
+    ]);
+  });
+
+  it('leaves the requests of another module on the same client alone', async () => {
+    const t = setup();
+    const other = createTravelersModule(t.ctx);
+    const list = held('get', '/v1/me/travelers/trv_2', () =>
+      HttpResponse.json({ data: { id: 'trv_2', ...CHILD } })
+    );
+    const pending = other.get('trv_2');
+    await until(() => list.count() === 1);
+    t.travelers.destroy();
+    list.release();
+    await expect(pending).resolves.toMatchObject({ id: 'trv_2' });
+    other.destroy();
   });
 
   it('aborts what is in flight', async () => {
