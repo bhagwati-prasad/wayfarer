@@ -38,8 +38,12 @@
  * `X-Mock-Scenario` select `server-error` (500), `unavailable` (503 + `Retry-After`),
  * `rate-limited` (429 + `Retry-After`) or `empty` (an empty list; ignored by routes that answer one
  * record). A request repeated with the same `Idempotency-Key` (redeem, referral) is answered again
- * without being applied twice. Dev / test only: no module‑level mutable state (everything lives in
- * the db of one `createHandlers()` call), never imported by `src/index.js`.
+ * without being applied twice, with the header `Idempotent-Replayed: true`. The clock is
+ * `options.now`, else the clock of the db (one backend, one clock). Dev / test only: no
+ * module‑level mutable state and no state in the closure of `createHandlers()` either (records,
+ * replays and the request id sequence all live in the db, so handlers created twice over one db
+ * are one backend), never imported by `src/index.js`. It must not write a collection another
+ * handlers file owns, nor register a route another file owns unless asked to.
  */
 
 import { http, HttpResponse, delay } from 'msw';
@@ -71,8 +75,8 @@ import referralsFixture from '../fixtures/wallet/referrals.json';
  * @property {Record<string, string|{ method?: string, path: string }>} [endpoints]  Endpoint
  *   overrides, as `config.endpoints` (so a host with custom paths mocks the same ones).
  * @property {number} [delayMs]  Artificial latency per response (default `0`: none).
- * @property {() => number} [now]  Clock in epoch ms (default `Date.now`); stamps movements and
- *   expires coupons, gift cards and vouchers.
+ * @property {() => number} [now]  Clock in epoch ms (default: the clock of `db`, which is
+ *   `Date.now` for a private one); stamps movements and expires coupons, gift cards and vouchers.
  * @property {boolean} [requireAuth]  Answer `401` on the customer routes without an
  *   `Authorization` header (default `true`).
  * @property {import('../db.js').MockDb} [db]  Shared backend state (default: a private db).
@@ -123,6 +127,8 @@ const PAGED_KEYS = Object.freeze(['wallet.transactions', 'wallet.loyalty.history
 const MISSING_IDS = Object.freeze(['itn_missing', 'bkg_missing']);
 const DECIMAL_RE = /^\d+(\.\d+)?$/;
 const TYPE_RE = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+/** Headers of an answer that repeats what an earlier request with the same key did. */
+const REPLAYED = Object.freeze({ 'Idempotent-Replayed': 'true' });
 
 const TITLES = Object.freeze({
   NOT_FOUND: 'Not found',
@@ -208,9 +214,11 @@ export function createHandlers(options = {}) {
   const baseUrl = (str(o.baseUrl) || DEFAULT_BASE_URL).replace(/\/+$/, '');
   const endpoints = createEndpoints(isObject(o.endpoints) ? o.endpoints : undefined);
   const delayMs = typeof o.delayMs === 'number' && o.delayMs > 0 ? o.delayMs : 0;
-  const now = typeof o.now === 'function' ? o.now : () => Date.now();
   const requireAuth = o.requireAuth !== false;
-  const db = isMockDb(o.db) ? o.db : createMockDb({ now });
+  const db = isMockDb(o.db)
+    ? o.db
+    : createMockDb(typeof o.now === 'function' ? { now: o.now } : undefined);
+  const now = typeof o.now === 'function' ? o.now : () => db.now();
   const positive = (/** @type {unknown} */ v, /** @type {number} */ fallback) =>
     typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fallback;
   const decimal = (/** @type {unknown} */ v, /** @type {string} */ fallback) =>
@@ -222,7 +230,6 @@ export function createHandlers(options = {}) {
   const pageSize = Math.max(1, Math.min(MAX_PAGE_SIZE, positive(o.pageSize, DEFAULT_PAGE_SIZE)));
   const retryAfterSec = positive(o.retryAfterSec, 1);
   const scenarios = isObject(o.scenarios) ? { ...o.scenarios } : {};
-  let requestSeq = 0;
 
   // ── state: everything in `wallet.*` collections of the shared db ──
 
@@ -378,8 +385,7 @@ export function createHandlers(options = {}) {
    * @param {Record<string, string>} [headers]
    */
   function problem(request, status, code, detail, extensions = {}, headers = {}) {
-    requestSeq += 1;
-    const requestId = request.headers.get('x-request-id') || `req_mock_${requestSeq}`;
+    const requestId = request.headers.get('x-request-id') || db.nextId('req_mock');
     return HttpResponse.json(
       {
         type: `${DEFAULT_BASE_URL}/problems/${code.toLowerCase().replace(/_/g, '-')}`,
@@ -404,14 +410,15 @@ export function createHandlers(options = {}) {
   /**
    * `{ data, meta? }` envelope.
    * @param {unknown} data @param {number} [status] @param {Record<string, unknown>} [meta]
+   * @param {Record<string, string>} [headers]
    */
-  function ok(data, status = 200, meta) {
-    return HttpResponse.json(meta ? { data, meta } : { data }, { status });
+  function ok(data, status = 200, meta, headers) {
+    return HttpResponse.json(meta ? { data, meta } : { data }, { status, headers });
   }
 
-  /** `204 No Content`. */
-  function noContent() {
-    return new HttpResponse(null, { status: 204 });
+  /** `204 No Content`. @param {Record<string, string>} [headers] */
+  function noContent(headers) {
+    return new HttpResponse(null, { status: 204, headers });
   }
 
   /** Marker thrown by the helpers below to answer with a problem document. */
@@ -896,7 +903,7 @@ export function createHandlers(options = {}) {
     const key = request.headers.get('idempotency-key');
     const replay = key ? bag('idempotency').get(`redeem|${key}`) : undefined;
     // the same request again: what it did, with the balance as it is now
-    if (replay) return ok({ ...copy(replay), balance: copy(wallet()) });
+    if (replay) return ok({ ...copy(replay), balance: copy(wallet()) }, 200, undefined, REPLAYED);
     const card = giftCardOf(await objectBody(request));
     const value = toMoney(card.balance);
     const cash = wallet().cash;
@@ -975,7 +982,7 @@ export function createHandlers(options = {}) {
 
   route('wallet.referrals.apply', async ({ request }) => {
     const key = request.headers.get('idempotency-key');
-    if (key && bag('idempotency').has(`referral|${key}`)) return noContent();
+    if (key && bag('idempotency').has(`referral|${key}`)) return noContent(REPLAYED);
     const body = await objectBody(request);
     if (!str(body.code)) throw invalid([fieldError('/code', 'required', 'code is required')]);
     const programme = referrals();

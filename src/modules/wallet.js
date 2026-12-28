@@ -9,16 +9,29 @@
  * `{ balance, loyalty, vouchers, coupons }` — never persisted, flagged `secret`, each member `null`
  * until it was fetched — answers `balance` / `loyalty.status` / `vouchers.list` from it for a few
  * minutes (`fresh` refetches) and drops it, aborting what is in flight, when the signed‑in user
- * changes. It must not: reach the network other than through `ctx.http` and the `wallet.*` endpoint
- * keys, import another domain module (the current itinerary / booking are read lazily through
- * `ctx.modules` or the store), do money arithmetic outside `utils/money.js`, keep gift card codes,
- * PINs or referral codes in the store, keep module‑level mutable state, start timers, log through
+ * changes. Answers reach the store in the order their requests were started (an older read never
+ * replaces a newer one, nor what a redeemed gift card answered), and every request goes out with
+ * `cache: false` and `dedupe: false`: the HTTP cache is backed by storage and, like the in‑flight
+ * dedupe, keyed without the user. It must not: reach the network other than through `ctx.http` and
+ * the `wallet.*` endpoint keys, import another domain module (the current itinerary / booking are
+ * read lazily through `ctx.modules` or the store), do money arithmetic outside `utils/money.js`,
+ * keep gift card codes, PINs or referral codes in the store, send a code (or a plain hash of one)
+ * anywhere but in the request body, keep module‑level mutable state, start timers, log through
  * `console`, or throw anything but the classes of `errors/index.js`.
  */
 
-import { AbortError, ApiError, ValidationError } from '../errors/index.js';
+import {
+  AbortError,
+  ApiError,
+  AuthError,
+  NotFoundError,
+  RateLimitError,
+  UnprocessableError,
+  ValidationError,
+} from '../errors/index.js';
+import { uuid } from '../utils/id.js';
 import { money } from '../utils/money.js';
-import { clone, deepEqual, deepFreeze, isPlainObject } from '../utils/object.js';
+import { clone, deepEqual, deepFreeze, hash, isPlainObject } from '../utils/object.js';
 import { schemas, validate as runSchema } from '../utils/validation.js';
 
 /** @typedef {import('../types.js').Coupon} Coupon */
@@ -178,6 +191,8 @@ const TAG = 'wallet';
 const LOOKUP_TAG = 'wallet.lookup';
 /** How long `balance` / `loyalty.status` / `vouchers.list` are answered from the store. */
 const CACHE_TTL_MS = 5 * 60 * 1000;
+/** The members of the slice that are answered from the store while fresh. */
+const CACHED = Object.freeze(/** @type {const} */ (['balance', 'loyalty', 'vouchers']));
 const MAX_PAGE_SIZE = 100;
 
 /** A transaction type filter: a short lower‑case word (`credit`, `debit`, `refund`, …). */
@@ -311,15 +326,35 @@ function pageQuery(options, withType) {
 }
 
 /**
- * `fn(id?, opts?)` also accepts `fn(opts)`: an id is a string, `RequestOpts` an object.
+ * `fn(id?, opts?)` also accepts `fn(opts)`: an id is a string, `RequestOpts` an object. An object
+ * that carries an `id` is no `RequestOpts` (somebody passed the cart or the booking itself): it
+ * stays the first argument, where it is refused as an id, instead of silently standing for "the
+ * current one".
  * @param {unknown} first @param {unknown} second
  * @returns {[unknown, RequestOpts|undefined]}
  */
 function idArgs(first, second) {
-  if (isPlainObject(first) && second === undefined) {
+  if (second === undefined && isPlainObject(first) && !hasOwn(first, 'id')) {
     return [undefined, /** @type {RequestOpts} */ (first)];
   }
   return [first, /** @type {RequestOpts|undefined} */ (second)];
+}
+
+/**
+ * Whether a request that moves value was turned down before it could move any: refused for its
+ * content, its target or its caller, or not let in at all. Anything else (a conflict, a server
+ * failure, a lost connection, an abort) may be the echo of a request that did go through.
+ * @param {unknown} e
+ * @returns {boolean}
+ */
+function movedNothing(e) {
+  return (
+    e instanceof ValidationError ||
+    e instanceof UnprocessableError ||
+    e instanceof NotFoundError ||
+    e instanceof AuthError ||
+    e instanceof RateLimitError
+  );
 }
 
 /**
@@ -652,6 +687,8 @@ function asReferralCode(data) {
   /** @type {Record<string, any>} */
   const out = clone(src);
   out.code = code;
+  // a share link is a string or it is nothing a UI could link to
+  if (hasOwn(out, 'url') && !str(out.url)) delete out.url;
   const reward = toMoney(src.reward);
   if (reward) out.reward = reward;
   return /** @type {ReferralCode} */ (out);
@@ -674,13 +711,18 @@ function asReferralStats(data) {
 
 /**
  * Create the `wallet` module (`client.wallet`). Registers the `wallet` slice (memory only, flagged
- * `secret` so balances and voucher codes stay out of `store.snapshot()` and devtools payloads) and
+ * `secret` so balances and voucher codes stay out of `store.snapshot()` and devtools payloads),
+ * empties it when an earlier module left something there (nothing says whose it was), and
  * listens to `auth:login|logout|expired` to drop the data of a previous user, and to
  * `payment:succeeded` / `trip:cancelled` / `trip:refundUpdated` and the `wallet:updated` of the
  * payments package (credits reserved on a booking) to stop trusting what it cached.
  * Every function is guarded under `wallet.<fn>` (`'auth'` by default) except `coupons.eligible`,
  * `coupons.validate` and `giftCards.check`, which are documented guest‑ok: they pass the guard
  * only when the access policy names them (or their group) explicitly.
+ * Every request is sent with `cache: false` and `dedupe: false`, whatever the caller's
+ * `RequestOpts` say; `opts.tag` replaces the module's tag, so a request tagged by the caller is
+ * not aborted by a session change or `destroy()` — its answer is kept out of the store all the
+ * same.
  * Effects: state `wallet` (initial) · listeners on `ctx.events` until `destroy()`.
  * @param {import('../core/context.js').ModuleContext} ctx
  * @returns {WalletApi}
@@ -696,6 +738,25 @@ export function createWalletModule(ctx) {
    * @type {{ balance: number|null, loyalty: number|null, vouchers: number|null }}
    */
   const loadedAt = { balance: null, loyalty: null, vouchers: null };
+  /**
+   * The order of the requests that write one member of the slice. `issued` is the ticket of the
+   * request started last, `applied` the ticket up to which answers are settled (stored, or
+   * overtaken by a request that moved value): an answer whose ticket is not above it is older than
+   * what the store holds. Answers up to `stale` were asked for before the member went stale: they
+   * are stored, not trusted as fresh.
+   * @type {Record<'balance'|'loyalty'|'vouchers'|'coupons', { issued: number, applied: number, stale: number }>}
+   */
+  const order = {
+    balance: { issued: 0, applied: 0, stale: 0 },
+    loyalty: { issued: 0, applied: 0, stale: 0 },
+    vouchers: { issued: 0, applied: 0, stale: 0 },
+    coupons: { issued: 0, applied: 0, stale: 0 },
+  };
+  /**
+   * Secret of this module instance the idempotency keys of the value‑moving requests are derived
+   * with (set on first use, never sent, never stored).
+   */
+  let keySalt = '';
 
   // ── session ──
 
@@ -745,9 +806,37 @@ export function createWalletModule(ctx) {
     );
   }
 
-  /** @param {number} gen @returns {boolean} whether an answer started at `gen` may still be stored */
-  function isCurrent(gen) {
-    return !destroyed && gen === generation;
+  /**
+   * Take the next ticket of a member for a request that starts now.
+   * @param {keyof typeof order} key
+   * @returns {{ gen: number, ticket: number }}
+   */
+  function begin(key) {
+    order[key].issued += 1;
+    return { gen: generation, ticket: order[key].issued };
+  }
+
+  /**
+   * Whether the answer of a request may still be stored: the module lives, the same user is signed
+   * in and nothing newer settled the member meanwhile.
+   * @param {keyof typeof order} key @param {{ gen: number, ticket: number }} token
+   * @returns {boolean}
+   */
+  function isCurrent(key, token) {
+    return !destroyed && token.gen === generation && token.ticket > order[key].applied;
+  }
+
+  /**
+   * Claim the member for the answer of a request: `true` when it is to be stored now. A cached
+   * member is trusted from then on, unless it went stale after the request had started.
+   * @param {keyof typeof order} key @param {{ gen: number, ticket: number }} token
+   * @returns {boolean}
+   */
+  function settle(key, token) {
+    if (!isCurrent(key, token)) return false;
+    order[key].applied = token.ticket;
+    if (key !== 'coupons') loadedAt[key] = token.ticket > order[key].stale ? ctx.now() : null;
+    return true;
   }
 
   /** @param {'balance'|'loyalty'|'vouchers'} key @returns {boolean} whether the cached member can be served */
@@ -758,11 +847,26 @@ export function createWalletModule(ctx) {
     return age >= 0 && age < CACHE_TTL_MS;
   }
 
-  /** The stored value may have moved on the backend: the next cached read fetches again. */
-  function markStale() {
-    loadedAt.balance = null;
-    loadedAt.loyalty = null;
-    loadedAt.vouchers = null;
+  /**
+   * The stored value may have moved on the backend: the next cached read fetches again, and an
+   * answer still in flight (asked for before this moment) is not trusted as fresh either.
+   * @param {ReadonlyArray<'balance'|'loyalty'|'vouchers'>} [keys]
+   */
+  function markStale(keys = CACHED) {
+    for (const key of keys) {
+      loadedAt[key] = null;
+      order[key].stale = order[key].issued;
+    }
+  }
+
+  /**
+   * A request of this module moved value: whatever read of the member is in flight was asked
+   * before that and may predate it, so its answer is not stored any more.
+   * @param {'balance'|'loyalty'|'vouchers'} key
+   */
+  function overtake(key) {
+    order[key].applied = order[key].issued;
+    markStale([key]);
   }
 
   /** Another user (or nobody) is signed in now: forget what belonged to the previous one. */
@@ -781,8 +885,10 @@ export function createWalletModule(ctx) {
   }
 
   let owner = sessionKey();
+  // The store may outlive a module, and nothing says whose data an earlier one left in the slice.
+  commit((s) => (deepEqual(s, INITIAL) ? s : INITIAL), 'wallet/init');
   const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
-  const offStale = ctx.events.on([...STALE_EVENTS], markStale);
+  const offStale = ctx.events.on([...STALE_EVENTS], () => markStale());
   // The payments package announces credits reserved on a booking under the event name this module
   // uses for a new balance; only its payload carries `reserved`.
   const offReserved = ctx.events.on('wallet:updated', (payload) => {
@@ -791,43 +897,71 @@ export function createWalletModule(ctx) {
 
   // ── plumbing ──
 
+  /** @returns {AbortError} what a call is rejected with once the module is destroyed */
+  function destroyedError() {
+    return new AbortError('The wallet module was destroyed', { reason: 'destroyed' });
+  }
+
   /** @throws {AbortError} once the module is destroyed */
   function alive() {
-    if (destroyed) {
-      throw new AbortError('The wallet module was destroyed', { reason: 'destroyed' });
-    }
+    if (destroyed) throw destroyedError();
   }
 
   /**
-   * Options of one request: the module tag, then the caller's `RequestOpts`, then what the call fixes.
+   * Options of one request: the module tag, then the caller's `RequestOpts`, then what the call
+   * fixes. Never cached and never answered by an identical request in flight, whatever the caller
+   * asks: the HTTP cache is backed by storage and, like the in‑flight dedupe, keyed without the
+   * user — the stored value of one customer must neither be persisted nor be answered to the next
+   * one, and a `fresh` read must not be handed the answer of an older request.
    * @param {RequestOpts|undefined} opts @param {Record<string, unknown>} [extra]
    * @returns {Record<string, unknown>}
    */
   function requestOpts(opts, extra) {
     const given = isPlainObject(opts) ? opts : {};
-    return { tag: TAG, ...given, ...(extra || {}) };
+    return { tag: TAG, ...given, ...(extra || {}), cache: false, dedupe: false };
   }
 
   /**
    * Options of a guest‑ok lookup: its own tag, so a change of user does not abort it. Credentials
-   * are attached when there are some (a cart belongs to the guest or user session).
+   * are attached when there are some (a cart belongs to the guest or user session). Like every
+   * request of the module it is neither cached (the gift card check carries a code and a PIN, the
+   * cart coupons of a signed‑in customer include their own) nor deduped.
    * @param {RequestOpts|undefined} opts
    * @returns {Record<string, unknown>}
    */
   function lookupOpts(opts) {
     const given = isPlainObject(opts) ? opts : {};
-    return { tag: LOOKUP_TAG, ...given };
+    return { tag: LOOKUP_TAG, ...given, cache: false, dedupe: false };
   }
 
   /**
-   * Options of a request that moves value: an idempotency key derived from the payload unless the
-   * caller brings one, so a retry after a lost answer cannot credit twice.
-   * @param {RequestOpts|undefined} opts
+   * The idempotency key of a request that moves value for the code `value`: the same for the same
+   * code entered again by the same customer on this client (a repeat after a lost answer is
+   * recognised by the backend instead of being applied twice), different for another customer
+   * or another client. It is derived with a secret of this module instance — `idempotencyKey:
+   * true` would send a plain hash of the body in a header, which proxies and servers log and
+   * against which candidate gift card codes could be tested, and would give every customer who
+   * enters the same referral code the same key.
+   * @param {string} scope @param {string} value
+   * @returns {string}
+   */
+  function sealedKey(scope, value) {
+    if (!keySalt) keySalt = uuid();
+    const who = owner || `#${generation}`;
+    return `${scope}-${hash(`${keySalt}|${who}|${value}`)}`;
+  }
+
+  /**
+   * Options of a request that moves value: sent with an idempotency key (the caller's when it
+   * brings one, else `key`), so the retry policy of `http` may repeat it after a network failure
+   * and a repeat after a lost answer cannot credit twice.
+   * @param {RequestOpts|undefined} opts @param {string} key
    * @returns {Record<string, unknown>}
    */
-  function mutationOpts(opts) {
+  function mutationOpts(opts, key) {
     const given = isPlainObject(opts) ? opts : {};
-    return { tag: TAG, idempotencyKey: true, ...given };
+    const own = str(given.idempotencyKey);
+    return requestOpts(given, { idempotencyKey: own || key });
   }
 
   /**
@@ -915,13 +1049,13 @@ export function createWalletModule(ctx) {
   /**
    * Keep a balance that came from the network: stored and announced when it differs from the one
    * the store holds (so a listener that answers `wallet:updated` with a fresh read settles after
-   * one round). A late answer for a previous user is neither stored nor announced.
-   * @param {Readonly<WalletBalance>} next @param {number} gen
+   * one round). A late answer — for a previous user, or older than what the store holds — is
+   * neither stored nor announced.
+   * @param {Readonly<WalletBalance>} next @param {{ gen: number, ticket: number }} token
    * @param {WalletUpdate['reason']} reason @param {Money} [credited]
    */
-  function storeBalance(next, gen, reason, credited) {
-    if (!isCurrent(gen)) return;
-    loadedAt.balance = ctx.now();
+  function storeBalance(next, token, reason, credited) {
+    if (!settle('balance', token)) return;
     const previous = slice().balance;
     if (deepEqual(previous, next)) return;
     commit((s) => ({ ...s, balance: next }), `wallet/${reason}`);
@@ -947,13 +1081,10 @@ export function createWalletModule(ctx) {
     const fresh = wantsFresh(options);
     const known = slice().balance;
     if (known && !fresh && isFresh('balance')) return clone(known);
-    const gen = generation;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('wallet.balance'),
-      requestOpts(opts, fresh ? { cache: false } : undefined)
-    );
+    const token = begin('balance');
+    const res = await ctx.http.get(ctx.endpoints.get('wallet.balance'), requestOpts(opts));
     const next = asBalance(res.data);
-    storeBalance(next, gen, 'balance');
+    storeBalance(next, token, 'balance');
     return clone(next);
   }
 
@@ -990,18 +1121,14 @@ export function createWalletModule(ctx) {
     const fresh = wantsFresh(options);
     const known = slice().loyalty;
     if (known && !fresh && isFresh('loyalty')) return clone(known);
-    const gen = generation;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('wallet.loyalty.status'),
-      requestOpts(opts, fresh ? { cache: false } : undefined)
-    );
+    const token = begin('loyalty');
+    const res = await ctx.http.get(ctx.endpoints.get('wallet.loyalty.status'), requestOpts(opts));
     const status = asLoyalty(res.data);
-    if (isCurrent(gen)) {
+    if (settle('loyalty', token)) {
       commit(
         (s) => (deepEqual(s.loyalty, status) ? s : { ...s, loyalty: status }),
         'wallet/loyalty'
       );
-      loadedAt.loyalty = ctx.now();
     }
     return clone(status);
   }
@@ -1114,10 +1241,10 @@ export function createWalletModule(ctx) {
    */
   async function myCoupons(opts = {}) {
     alive();
-    const gen = generation;
+    const token = begin('coupons');
     const res = await ctx.http.get(ctx.endpoints.get('wallet.coupons.mine'), requestOpts(opts));
     const list = asList(res.data, 'coupon', toCoupon, (c) => c.code);
-    if (isCurrent(gen)) {
+    if (settle('coupons', token)) {
       commit(
         (s) => (deepEqual(s.coupons, list) ? s : { ...s, coupons: Object.freeze(list.slice()) }),
         'wallet/coupons'
@@ -1172,8 +1299,34 @@ export function createWalletModule(ctx) {
   }
 
   /**
+   * Send a request that moves value into the wallet and keep the cached balance honest about it:
+   * once it went through, a balance read still in flight is not stored any more (it may predate
+   * the credit); when it failed in a way that may hide a success (a conflict, a server failure, a
+   * lost connection, an abort), the stored balance is no longer trusted.
+   * @param {string} key  endpoint key
+   * @param {{ code: string }} body
+   * @param {Record<string, unknown>} options  request options, with the idempotency key
+   * @returns {Promise<{ data?: unknown }>}
+   */
+  async function moveValue(key, body, options) {
+    const gen = generation;
+    let res;
+    try {
+      res = await ctx.http.post(ctx.endpoints.get(key), body, options);
+    } catch (e) {
+      if (gen === generation && !movedNothing(e)) markStale(['balance']);
+      throw e;
+    }
+    if (gen === generation) overtake('balance');
+    return res;
+  }
+
+  /**
    * Move the value of a gift card into the wallet and resolve with the new balance (read back
-   * when the backend does not send it). Sent with an idempotency key.
+   * when the backend does not send it — unless the module was destroyed or the signed‑in user
+   * changed meanwhile: there is no balance to read for a customer who is gone). Sent with an
+   * idempotency key that is the same when the same customer enters the same code again on this
+   * client and says nothing about the code (`opts.idempotencyKey` replaces it).
    * Effects: net `POST /v1/me/gift-cards/redeem` (+ `GET /v1/me/wallet` when needed) · state
    * `wallet.balance` · emit `wallet:updated` (`reason: 'gift_card'`, with the amount `credited`).
    * @param {string} code
@@ -1181,29 +1334,39 @@ export function createWalletModule(ctx) {
    * @returns {Promise<WalletBalance>}
    * @throws {ValidationError} for a malformed code
    * @throws {ApiError} `GIFT_CARD_INVALID` (`UnprocessableError`), `ConflictError` when already redeemed
+   * @throws {AbortError} `destroyed` | `session_changed` when the balance could not be read back
    */
   async function redeemToWallet(code, opts = {}) {
     alive();
     const value = plainCode(code, GIFT_CODE_RE, 'gift card');
     const gen = generation;
-    const res = await ctx.http.post(
-      ctx.endpoints.get('wallet.giftCards.redeemToWallet'),
+    const res = await moveValue(
+      'wallet.giftCards.redeemToWallet',
       { code: value },
-      mutationOpts(opts)
+      mutationOpts(opts, sealedKey('wallet-redeem', value))
     );
-    // whatever comes next, the balance the store holds is out of date now
-    if (isCurrent(gen)) loadedAt.balance = null;
     const data = isPlainObject(res.data) ? res.data : {};
+    const credited = toMoney(data.credited);
     // `{ balance: WalletBalance, credited }`, or the balance itself
-    let next = toBalance(isPlainObject(data.balance) ? data.balance : data);
-    if (!next) {
-      const again = await ctx.http.get(
-        ctx.endpoints.get('wallet.balance'),
-        requestOpts(opts, { cache: false, idempotencyKey: undefined })
-      );
-      next = asBalance(again.data);
+    const sent = toBalance(isPlainObject(data.balance) ? data.balance : data);
+    if (sent) {
+      // the answer of a request that was started before the user changed is never stored
+      storeBalance(sent, { ...begin('balance'), gen }, 'gift_card', credited);
+      return clone(sent);
     }
-    storeBalance(next, gen, 'gift_card', toMoney(data.credited));
+    alive();
+    if (gen !== generation) {
+      throw new AbortError('The signed-in user changed before the balance was read back', {
+        reason: 'session_changed',
+      });
+    }
+    const token = begin('balance');
+    const again = await ctx.http.get(
+      ctx.endpoints.get('wallet.balance'),
+      requestOpts(opts, { idempotencyKey: undefined })
+    );
+    const next = asBalance(again.data);
+    storeBalance(next, token, 'gift_card', credited);
     return clone(next);
   }
 
@@ -1223,25 +1386,22 @@ export function createWalletModule(ctx) {
     const fresh = wantsFresh(options);
     const known = slice().vouchers;
     if (known && !fresh && isFresh('vouchers')) return known.map((v) => clone(v));
-    const gen = generation;
-    const res = await ctx.http.get(
-      ctx.endpoints.get('wallet.vouchers.list'),
-      requestOpts(opts, fresh ? { cache: false } : undefined)
-    );
+    const token = begin('vouchers');
+    const res = await ctx.http.get(ctx.endpoints.get('wallet.vouchers.list'), requestOpts(opts));
     const list = asList(res.data, 'voucher', toVoucher, (v) => v.id);
-    if (isCurrent(gen)) {
+    if (settle('vouchers', token)) {
       commit(
         (s) => (deepEqual(s.vouchers, list) ? s : { ...s, vouchers: Object.freeze(list.slice()) }),
         'wallet/vouchers'
       );
-      loadedAt.vouchers = ctx.now();
     }
     return list.map((v) => clone(v));
   }
 
   /**
    * Vouchers that can pay for a cart; the current itinerary when no id is given. Vouchers the
-   * store already holds are refreshed with what comes back (their remaining value may have moved).
+   * store already holds are refreshed with what comes back (their remaining value may have moved),
+   * unless the stored list was fetched by a request started after this one.
    * Effects: net `GET /v1/itineraries/{id}/vouchers` · state `wallet.vouchers` (known ones only).
    * @param {string|RequestOpts} [itineraryId]
    * @param {RequestOpts} [opts]
@@ -1252,13 +1412,14 @@ export function createWalletModule(ctx) {
     alive();
     const [given, o] = idArgs(itineraryId, opts);
     const id = targetId(given, 'itinerary');
-    const gen = generation;
+    const token = begin('vouchers');
     const res = await ctx.http.get(
       ctx.endpoints.get('wallet.vouchers.applicable', { id }),
       requestOpts(o)
     );
     const list = asList(res.data, 'voucher', toVoucher, (v) => v.id);
-    if (isCurrent(gen) && list.length > 0) {
+    // a partial answer settles nothing: it only refreshes a list that is not newer than itself
+    if (isCurrent('vouchers', token) && list.length > 0) {
       const byId = new Map(list.map((v) => [v.id, v]));
       commit((s) => {
         if (!s.vouchers) return s;
@@ -1301,8 +1462,10 @@ export function createWalletModule(ctx) {
   }
 
   /**
-   * Enter the referral code of the person who invited this customer. Sent with an idempotency
-   * key; the cached balance is no longer trusted afterwards (a welcome credit may have landed).
+   * Enter the referral code of the person who invited this customer. Sent with an idempotency key
+   * of this customer on this client (never the bare hash of a code many customers enter;
+   * `opts.idempotencyKey` replaces it); the cached balance is no longer trusted afterwards (a
+   * welcome credit may have landed), nor is a balance read that was in flight meanwhile stored.
    * Effects: net `POST /v1/me/referrals/apply`.
    * @param {string} code
    * @param {RequestOpts} [opts]
@@ -1313,12 +1476,11 @@ export function createWalletModule(ctx) {
   async function applyReferral(code, opts = {}) {
     alive();
     const value = plainCode(code, REFERRAL_CODE_RE, 'referral');
-    await ctx.http.post(
-      ctx.endpoints.get('wallet.referrals.apply'),
+    await moveValue(
+      'wallet.referrals.apply',
       { code: value },
-      mutationOpts(opts)
+      mutationOpts(opts, sealedKey('wallet-referral', value))
     );
-    loadedAt.balance = null;
   }
 
   // ── lifecycle ──

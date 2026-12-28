@@ -1,10 +1,11 @@
 // Tests for src/modules/wallet.js: every documented function of `client.wallet` against the MSW
 // handlers of src/mock/handlers/wallet.js — happy paths, local validation, problem documents mapped
 // to SdkError subclasses, the wallet:updated event, slice transitions, the freshness of the cached
-// reads on the injected clock, access gating (auth by default, the guest-ok lookups), session
-// changes and destroy().
+// reads on the injected clock, the order in which answers reach the store, what a request may never
+// share with another user (HTTP cache, in-flight dedupe, idempotency keys), access gating (auth by
+// default, the guest-ok lookups), session changes and destroy().
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { http, HttpResponse, delay } from 'msw';
+import { http, HttpResponse, delay, getResponse } from 'msw';
 import { server } from '../setup.js';
 import { createTestClient, createTestContext, TEST_USER } from '../helpers/ctx.js';
 import { createWalletModule } from '../../src/modules/wallet.js';
@@ -18,11 +19,14 @@ import {
   ApiError,
   AuthError,
   ConflictError,
+  NetworkError,
   NotFoundError,
   RateLimitError,
   UnprocessableError,
   ValidationError,
 } from '../../src/errors/index.js';
+import { idempotencyKey } from '../../src/utils/id.js';
+import { hash } from '../../src/utils/object.js';
 
 const BASE = 'https://api.ota.com';
 const NOW = Date.parse('2026-12-14T10:00:00Z');
@@ -39,14 +43,33 @@ afterEach(() => {
 });
 
 /**
+ * A `fetch` that hands each request straight to `handlers`, without the socket layer under the
+ * MSW server: Node's HTTP client keeps timers of its own there, which fake timers would count. The
+ * test that asserts `vi.getTimerCount()` uses it, so that only the SDK's own timers are counted.
+ * @param {import('msw').HttpHandler[]} handlers
+ * @returns {typeof fetch}
+ */
+function inProcessFetch(handlers) {
+  return async (input, init) => {
+    const request = new Request(input, init);
+    const response = await getResponse(handlers, request);
+    if (!response) throw new TypeError(`No mock handler for ${request.method} ${request.url}`);
+    return response;
+  };
+}
+
+/**
  * A module on a fresh context, talking to a fresh mock backend (with the cart coupons route the
- * itinerary handlers own, so `coupons.eligible` is answered from the same fixtures).
- * @param {{ backend?: object, authenticated?: boolean, guest?: boolean, config?: object, modules?: object, now?: number|(() => number) }} [options]
+ * itinerary handlers own, so `coupons.eligible` is answered from the same fixtures) through the
+ * MSW server, or in process with `inProcess: true`.
+ * @param {{ backend?: object, authenticated?: boolean, guest?: boolean, config?: object, modules?: object, now?: number|(() => number), inProcess?: boolean }} [options]
  */
 function setup(options = {}) {
-  const { backend, ...rest } = options;
+  const { backend, inProcess = false, ...rest } = options;
   const db = createMockDb({ now: () => NOW });
-  server.use(...createHandlers({ db, now: () => NOW, sharedRoutes: true, ...(backend || {}) }));
+  const handlers = createHandlers({ db, now: () => NOW, sharedRoutes: true, ...(backend || {}) });
+  if (inProcess) rest.fetch = inProcessFetch(handlers);
+  else server.use(...handlers);
   const t = createTestContext({ now: NOW, authenticated: true, ...rest });
   open.push(t);
   const wallet = createWalletModule(t.ctx);
@@ -89,6 +112,45 @@ function gated(path, data) {
   });
   server.use(
     http.get(`${BASE}${path}`, async () => {
+      await gate;
+      return HttpResponse.json({ data });
+    })
+  );
+  return release;
+}
+
+/**
+ * A handler that answers the n-th `GET path` with `answers[n]` (the last one from then on), each
+ * held until its `release[n]()` is called; `count()` tells how many requests arrived.
+ */
+function staged(path, answers) {
+  const gates = answers.map(() => {
+    let open;
+    const waiting = new Promise((resolve) => {
+      open = resolve;
+    });
+    return { waiting, open };
+  });
+  let arrived = 0;
+  server.use(
+    http.get(`${BASE}${path}`, async () => {
+      const n = Math.min(arrived, answers.length - 1);
+      arrived += 1;
+      await gates[n].waiting;
+      return HttpResponse.json({ data: answers[n] });
+    })
+  );
+  return { release: gates.map((g) => g.open), count: () => arrived };
+}
+
+/** A handler that holds `POST path` until `release()` is called, then answers `{ data }`. */
+function gatedPost(path, data) {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  server.use(
+    http.post(`${BASE}${path}`, async () => {
       await gate;
       return HttpResponse.json({ data });
     })
@@ -648,6 +710,25 @@ describe('wallet.loyalty.earnPreview', () => {
     expect(calls(t)).toEqual([]);
   });
 
+  it('takes an object with an id for a bad id, not for RequestOpts on the current cart', async () => {
+    const t = setup({ modules: { itinerary: { current: () => ({ id: 'itn_cur' }) } } });
+    t.store.registerSlice('booking', { initial: { current: { id: 'bkg_cur' } } });
+    const cart = { id: 'itn_other', status: 'active' };
+    for (const [attempt, expected] of [
+      [() => t.wallet.loyalty.earnPreview(cart), 'itineraryId:type'],
+      [() => t.wallet.coupons.eligible(cart), 'itineraryId:type'],
+      [() => t.wallet.coupons.validate('SAVE10', cart), 'itineraryId:type'],
+      [() => t.wallet.vouchers.applicable(cart), 'itineraryId:type'],
+      [() => t.wallet.loyalty.redeemOptions({ id: 'bkg_other' }), 'bookingId:type'],
+    ]) {
+      const error = await rejection(attempt);
+      expect(error).toBeInstanceOf(ValidationError);
+      expect(paths(error)).toEqual([expected]);
+    }
+    expect(calls(t)).toEqual([]);
+    expect(cart).toEqual({ id: 'itn_other', status: 'active' });
+  });
+
   it('maps an unknown itinerary to NotFoundError and rejects a malformed answer', async () => {
     const t = setup();
     const missing = await rejection(() => t.wallet.loyalty.earnPreview('itn_missing'));
@@ -1017,6 +1098,81 @@ describe('wallet.giftCards', () => {
     expect(seen[3].headers['idempotency-key']).toBe('my-key');
   });
 
+  it('redeemToWallet keys its request without exposing the code, per client and per user', async () => {
+    const t = setup();
+    const other = setup();
+    const seen = spy('post', '/v1/me/gift-cards/redeem');
+    await t.wallet.giftCards.redeemToWallet('GC-100');
+    const key = seen[0].headers['idempotency-key'];
+    expect(key).toMatch(/^wallet-redeem-[a-z0-9]+$/);
+    // a header is logged by proxies and servers: nobody can test candidate codes against this one
+    expect(key).not.toBe(idempotencyKey('/v1/me/gift-cards/redeem', { code: 'GC-100' }));
+    expect(key).not.toContain(hash({ code: 'GC-100' }));
+    expect(key).not.toContain(hash('GC-100'));
+    expect(key.toUpperCase()).not.toContain('GC-100');
+
+    // another client, or another user of this one, never repeats the key of somebody else
+    await Promise.allSettled([other.wallet.giftCards.redeemToWallet('GC-100')]);
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    await Promise.allSettled([t.wallet.giftCards.redeemToWallet('GC-100')]);
+    const keys = seen.map((r) => r.headers['idempotency-key']);
+    expect(keys).toHaveLength(3);
+    expect(new Set(keys).size).toBe(3);
+
+    // an absent key of the caller does not switch the protection off
+    await Promise.allSettled([
+      t.wallet.giftCards.redeemToWallet('GIFT500', { idempotencyKey: undefined }),
+    ]);
+    expect(seen[3].headers['idempotency-key']).toMatch(/^wallet-redeem-/);
+  });
+
+  it('redeemToWallet does not read a balance back for a customer who is gone', async () => {
+    for (const [leave, reason] of [
+      [(t) => t.authenticateAs({ ...TEST_USER, id: 'u_other' }), 'session_changed'],
+      [(t) => t.wallet.destroy(), 'destroyed'],
+    ]) {
+      const t = setup();
+      const release = gatedPost('/v1/me/gift-cards/redeem', { credited: INR('100') });
+      // the caller's own tag: neither the session change nor destroy() can abort the request
+      const settled = rejection(() => t.wallet.giftCards.redeemToWallet('GC-100', { tag: 'mine' }));
+      await until(() => t.http.inflight('mine') === 1);
+      leave(t);
+      release();
+      const error = await settled;
+      expect(error, reason).toBeInstanceOf(AbortError);
+      expect(error.reason).toBe(reason);
+      expect(calls(t), reason).toEqual(['POST /v1/me/gift-cards/redeem']);
+      expect(t.state()).toEqual(INITIAL);
+      expect(t.emitted('wallet:updated')).toEqual([]);
+    }
+  });
+
+  it('redeemToWallet stops trusting the cached balance when its outcome is unknown', async () => {
+    const t = setup();
+    await t.wallet.balance();
+    server.use(http.post(`${BASE}/v1/me/gift-cards/redeem`, () => HttpResponse.error()));
+    const lost = await rejection(() => t.wallet.giftCards.redeemToWallet('GC-100', { retries: 0 }));
+    expect(lost).toBeInstanceOf(NetworkError);
+    // the card may have landed: the next read asks the backend
+    await t.wallet.balance();
+    expect(calls(t).filter((c) => c === 'GET /v1/me/wallet')).toHaveLength(2);
+
+    // a refusal moved nothing: the store is still trusted
+    server.resetHandlers();
+    server.use(...createHandlers({ db: t.db, now: () => NOW }));
+    expect(await rejection(() => t.wallet.giftCards.redeemToWallet('GC-NOPE'))).toBeInstanceOf(
+      UnprocessableError
+    );
+    await t.wallet.balance();
+    expect(calls(t).filter((c) => c === 'GET /v1/me/wallet')).toHaveLength(2);
+    // "already redeemed" may be the echo of an attempt whose answer was lost
+    expect(await rejection(() => t.wallet.giftCards.redeemToWallet('GC-SPENT'))).toBeInstanceOf(
+      ConflictError
+    );
+    await t.wallet.balance();
+    expect(calls(t).filter((c) => c === 'GET /v1/me/wallet')).toHaveLength(3);
+  });
+
   it('redeemToWallet reads the balance back when the backend does not send it', async () => {
     const t = setup();
     server.use(
@@ -1185,7 +1341,7 @@ describe('wallet.referrals', () => {
     const t = setup();
     server.use(
       http.get(`${BASE}/v1/me/referrals`, () =>
-        HttpResponse.json({ data: { code: ' ABC ', reward: 'A free lounge visit' } })
+        HttpResponse.json({ data: { code: ' ABC ', url: 7, reward: 'A free lounge visit' } })
       ),
       http.get(`${BASE}/v1/me/referrals/stats`, () =>
         HttpResponse.json({ data: { joined: 1.9, earned: INR('5') } })
@@ -1223,6 +1379,28 @@ describe('wallet.referrals', () => {
     const second = await rejection(() => t.wallet.referrals.apply('ROHAN2026'));
     expect(second).toBeInstanceOf(ConflictError);
     expect(second.problem.reason).toBe('already_applied');
+    // a conflict may be the echo of an earlier attempt: the balance is read again
+    await t.wallet.balance();
+    expect(calls(t).filter((c) => c === 'GET /v1/me/wallet')).toHaveLength(3);
+  });
+
+  it('apply keys its request per client and per user, not by the code alone', async () => {
+    const t = setup();
+    const seen = spy('post', '/v1/me/referrals/apply');
+    await Promise.allSettled([t.wallet.referrals.apply('FRIEND50')]);
+    await Promise.allSettled([t.wallet.referrals.apply('friend50')]);
+    await Promise.allSettled([t.wallet.referrals.apply('FRIEND50')]);
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    // a code is shared by design: the same one entered by another customer is another request
+    await Promise.allSettled([t.wallet.referrals.apply('FRIEND50')]);
+    await Promise.allSettled([t.wallet.referrals.apply('FRIEND50', { idempotencyKey: 'mine' })]);
+    const keys = seen.map((r) => r.headers['idempotency-key']);
+    expect(keys[0]).toMatch(/^wallet-referral-[a-z0-9]+$/);
+    expect(keys[0]).not.toBe(idempotencyKey('/v1/me/referrals/apply', { code: 'FRIEND50' }));
+    expect(keys[2]).toBe(keys[0]);
+    expect(keys[1]).not.toBe(keys[0]);
+    expect(keys[3]).not.toBe(keys[0]);
+    expect(keys[4]).toBe('mine');
   });
 
   it('apply validates the code and maps the refusals of the backend', async () => {
@@ -1299,6 +1477,179 @@ describe('cached reads', () => {
   });
 });
 
+// ── order of answers ─────────────────────────────────────────────────────────────────────────────
+
+describe('order of answers', () => {
+  const OTHER = { ...TEST_USER, id: 'u_other' };
+
+  it('a read that started before a gift card landed never puts the old balance back', async () => {
+    const t = setup();
+    const release = gated('/v1/me/wallet', balanceFixture);
+    const early = t.wallet.balance();
+    await until(() => t.http.inflight('wallet') === 1);
+    const redeemed = await t.wallet.giftCards.redeemToWallet('GC-100');
+    expect(redeemed.cash).toEqual(INR('1600.00'));
+    release();
+    // the caller gets the answer of its own request; the store keeps the newer balance
+    expect((await early).cash).toEqual(INR('1500.00'));
+    expect(t.state().balance.cash).toEqual(INR('1600.00'));
+    expect(t.emitted('wallet:updated').map((e) => e.payload.reason)).toEqual(['gift_card']);
+    // … which is still trusted
+    expect((await t.wallet.balance()).cash).toEqual(INR('1600.00'));
+    expect(calls(t).sort()).toEqual(['GET /v1/me/wallet', 'POST /v1/me/gift-cards/redeem']);
+  });
+
+  it('the newest balance read wins, whatever the order of arrival', async () => {
+    const t = setup();
+    const older = { ...balanceFixture, cash: INR('1.00') };
+    const newer = { ...balanceFixture, cash: INR('2.00') };
+    const stage = staged('/v1/me/wallet', [older, newer]);
+    const first = t.wallet.balance({ fresh: true });
+    await until(() => stage.count() === 1);
+    // a fresh read is a request of its own, never the answer of one already in flight
+    const second = t.wallet.balance({ fresh: true });
+    await until(() => stage.count() === 2);
+    stage.release[1]();
+    expect((await second).cash).toEqual(INR('2.00'));
+    expect(t.state().balance.cash).toEqual(INR('2.00'));
+    stage.release[0]();
+    expect((await first).cash).toEqual(INR('1.00'));
+    expect(t.state().balance.cash).toEqual(INR('2.00'));
+    expect(t.emitted('wallet:updated')).toHaveLength(1);
+    // the store holds the answer of the newest request and trusts it
+    await t.wallet.balance();
+    expect(stage.count()).toBe(2);
+  });
+
+  it('holds for the loyalty status, the vouchers and the coupons too', async () => {
+    const cases = [
+      [
+        '/v1/me/loyalty',
+        (t, options) => t.wallet.loyalty.status(options),
+        { ...loyaltyFixture, points: 1 },
+        { ...loyaltyFixture, points: 2 },
+        (t) => t.state().loyalty.points,
+      ],
+      [
+        '/v1/me/vouchers',
+        (t, options) => t.wallet.vouchers.list(options),
+        [{ ...vouchersFixture[0], remaining: INR('1.00') }],
+        [{ ...vouchersFixture[0], remaining: INR('2.00') }],
+        (t) => Number(t.state().vouchers[0].remaining.amount),
+      ],
+      [
+        '/v1/me/coupons',
+        (t) => t.wallet.coupons.mine(),
+        [{ code: 'OLD1', label: 'old', discount: '1%' }],
+        [{ code: 'NEW2', label: 'new', discount: '2%' }],
+        (t) => (t.state().coupons[0].code === 'NEW2' ? 2 : 1),
+      ],
+    ];
+    for (const [path, read, older, newer, stored] of cases) {
+      const t = setup();
+      const stage = staged(path, [older, newer]);
+      const first = read(t, { fresh: true });
+      await until(() => stage.count() === 1);
+      const second = read(t, { fresh: true });
+      await until(() => stage.count() === 2);
+      stage.release[1]();
+      await second;
+      expect(stored(t), path).toBe(2);
+      stage.release[0]();
+      await first;
+      expect(stored(t), path).toBe(2);
+    }
+  });
+
+  it('an answer that was in flight when a payment succeeded is stored but not trusted', async () => {
+    const t = setup();
+    const release = gated('/v1/me/wallet', balanceFixture);
+    const pending = t.wallet.balance();
+    await until(() => t.http.inflight('wallet') === 1);
+    t.events.emit('payment:succeeded', {});
+    release();
+    await pending;
+    // it is the best the store knows, but it may predate the payment
+    expect(t.state().balance).toEqual(balanceFixture);
+    await t.wallet.balance();
+    expect(calls(t)).toEqual(['GET /v1/me/wallet', 'GET /v1/me/wallet']);
+    // the read that started after the payment is trusted
+    await t.wallet.balance();
+    expect(calls(t)).toHaveLength(2);
+  });
+
+  it('a balance read that started before a referral was applied is not stored', async () => {
+    const t = setup();
+    const release = gated('/v1/me/wallet', balanceFixture);
+    const pending = t.wallet.balance();
+    await until(() => t.http.inflight('wallet') === 1);
+    await t.wallet.referrals.apply('FRIEND50');
+    release();
+    expect((await pending).promo).toEqual(INR('250.00'));
+    // it may predate the welcome credit
+    expect(t.state().balance).toBeNull();
+    expect(t.emitted('wallet:updated')).toEqual([]);
+    await t.wallet.balance();
+    expect(calls(t).filter((c) => c === 'GET /v1/me/wallet')).toHaveLength(2);
+  });
+
+  it('an applicable answer older than the stored voucher list does not patch it', async () => {
+    const t = setup();
+    await t.wallet.vouchers.list();
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get(`${BASE}/v1/itineraries/:id/vouchers`, async () => {
+        await gate;
+        return HttpResponse.json({ data: [{ ...vouchersFixture[0], remaining: INR('40.00') }] });
+      })
+    );
+    const pending = t.wallet.vouchers.applicable('itn_1');
+    await until(() => t.http.inflight('wallet') === 1);
+    await t.wallet.vouchers.list({ fresh: true });
+    const stored = t.state().vouchers;
+    release();
+    expect((await pending)[0].remaining).toEqual(INR('40.00'));
+    expect(t.state().vouchers).toBe(stored);
+    expect(stored[0].remaining).toEqual(INR('100.00'));
+  });
+
+  it('never answers one user from the HTTP cache or from the request of another', async () => {
+    const t = setup();
+    // a caller cannot opt a balance into the storage-backed HTTP cache
+    const cached = { cache: { ttlMs: 60 * MINUTE_MS } };
+    await t.wallet.balance({}, cached);
+    await t.wallet.loyalty.status({}, cached);
+    await t.wallet.giftCards.check('GC-100', {}, cached);
+    t.db.collection('wallet.balance').get('me').cash = INR('99.00');
+    t.authenticateAs(OTHER);
+    expect((await t.wallet.balance({}, cached)).cash).toEqual(INR('99.00'));
+    expect((await t.wallet.giftCards.check('GC-100', {}, cached)).balance).toEqual(INR('100.00'));
+    expect(t.emitted('http:request').some((e) => e.payload.fromCache)).toBe(false);
+    expect(calls(t)).toHaveLength(5);
+    expect(t.storage.keys().filter((key) => key.includes('cache'))).toEqual([]);
+
+    // a request the session change could not abort (the caller's own tag) is not joined either
+    const s = setup();
+    const theirs = { ...balanceFixture, cash: INR('1.00') };
+    const mine = { ...balanceFixture, cash: INR('2.00') };
+    const stage = staged('/v1/me/wallet', [theirs, mine]);
+    const first = s.wallet.balance({}, { tag: 'mine', dedupe: true });
+    await until(() => stage.count() === 1);
+    s.authenticateAs(OTHER);
+    const second = s.wallet.balance({}, { dedupe: true });
+    await until(() => stage.count() === 2);
+    stage.release[1]();
+    expect((await second).cash).toEqual(INR('2.00'));
+    stage.release[0]();
+    expect((await first).cash).toEqual(INR('1.00'));
+    expect(s.state().balance.cash).toEqual(INR('2.00'));
+    expect(s.emitted('wallet:updated')).toHaveLength(1);
+  });
+});
+
 // ── session changes ──────────────────────────────────────────────────────────────────────────────
 
 describe('session changes', () => {
@@ -1315,6 +1666,24 @@ describe('session changes', () => {
     expect(t.state()).toEqual(INITIAL);
     await t.wallet.balance();
     expect(calls(t).filter((c) => c === 'GET /v1/me/wallet')).toHaveLength(2);
+  });
+
+  it('starts from an empty slice: what an earlier module left there belongs to nobody known', async () => {
+    const t = setup();
+    await t.wallet.balance();
+    await t.wallet.vouchers.list();
+    t.wallet.destroy();
+    // nobody listens any more: the data of the first user stays in the store
+    t.authenticateAs({ ...TEST_USER, id: 'u_other' });
+    expect(t.state().balance).toEqual(balanceFixture);
+    const next = createWalletModule(t.ctx);
+    try {
+      expect(t.state()).toEqual(INITIAL);
+      await next.balance();
+      expect(t.emitted('wallet:updated').pop().payload.previous).toBeNull();
+    } finally {
+      next.destroy();
+    }
   });
 
   it('drops everything when the session ends', async () => {
@@ -1413,7 +1782,7 @@ describe('inside a client', () => {
 describe('destroy', () => {
   it('removes its listeners, starts no timer and refuses further work', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    const t = setup();
+    const t = setup({ inProcess: true });
     const events = [
       'auth:login',
       'auth:logout',
@@ -1456,6 +1825,20 @@ describe('destroy', () => {
 
     t.destroy();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps a late answer out of the store when the request could not be aborted', async () => {
+    const t = setup();
+    const release = gated('/v1/me/wallet', balanceFixture);
+    // the caller's own tag: destroy() does not know this request
+    const pending = t.wallet.balance({}, { tag: 'mine' });
+    await until(() => t.http.inflight('mine') === 1);
+    t.wallet.destroy();
+    release();
+    await Promise.allSettled([pending]);
+    expect(t.state()).toEqual(INITIAL);
+    expect(t.emitted('wallet:updated')).toEqual([]);
+    expect(t.emitted('state:change').filter((e) => e.payload.slice === 'wallet')).toHaveLength(1);
   });
 
   it('aborts what is in flight', async () => {

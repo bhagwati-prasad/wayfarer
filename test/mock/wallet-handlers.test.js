@@ -1,8 +1,9 @@
 // Tests for src/mock/handlers/wallet.js: every route of the in-memory wallet backend answers with
 // the shapes of src/types.js ({ data, meta? } envelopes or 204 on success, RFC 9457 problem
-// documents on failure), the wallet is stateful and shared through options.db, the fixtures add up
-// and the documented error scenarios can be selected. Requests go through the MSW server of
-// test/setup.js with plain fetch (no SDK code in between).
+// documents on failure), the wallet is stateful and shared through options.db (records, replays,
+// request ids and the clock), the fixtures add up and the documented error scenarios can be
+// selected. Requests go through the MSW server of test/setup.js with plain fetch (no SDK code in
+// between).
 import { describe, it, expect, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -305,6 +306,48 @@ describe('createHandlers', () => {
     expect((await call('GET', '/v1/me/wallet')).json.data.cash).toEqual(INR('10.00'));
     db.reset();
     expect((await call('GET', '/v1/me/wallet')).json.data.cash).toEqual(INR('1500.00'));
+  });
+
+  it('keeps nothing outside the db: request ids and replays survive a second set of handlers', async () => {
+    const missing = () => call('GET', '/v1/itineraries/itn_missing/vouchers');
+    expect((await missing()).json.requestId).toBe('req_mock_1');
+    expect((await missing()).json.requestId).toBe('req_mock_2');
+    const redeem = () =>
+      call('POST', '/v1/me/gift-cards/redeem', {
+        body: { code: 'GC-100' },
+        headers: { 'Idempotency-Key': 'key-shared' },
+      });
+    expect((await redeem()).headers.get('idempotent-replayed')).toBeNull();
+
+    // handlers created again over the same db are the same backend
+    server.resetHandlers();
+    server.use(...createHandlers({ db, now: () => NOW }));
+    expect((await missing()).json.requestId).toBe('req_mock_3');
+    const replayed = await redeem();
+    expect(replayed.status).toBe(200);
+    expect(replayed.headers.get('idempotent-replayed')).toBe('true');
+    expect(replayed.json.data.balance.cash).toEqual(INR('1600.00'));
+    expect(db.collection('wallet.transactions').size).toBe(9);
+
+    // a reset starts the backend over, sequence included
+    db.reset();
+    expect((await missing()).json.requestId).toBe('req_mock_1');
+    expect((await redeem()).headers.get('idempotent-replayed')).toBeNull();
+  });
+
+  it('runs on the clock of a shared db unless it is given one of its own', async () => {
+    const later = createMockDb({ now: () => Date.parse('2027-07-01T00:00:00Z') });
+    server.use(...createHandlers({ db: later }));
+    // FLY500 ended on 2027-06-30
+    expect((await call('GET', '/v1/me/coupons')).json.data.map((c) => c.code)).toEqual(['SAVE10']);
+    const redeemed = await call('POST', '/v1/me/gift-cards/redeem', { body: { code: 'GC-100' } });
+    expect(redeemed.json.data.transaction.createdAt).toBe('2027-07-01T00:00:00Z');
+
+    server.use(...createHandlers({ db: later, now: () => NOW }));
+    expect((await call('GET', '/v1/me/coupons')).json.data.map((c) => c.code)).toEqual([
+      'SAVE10',
+      'FLY500',
+    ]);
   });
 
   it('seeds from options instead of the fixtures', async () => {
@@ -930,9 +973,14 @@ describe('referral routes', () => {
         body: { code: 'FRIEND50' },
         headers: { 'Idempotency-Key': 'ref-1' },
       });
-    expect((await apply()).status).toBe(204);
-    expect((await apply()).status).toBe(204);
+    const first = await apply();
+    const second = await apply();
+    expect(first.status).toBe(204);
+    expect(first.headers.get('idempotent-replayed')).toBeNull();
+    expect(second.status).toBe(204);
+    expect(second.headers.get('idempotent-replayed')).toBe('true');
     expect((await call('GET', '/v1/me/wallet')).json.data.promo).toEqual(INR('500.00'));
+    expect(db.collection('wallet.transactions').size).toBe(9);
   });
 });
 
