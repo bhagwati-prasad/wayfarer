@@ -1,0 +1,11 @@
+{
+  "tier": "Silver",
+  "points": 4000,
+  "pointsValue": { "amount": "1000.00", "currency": "INR" },
+  "nextTier": { "name": "Gold", "pointsNeeded": 1000 },
+  "benefits": [
+    "Priority customer support",
+    "Free seat selection on domestic flights",
+    "5% bonus points on every booking"
+  ]
+}

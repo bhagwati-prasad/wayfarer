@@ -1,0 +1,58 @@
+[
+  {
+    "id": "lty_0006",
+    "type": "earn",
+    "points": 540,
+    "description": "Booking WF7K2P, Delhi to Mumbai",
+    "bookingId": "bkg_1001",
+    "balanceAfter": 4000,
+    "createdAt": "2026-11-28T18:45:00+05:30",
+    "expiresAt": "2028-11-30T23:59:59+05:30"
+  },
+  {
+    "id": "lty_0005",
+    "type": "redeem",
+    "points": 1000,
+    "description": "Redeemed on booking WF7K2P",
+    "bookingId": "bkg_1001",
+    "balanceAfter": 3460,
+    "createdAt": "2026-11-28T18:42:10+05:30"
+  },
+  {
+    "id": "lty_0004",
+    "type": "earn",
+    "points": 1260,
+    "description": "Booking WF5T8R, Bengaluru to Dubai",
+    "bookingId": "bkg_0955",
+    "balanceAfter": 4460,
+    "createdAt": "2026-10-05T21:10:00+05:30",
+    "expiresAt": "2028-10-31T23:59:59+05:30"
+  },
+  {
+    "id": "lty_0003",
+    "type": "expire",
+    "points": 300,
+    "description": "Points expired",
+    "balanceAfter": 3200,
+    "createdAt": "2026-09-30T23:59:59+05:30"
+  },
+  {
+    "id": "lty_0002",
+    "type": "earn",
+    "points": 2500,
+    "description": "Booking WF1A2B, Delhi to London",
+    "bookingId": "bkg_0900",
+    "balanceAfter": 3500,
+    "createdAt": "2026-07-11T09:00:00+05:30",
+    "expiresAt": "2028-07-31T23:59:59+05:30"
+  },
+  {
+    "id": "lty_0001",
+    "type": "earn",
+    "points": 1000,
+    "description": "Welcome bonus",
+    "balanceAfter": 1000,
+    "createdAt": "2026-06-01T12:00:00+05:30",
+    "expiresAt": "2028-06-30T23:59:59+05:30"
+  }
+]

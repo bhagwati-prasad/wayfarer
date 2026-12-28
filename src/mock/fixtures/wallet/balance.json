@@ -1,0 +1,8 @@
+{
+  "cash": { "amount": "1500.00", "currency": "INR" },
+  "promo": { "amount": "250.00", "currency": "INR" },
+  "expiring": [
+    { "amount": { "amount": "100.00", "currency": "INR" }, "at": "2027-01-31T23:59:59+05:30" },
+    { "amount": { "amount": "150.00", "currency": "INR" }, "at": "2027-03-31T23:59:59+05:30" }
+  ]
+}

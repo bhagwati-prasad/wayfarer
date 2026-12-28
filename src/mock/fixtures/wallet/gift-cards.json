@@ -1,0 +1,46 @@
+[
+  {
+    "id": "gc_100",
+    "code": "GC-100",
+    "balance": { "amount": "100.00", "currency": "INR" },
+    "expiresAt": "2027-12-31T23:59:59+05:30"
+  },
+  {
+    "id": "gc_gift500",
+    "code": "GIFT500",
+    "balance": { "amount": "500.00", "currency": "INR" },
+    "expiresAt": "2027-12-31T23:59:59+05:30"
+  },
+  {
+    "id": "gc_pin_250",
+    "code": "GC-PIN-250",
+    "pin": "4321",
+    "balance": { "amount": "250.00", "currency": "INR" },
+    "expiresAt": "2027-12-31T23:59:59+05:30"
+  },
+  {
+    "id": "gc_mine_500",
+    "code": "GC-MINE-500",
+    "balance": { "amount": "500.00", "currency": "INR" },
+    "expiresAt": "2027-09-30T23:59:59+05:30",
+    "mine": true
+  },
+  {
+    "id": "gc_spent",
+    "code": "GC-SPENT",
+    "balance": { "amount": "0.00", "currency": "INR" },
+    "expiresAt": "2027-12-31T23:59:59+05:30",
+    "mine": true
+  },
+  {
+    "id": "gc_expired",
+    "code": "GC-EXPIRED",
+    "balance": { "amount": "500.00", "currency": "INR" },
+    "expiresAt": "2026-06-30T23:59:59+05:30"
+  },
+  {
+    "id": "gc_usd_50",
+    "code": "GC-USD-50",
+    "balance": { "amount": "50.00", "currency": "USD" }
+  }
+]

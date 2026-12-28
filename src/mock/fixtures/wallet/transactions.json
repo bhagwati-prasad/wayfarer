@@ -1,0 +1,88 @@
+[
+  {
+    "id": "wtx_0008",
+    "type": "credit",
+    "bucket": "promo",
+    "amount": { "amount": "150.00", "currency": "INR" },
+    "description": "Referral bonus",
+    "source": "referral",
+    "balanceAfter": { "amount": "250.00", "currency": "INR" },
+    "createdAt": "2026-12-10T09:15:00+05:30",
+    "expiresAt": "2027-03-31T23:59:59+05:30"
+  },
+  {
+    "id": "wtx_0007",
+    "type": "debit",
+    "bucket": "cash",
+    "amount": { "amount": "2000.00", "currency": "INR" },
+    "description": "Paid for booking WF7K2P",
+    "source": "booking",
+    "bookingId": "bkg_1001",
+    "balanceAfter": { "amount": "1500.00", "currency": "INR" },
+    "createdAt": "2026-11-28T18:42:10+05:30"
+  },
+  {
+    "id": "wtx_0006",
+    "type": "credit",
+    "bucket": "cash",
+    "amount": { "amount": "3500.00", "currency": "INR" },
+    "description": "Refund for cancelled booking WF3M9Q",
+    "source": "refund",
+    "bookingId": "bkg_0987",
+    "balanceAfter": { "amount": "3500.00", "currency": "INR" },
+    "createdAt": "2026-11-20T11:05:00+05:30"
+  },
+  {
+    "id": "wtx_0005",
+    "type": "credit",
+    "bucket": "promo",
+    "amount": { "amount": "100.00", "currency": "INR" },
+    "description": "Festive cashback",
+    "source": "promotion",
+    "balanceAfter": { "amount": "100.00", "currency": "INR" },
+    "createdAt": "2026-11-01T08:00:00+05:30",
+    "expiresAt": "2027-01-31T23:59:59+05:30"
+  },
+  {
+    "id": "wtx_0004",
+    "type": "debit",
+    "bucket": "promo",
+    "amount": { "amount": "200.00", "currency": "INR" },
+    "description": "Promotional credit expired",
+    "source": "expiry",
+    "balanceAfter": { "amount": "0.00", "currency": "INR" },
+    "createdAt": "2026-10-31T23:59:59+05:30"
+  },
+  {
+    "id": "wtx_0003",
+    "type": "debit",
+    "bucket": "cash",
+    "amount": { "amount": "500.00", "currency": "INR" },
+    "description": "Paid for booking WF1A2B",
+    "source": "booking",
+    "bookingId": "bkg_0900",
+    "balanceAfter": { "amount": "0.00", "currency": "INR" },
+    "createdAt": "2026-09-14T07:30:45+05:30"
+  },
+  {
+    "id": "wtx_0002",
+    "type": "credit",
+    "bucket": "promo",
+    "amount": { "amount": "200.00", "currency": "INR" },
+    "description": "Welcome credit",
+    "source": "promotion",
+    "balanceAfter": { "amount": "200.00", "currency": "INR" },
+    "createdAt": "2026-08-02T10:00:00+05:30",
+    "expiresAt": "2026-10-31T23:59:59+05:30"
+  },
+  {
+    "id": "wtx_0001",
+    "type": "credit",
+    "bucket": "cash",
+    "amount": { "amount": "500.00", "currency": "INR" },
+    "description": "Gift card added to wallet",
+    "source": "gift_card",
+    "balanceAfter": { "amount": "500.00", "currency": "INR" },
+    "createdAt": "2026-08-01T16:20:00+05:30"
+  }
+]

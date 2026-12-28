@@ -1,0 +1,35 @@
+[
+  {
+    "id": "vch_100",
+    "code": "VCH-100-XK2P",
+    "amount": { "amount": "100.00", "currency": "INR" },
+    "remaining": { "amount": "100.00", "currency": "INR" },
+    "expiresAt": "2027-06-30T23:59:59+05:30",
+    "source": "goodwill"
+  },
+  {
+    "id": "vch_refund_1",
+    "code": "VCH-RF-7Q4M",
+    "amount": { "amount": "2500.00", "currency": "INR" },
+    "remaining": { "amount": "1200.00", "currency": "INR" },
+    "expiresAt": "2027-11-20T23:59:59+05:30",
+    "source": "refund",
+    "restrictions": "Valid on flights booked on this site only"
+  },
+  {
+    "id": "vch_spent",
+    "code": "VCH-SP-3N8D",
+    "amount": { "amount": "300.00", "currency": "INR" },
+    "remaining": { "amount": "0.00", "currency": "INR" },
+    "expiresAt": "2027-04-30T23:59:59+05:30",
+    "source": "refund"
+  },
+  {
+    "id": "vch_expired",
+    "code": "VCH-OLD-1A2B",
+    "amount": { "amount": "750.00", "currency": "INR" },
+    "remaining": { "amount": "750.00", "currency": "INR" },
+    "expiresAt": "2026-09-30T23:59:59+05:30",
+    "source": "cancellation"
+  }
+]

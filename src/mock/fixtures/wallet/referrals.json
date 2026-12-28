@@ -1,0 +1,10 @@
+{
+  "code": "TESTFLY25",
+  "url": "https://www.ota.com/invite/TESTFLY25",
+  "reward": { "amount": "500.00", "currency": "INR" },
+  "refereeReward": { "amount": "250.00", "currency": "INR" },
+  "invited": 5,
+  "joined": 2,
+  "earned": { "amount": "1000.00", "currency": "INR" },
+  "acceptedCodes": ["FRIEND50", "ROHAN2026"]
+}

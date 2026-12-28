@@ -1,0 +1,58 @@
+[
+  {
+    "code": "SAVE10",
+    "label": "10% off flights",
+    "discount": "10% off, up to INR 1,500",
+    "validUntil": "2027-12-31T23:59:59+05:30",
+    "conditions": "On bookings of INR 5,000 or more",
+    "mine": true,
+    "rule": {
+      "type": "percent",
+      "value": 10,
+      "max": { "amount": "1500.00", "currency": "INR" },
+      "minAmount": { "amount": "5000.00", "currency": "INR" }
+    }
+  },
+  {
+    "code": "FLY500",
+    "label": "INR 500 off",
+    "discount": "INR 500 off",
+    "validUntil": "2027-06-30T23:59:59+05:30",
+    "conditions": "On bookings of INR 10,000 or more",
+    "mine": true,
+    "rule": {
+      "type": "flat",
+      "value": { "amount": "500.00", "currency": "INR" },
+      "minAmount": { "amount": "10000.00", "currency": "INR" }
+    }
+  },
+  {
+    "code": "WELCOME250",
+    "label": "Welcome offer",
+    "discount": "INR 250 off your first booking",
+    "validUntil": "2027-12-31T23:59:59+05:30",
+    "mine": false,
+    "rule": { "type": "flat", "value": { "amount": "250.00", "currency": "INR" } }
+  },
+  {
+    "code": "BIGTRIP2000",
+    "label": "INR 2,000 off long trips",
+    "discount": "INR 2,000 off",
+    "validUntil": "2027-12-31T23:59:59+05:30",
+    "conditions": "On bookings of INR 50,000 or more",
+    "mine": false,
+    "rule": {
+      "type": "flat",
+      "value": { "amount": "2000.00", "currency": "INR" },
+      "minAmount": { "amount": "50000.00", "currency": "INR" }
+    }
+  },
+  {
+    "code": "EXPIRED5",
+    "label": "5% off (ended)",
+    "discount": "5% off",
+    "validUntil": "2026-06-30T23:59:59+05:30",
+    "mine": true,
+    "rule": { "type": "percent", "value": 5 }
+  }
+]
