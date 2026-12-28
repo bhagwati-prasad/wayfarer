@@ -1,0 +1,75 @@
+[
+  {
+    "id": "tkt_1",
+    "subject": "Refund for my cancelled DEL-BOM flight",
+    "category": "refund",
+    "status": "pending",
+    "bookingId": "bkg_sample",
+    "messages": [
+      {
+        "id": "msg_1",
+        "from": "user",
+        "text": "The airline cancelled my flight on 3 December. When will the refund reach my card?",
+        "at": "2026-12-08T09:15:00Z"
+      },
+      {
+        "id": "msg_2",
+        "from": "agent",
+        "text": "We have filed the refund with the airline. Could you confirm the last four digits of the card you paid with?",
+        "at": "2026-12-08T11:02:00Z"
+      }
+    ],
+    "updatedAt": "2026-12-08T11:02:00Z"
+  },
+  {
+    "id": "tkt_2",
+    "subject": "Invoice with company GST details",
+    "category": "invoice",
+    "status": "resolved",
+    "bookingId": "bkg_sample",
+    "messages": [
+      {
+        "id": "msg_3",
+        "from": "user",
+        "text": "Please add our GSTIN to the invoice of this booking. The registration certificate is attached.",
+        "at": "2026-11-20T06:40:00Z",
+        "attachments": ["https://cdn.ota.com/support/attachments/att_1/gst-certificate.pdf"]
+      },
+      {
+        "id": "msg_4",
+        "from": "agent",
+        "text": "Done. The updated invoice is attached and also available under My trips.",
+        "at": "2026-11-21T08:05:00Z",
+        "attachments": ["https://cdn.ota.com/support/attachments/att_2/invoice-WF7K2M.pdf"]
+      }
+    ],
+    "updatedAt": "2026-11-21T08:05:00Z"
+  },
+  {
+    "id": "tkt_3",
+    "subject": "Wheelchair assistance at Dubai airport",
+    "category": "special_assistance",
+    "status": "closed",
+    "messages": [
+      {
+        "id": "msg_5",
+        "from": "user",
+        "text": "My mother needs a wheelchair from the gate to the taxi stand on arrival.",
+        "at": "2026-10-02T14:20:00Z"
+      },
+      {
+        "id": "msg_6",
+        "from": "agent",
+        "text": "The airline has confirmed wheelchair assistance (WCHR) on both flights.",
+        "at": "2026-10-02T16:45:00Z"
+      },
+      {
+        "id": "msg_7",
+        "from": "user",
+        "text": "Thank you, that is all I needed.",
+        "at": "2026-10-03T05:10:00Z"
+      }
+    ],
+    "updatedAt": "2026-10-03T05:10:00Z"
+  }
+]

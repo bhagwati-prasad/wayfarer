@@ -368,7 +368,7 @@ function resolveLimits(given) {
   const types = Array.isArray(g.types)
     ? g.types
         .map((t) => (typeof t === 'string' ? t.trim().toLowerCase() : ''))
-        .filter((t) => t === '*' || MEDIA_TYPE_RE.test(t))
+        .filter((t) => t === '*' || t === '*/*' || MEDIA_TYPE_RE.test(t))
     : [];
   return {
     maxFiles: positiveInt(g.maxFiles) ?? DEFAULT_ATTACHMENT_LIMITS.maxFiles,
@@ -379,17 +379,18 @@ function resolveLimits(given) {
 }
 
 /**
- * The media type of a file: its own (parameters dropped), else the one its extension stands for.
+ * The media type of a file: its own (parameters dropped), else the one its extension stands for
+ * (also when its own is the catch‑all `application/octet-stream`).
  * @param {Attachment} file
  * @returns {string} `''` when unknown
  */
 function mediaTypeOf(file) {
   const own = typeof file.type === 'string' ? file.type.split(';')[0].trim().toLowerCase() : '';
-  if (own) return own;
+  if (own && own !== 'application/octet-stream') return own;
   const name = typeof file.name === 'string' ? file.name : '';
   const dot = name.lastIndexOf('.');
   const extension = dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';
-  return hasOwn(EXTENSION_TYPES, extension) ? EXTENSION_TYPES[extension] : '';
+  return hasOwn(EXTENSION_TYPES, extension) ? EXTENSION_TYPES[extension] : own;
 }
 
 /**

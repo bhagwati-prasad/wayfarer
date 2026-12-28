@@ -1,0 +1,38 @@
+{
+  "markets": {
+    "default": {
+      "phone": "+1 800 555 0142",
+      "hours": "24 hours, every day",
+      "chat": true,
+      "email": "help@ota.com",
+      "callback": true
+    },
+    "IN": {
+      "phone": "+91 124 555 0142",
+      "hours": "Mon-Sun 08:00-22:00 IST",
+      "chat": true,
+      "whatsapp": "+91 98110 55501",
+      "email": "care.in@ota.com",
+      "callback": true
+    },
+    "AE": {
+      "phone": "+971 4 555 0142",
+      "hours": "Sat-Thu 09:00-18:00 GST",
+      "chat": false,
+      "whatsapp": "+971 50 555 0142",
+      "email": "care.ae@ota.com",
+      "callback": true
+    },
+    "GB": {
+      "phone": "+44 20 5550 0142",
+      "hours": "Mon-Fri 08:00-20:00, Sat-Sun 09:00-17:00 UK time",
+      "chat": true,
+      "email": "care.uk@ota.com",
+      "callback": false
+    }
+  },
+  "booking": {
+    "hours": "24 hours, every day (priority line for booked trips)",
+    "callback": true
+  }
+}

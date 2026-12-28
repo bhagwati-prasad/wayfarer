@@ -1,0 +1,5 @@
+{
+  "etaMinutes": 15,
+  "maxDaysAhead": 7,
+  "topics": ["booking", "payment", "refund", "change", "baggage", "special_assistance", "other"]
+}
