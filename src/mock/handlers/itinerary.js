@@ -36,9 +36,11 @@
  * serves an expired cart); a booked or abandoned cart refuses changes with `409 CONFLICT`; a fourth
  * extension `409 EXTEND_NOT_ALLOWED`; travelers named `MISMATCH` `422 NAME_MISMATCH`, a document
  * numbered `INVALID` `422 DOCUMENT_INVALID`, the same person twice `422 DUPLICATE_TRAVELER`; a
- * malformed body `422 VALIDATION_FAILED` with `errors[]`; lock `lock_missing` `404`, `lock_expired`
- * (or a lock past its window) `410 PRICE_LOCK_EXPIRED`; an offer id ending `-expired` / `-soldout`
- * at create `410 OFFER_EXPIRED` / `410 OFFER_UNAVAILABLE`. `options.scenarios.<route>` or the
+ * malformed body (an offer without a usable price or slices included) `422 VALIDATION_FAILED` with
+ * `errors[]`, and a route that fails on its own `500 INTERNAL_ERROR` — a problem document either
+ * way, never a raw exception; lock `lock_missing` `404`, `lock_expired` (or a lock past its window)
+ * `410 PRICE_LOCK_EXPIRED`; an offer id ending `-expired` / `-soldout` at create `410
+ * OFFER_EXPIRED` / `410 OFFER_UNAVAILABLE`. `options.scenarios.<route>` or the
  * request header `X-Mock-Scenario` selects `error` (500) on any route, `expired` on any cart route
  * and, at create, `offer_expired` · `offer_unavailable` · `price_changed` (409 with `from` / `to`).
  * Without `Authorization` / `X-Guest-Token` every route answers `401 UNAUTHENTICATED`
@@ -48,6 +50,7 @@
 
 import { http, HttpResponse, delay } from 'msw';
 import { createEndpoints } from '../../core/endpoints.js';
+import { ValidationError } from '../../errors/index.js';
 import { fromPricingResponse } from '../../adapters/amadeus/pricing.js';
 import { add, compare, money, multiply, subtract } from '../../utils/money.js';
 import { createMockDb, isMockDb } from '../db.js';
@@ -203,20 +206,68 @@ function iso(ms) {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-/** @param {unknown} v @returns {v is Money} */
+/** @param {unknown} v @returns {v is Money} an amount `utils/money` can compute with */
 function isMoney(v) {
-  return (
-    isObject(v) &&
-    typeof v.currency === 'string' &&
-    /^[A-Za-z]{3}$/.test(v.currency) &&
-    (typeof v.amount === 'string' || typeof v.amount === 'number') &&
-    Number.isFinite(Number(v.amount))
-  );
+  if (!isObject(v) || typeof v.currency !== 'string') return false;
+  if (typeof v.amount !== 'string' && typeof v.amount !== 'number') return false;
+  try {
+    money(v.amount, v.currency);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-/** @param {unknown} v @returns {boolean} an SDK `Offer` */
-function isOffer(v) {
-  return isObject(v) && str(v.id) !== undefined && Array.isArray(v.slices) && isObject(v.price);
+/** Members of a `PriceBreakdown` the fare is computed from (all but `total` optional). */
+const PRICE_PARTS = Object.freeze(['base', 'taxes', 'fees', 'perPax', 'ancillaries']);
+
+/**
+ * What keeps a body entry from being a priced SDK `Offer` the cart can compute with: the JSON
+ * pointer (below the offer) and the reason, or `undefined` for an offer that is fine. Checked up
+ * front so that a malformed offer is answered `422`, never with a crash of the route.
+ * @param {unknown} v
+ * @returns {{ at: string, detail: string }|undefined}
+ */
+function offerFault(v) {
+  if (!isObject(v) || str(v.id) === undefined) return { at: 'id', detail: 'an offer needs an id' };
+  if (!isObject(v.price) || !isMoney(v.price.total)) {
+    return { at: 'price/total', detail: 'price.total must be { amount, currency }' };
+  }
+  for (const key of PRICE_PARTS) {
+    if (v.price[key] !== undefined && v.price[key] !== null && !isMoney(v.price[key])) {
+      return { at: `price/${key}`, detail: `price.${key} must be { amount, currency }` };
+    }
+  }
+  const sliced =
+    Array.isArray(v.slices) &&
+    v.slices.every(
+      (slice) =>
+        isObject(slice) &&
+        (slice.segments === undefined ||
+          (Array.isArray(slice.segments) && slice.segments.every(isObject)))
+    );
+  if (!sliced) return { at: 'slices', detail: 'slices must be slices with their segments' };
+  if (v.passengers !== undefined && !Array.isArray(v.passengers)) {
+    return { at: 'passengers', detail: 'passengers must be a list of passenger prices' };
+  }
+  for (const [i, group] of list(v.passengers).entries()) {
+    const unit = isObject(group) ? group.unit : undefined;
+    if (!isObject(group) || (unit !== undefined && !isObject(unit))) {
+      return { at: `passengers/${i}`, detail: 'a passenger price must be { type, count, unit }' };
+    }
+    for (const key of ['total', 'base', 'taxes']) {
+      const amount = isObject(unit) ? unit[key] : undefined;
+      const missing = amount === undefined || amount === null;
+      // a unit price needs its total; base and taxes may be left out
+      if (isObject(unit) && (missing ? key === 'total' : !isMoney(amount))) {
+        return {
+          at: `passengers/${i}/unit/${key}`,
+          detail: `unit.${key} must be { amount, currency }`,
+        };
+      }
+    }
+  }
+  return undefined;
 }
 
 /** `amount` in `currency`, normalised. @param {Money} m @returns {Money} */
@@ -309,9 +360,17 @@ export function createHandlers(options = {}) {
   const requirementsTemplate = copy(
     isObject(o.requirements) ? o.requirements : requirementsFixture
   );
-  /** @type {PriceLockOption[]} */
+  /** Price‑lock products that can be sold: an id, a duration and a fee. @type {PriceLockOption[]} */
   const lockOptionsTemplate = copy(
     Array.isArray(o.lockOptions) ? o.lockOptions : lockOptionsFixture
+  ).filter(
+    (option) =>
+      isObject(option) &&
+      str(option.id) !== undefined &&
+      typeof option.durationHours === 'number' &&
+      option.durationHours > 0 &&
+      isMoney(option.fee) &&
+      (option.capAmount === undefined || isMoney(option.capAmount))
   );
   const scenarios = isObject(o.scenarios) ? o.scenarios : {};
 
@@ -405,7 +464,16 @@ export function createHandlers(options = {}) {
         if (e instanceof Reply) {
           return problem(info.request, e.status, e.code, e.detail, e.extensions);
         }
-        throw e;
+        // amounts that do not add up (offers and unit prices in different currencies) are the
+        // request's fault; whatever else goes wrong is this backend's — both answer a problem
+        // document, never a raw exception
+        const detail = e instanceof Error && e.message ? e.message : 'The itinerary service failed';
+        if (e instanceof ValidationError) {
+          return problem(info.request, 422, 'VALIDATION_FAILED', detail, {
+            errors: [{ code: 'invalid', detail }],
+          });
+        }
+        return problem(info.request, 500, 'INTERNAL_ERROR', detail);
       }
     };
   }
@@ -684,10 +752,17 @@ export function createHandlers(options = {}) {
    * @returns {{ offers: Offer[], bookingRequirements: unknown }}
    */
   function offersOf(body) {
-    const sent = list(body.offers).filter(isOffer);
-    if (list(body.offers).length !== sent.length) {
-      throw invalid('offers', 'type', 'offers must be priced offers ({ id, slices, price, raw })');
-    }
+    const sent = list(body.offers);
+    sent.forEach((offer, i) => {
+      const fault = offerFault(offer);
+      if (fault) {
+        throw invalid(
+          `offers/${i}/${fault.at}`,
+          'type',
+          `offers must be priced offers ({ id, slices, price, raw }): ${fault.detail}`
+        );
+      }
+    });
     if (sent.length > MAX_OFFERS) {
       throw invalid('offers', 'too_many', `An itinerary holds at most ${MAX_OFFERS} offers`);
     }

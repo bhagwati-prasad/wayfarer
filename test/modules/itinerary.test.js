@@ -1889,6 +1889,15 @@ describe('itinerary.holdPolicy', () => {
     // pricing.json states lastTicketingDate 2027-10-21
     expect(itinerary.holdPolicy().freeUntil).toBe('2027-10-21T23:59:59+05:30');
   });
+
+  it('does not turn an office-local deadline into UTC when it caps it', async () => {
+    // no offset: the time zone of the office is unknown (C-1), so none is made up
+    const offer = pricedOffer('s1', (o) => {
+      o.hold = { allowed: true, freeUntil: '2027-11-01T18:00:00', options: [] };
+    });
+    const { itinerary } = await withCart({ offers: [offer] });
+    expect(itinerary.holdPolicy().freeUntil).toBe('2027-10-21T23:59:59');
+  });
 });
 
 // ── expiry ───────────────────────────────────────────────────────────────────────────────────────
@@ -2530,5 +2539,623 @@ describe('itinerary — lean backends', () => {
     const reclassed = await itinerary.reprice({ force: true });
     expect(reclassed).toMatchObject({ changed: true, from: CHANGED_TOTAL, to: CHANGED_TOTAL });
     expect(events('itinerary:priceChanged')[0].changeReasons).toContain('class');
+  });
+});
+
+// ── overlapping calls ────────────────────────────────────────────────────────────────────────────
+
+describe('itinerary — overlapping calls', () => {
+  /** A route whose first request waits for `release()` before it reaches the backend. */
+  function holdRequest(method, path) {
+    let release;
+    const gate = new Promise((resolve) => (release = resolve));
+    let held = false;
+    const handler = msw[method](`${BASE}${path}`, async () => {
+      if (held) return;
+      held = true;
+      await gate;
+    });
+    return { handler, release: () => release() };
+  }
+
+  /** A route the backend of `db` handles at once, but whose first answer waits for `release()`. */
+  function holdAnswer(method, path, db) {
+    let release;
+    const gate = new Promise((resolve) => (release = resolve));
+    let held = false;
+    const handler = msw[method](`${BASE}${path}`, async ({ request }) => {
+      if (held) return undefined;
+      held = true;
+      const answer = await getResponse(createHandlers({ db }), request.clone());
+      await gate;
+      return answer;
+    });
+    return { handler, release: () => release() };
+  }
+
+  /** A pricing route that waits for `release()` on its first request. */
+  function heldPricing() {
+    let release;
+    const gate = new Promise((resolve) => (release = resolve));
+    let held = false;
+    const pricing = async (body) => {
+      if (!held) {
+        held = true;
+        await gate;
+      }
+      return pricedAsSent(body);
+    };
+    return { pricing, release: () => release() };
+  }
+
+  const seat = (segmentId, passengerId = '1') => ({
+    id: `sel_${segmentId}`,
+    serviceId: 'seat-12A',
+    type: 'seat',
+    passengerId,
+    segmentId,
+    quantity: 1,
+    price: INR('500.00'),
+    detail: '12A',
+  });
+
+  /** Put selections on the cart the way the ancillaries module does. */
+  const select = (t, selections) =>
+    t.store.set('itinerary', (s) => ({ ...s, current: { ...s.current, ancillaries: selections } }));
+
+  it('never leaves the slice loading when the call that overtook a create fails', async () => {
+    const first = holdRequest('post', '/v1/itineraries');
+    const a = setup({ extra: [first.handler] });
+    const older = fails(a.itinerary.create({ offerIds: ['s1:1'] }));
+    await settle();
+    expect(a.slice().status).toBe('loading');
+    // the newer call fails before it asks the backend for anything
+    expectIssue(
+      await fails(a.itinerary.create({ offerIds: ['s9:9'] })),
+      'offerIds[0]',
+      'not_found'
+    );
+    expect(a.slice()).toEqual(INITIAL);
+    first.release();
+    expect((await older).reason).toBe('superseded');
+    await settle();
+    expect(a.slice()).toEqual(INITIAL);
+    expect(a.itinerary.current()).toBeNull();
+
+    const second = holdRequest('post', '/v1/itineraries');
+    const b = setup({ extra: [second.handler] });
+    const waiting = fails(b.itinerary.create({ offerIds: ['s1:1'] }));
+    await settle();
+    expect(b.slice().status).toBe('loading');
+    expect(await fails(b.itinerary.fromLock('lock_missing'))).toBeInstanceOf(NotFoundError);
+    expect(b.slice()).toEqual(INITIAL);
+    second.release();
+    expect((await waiting).reason).toBe('superseded');
+    expect(b.slice()).toEqual(INITIAL);
+  });
+
+  it('does not keep saying it loads once it was destroyed', async () => {
+    const held = heldPricing();
+    const { itinerary, slice } = setup({ pricing: held.pricing });
+    const pending = fails(itinerary.create({ offerIds: ['s1:1'] }));
+    await settle();
+    expect(slice().status).toBe('loading');
+    itinerary.destroy();
+    expect(slice().status).toBe('idle');
+    held.release();
+    expect((await pending).reason).toBe('destroyed');
+    expect(slice()).toEqual(INITIAL);
+  });
+
+  it('drops the answer of a get that clear() overtook', async () => {
+    fakeClock();
+    const read = holdRequest('get', '/v1/itineraries/:id');
+    const { itinerary, cart, slice, t, events } = await withCart({ extra: [read.handler] });
+    const pending = fails(itinerary.get(cart.id, { fresh: true }));
+    await settle();
+    itinerary.clear({ abandon: false });
+    read.release();
+    const error = await pending;
+    expect(error).toBeInstanceOf(AbortError);
+    expect(error.reason).toBe('superseded');
+    // the cart is not brought back: no state, no stored id, no timer
+    expect(slice()).toEqual(INITIAL);
+    expect(t.storage.get('itinerary.id')).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(30 * MINUTE);
+    expect(events('itinerary:expired')).toEqual([]);
+  });
+
+  it('lets a create win over a resume that answers later', async () => {
+    const first = await withCart();
+    first.t.destroy();
+
+    const read = holdRequest('get', '/v1/itineraries/:id');
+    const again = setup({
+      db: first.db,
+      stored: first.cart.id,
+      offers: [pricedOffer('s2')],
+      extra: [read.handler],
+    });
+    const resumed = again.itinerary.resume();
+    await settle();
+    const created = await again.itinerary.create({ offerIds: ['s2:1'] });
+    read.release();
+    // the stored cart is not put back over the one the user has just made
+    expect(await resumed).toBe(created);
+    expect(again.itinerary.current()).toBe(created);
+    expect(again.t.storage.get('itinerary.id')).toBe(created.id);
+    expect(again.events('itinerary:created').map((e) => e.itinerary.id)).toEqual([created.id]);
+    again.t.destroy();
+
+    const reread = holdRequest('get', '/v1/itineraries/:id');
+    const third = setup({ db: first.db, stored: first.cart.id, extra: [reread.handler] });
+    const pending = third.itinerary.resume();
+    await settle();
+    third.itinerary.clear();
+    reread.release();
+    expect(await pending).toBeNull();
+    expect(third.slice()).toEqual(INITIAL);
+    expect(third.t.storage.get('itinerary.id')).toBeUndefined();
+  });
+
+  it('lets the later of two loads of different carts win', async () => {
+    const read = holdRequest('get', '/v1/itineraries/:id');
+    const { itinerary, cart, db, t } = await withCart({ extra: [read.handler] });
+    const record = db.collection('itineraries').get(cart.id);
+    db.collection('itineraries').set('itn_x', { ...clone(record), id: 'itn_x' });
+    db.collection('itineraries').set('itn_y', { ...clone(record), id: 'itn_y' });
+    const first = fails(itinerary.get('itn_x'));
+    await settle();
+    const second = await itinerary.get('itn_y');
+    read.release();
+    expect((await first).reason).toBe('superseded');
+    expect(itinerary.current()).toBe(second);
+    expect(t.storage.get('itinerary.id')).toBe('itn_y');
+  });
+
+  it('emits nothing for a cart that is no longer the current one', async () => {
+    const promo = holdRequest('post', '/v1/itineraries/:id/promo');
+    const a = await withCart({ extra: [promo.handler] });
+    const applying = a.itinerary.applyPromo('SAVE10');
+    await settle();
+    a.itinerary.clear({ abandon: false });
+    promo.release();
+    // the caller still learns what the backend did …
+    expect((await applying).promo.code).toBe('SAVE10');
+    // … but the cleared cart is not written back and nothing is announced for it
+    expect(a.slice()).toEqual(INITIAL);
+    expect(a.events('itinerary:promoApplied')).toEqual([]);
+    expect(a.t.emitted('itinerary:*').map((e) => e.type)).toEqual([
+      'itinerary:created',
+      'itinerary:cleared',
+    ]);
+
+    const lockRoute = holdRequest('post', '/v1/itineraries/:id/price-lock');
+    const b = await withCart({
+      extra: [lockRoute.handler],
+      slices: { booking: { current: null, status: 'idle' } },
+    });
+    const locking = b.itinerary.lock('lock_24h');
+    await settle();
+    b.itinerary.clear({ abandon: false });
+    lockRoute.release();
+    expect((await locking).type).toBe('price_lock');
+    expect(b.t.store.get('booking')).toEqual({ current: null, status: 'idle' });
+    expect(b.events('itinerary:locked')).toEqual([]);
+    expect(b.events('booking:created')).toEqual([]);
+    expect(b.slice().lockId).toBeNull();
+  });
+
+  it('saves no drafts and announces no travelers for a cart that was replaced', async () => {
+    const db = createMockDb();
+    const put = holdAnswer('put', '/v1/itineraries/:id/travelers', db);
+    const save = vi.fn();
+    const { itinerary, events } = await withCart({
+      db,
+      extra: [put.handler],
+      offers: [pricedOffer('s1'), pricedOffer('s2')],
+      config: { persist: { drafts: true } },
+      modules: { travelers: { drafts: { save } } },
+    });
+    const saving = itinerary.setTravelers(travelers(), contact());
+    await settle();
+    const newer = await itinerary.create({ offerIds: ['s2:1'] });
+    put.release();
+    expect(await saving).toEqual({ valid: true, issues: [] });
+    expect(itinerary.current()).toBe(newer);
+    expect(itinerary.travelers()).toEqual([]);
+    expect(events('itinerary:travelersSet')).toEqual([]);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('keeps the rules of a cart apart from the late answer of the one it replaced', async () => {
+    const db = createMockDb();
+    const patch = holdAnswer('patch', '/v1/itineraries/:id/offers', db);
+    const { itinerary, events } = await withCart({
+      db,
+      extra: [patch.handler],
+      offers: [pricedOffer('s1'), pricedOffer('s2'), pricedOffer('s3')],
+    });
+    const changing = itinerary.replaceOffer('s2:1');
+    await settle();
+    const second = await itinerary.create({ offerIds: ['s3:1'] });
+    patch.release();
+    // the change resolves the cart it was made for and leaves the new one alone
+    expect((await changing).id).toBe('itn_1');
+    expect(itinerary.current()).toBe(second);
+    expect(events('itinerary:updated')).toEqual([]);
+    // the provider rules of the new cart (C-23) are still merged into a fresh answer
+    const rules = await itinerary.requirements({ fresh: true });
+    expect(rules.threeDsRequired).toBe(true);
+    expect(Object.keys(rules.perTraveler)).toEqual(['1', '2', '3', '4']);
+    expect(rules.nameRules).toEqual(requirementsFixture.nameRules);
+  });
+
+  it('sends nothing for a cart that was cleared while its new offers were priced', async () => {
+    const held = heldPricing();
+    const { itinerary, state, paths } = await withCart({
+      offers: [pricedOffer('s1'), pricedOffer('s2')],
+    });
+    state.pricing = held.pricing;
+    const pending = fails(itinerary.replaceOffer('s2:1'));
+    await settle();
+    itinerary.clear({ abandon: false });
+    held.release();
+    const error = await pending;
+    expect(error).toBeInstanceOf(AbortError);
+    expect(error.reason).toBe('superseded');
+    expect(paths()).toEqual([`POST ${PRICING}`]);
+  });
+
+  it('does not send travelers to a cart that was cleared while its rules were loaded', async () => {
+    const db = createMockDb();
+    const rules = holdRequest('get', '/v1/itineraries/:id/requirements');
+    const { itinerary, cart, paths } = await withCart({
+      db,
+      extra: [createWithoutRequirements(db), rules.handler],
+    });
+    const pending = fails(itinerary.setTravelers(travelers(), contact()));
+    await settle();
+    itinerary.clear({ abandon: false });
+    rules.release();
+    expect((await pending).reason).toBe('superseded');
+    expect(paths()).toEqual([`GET /v1/itineraries/${cart.id}/requirements`]);
+  });
+
+  it('does not revive a cart whose deadline passed while an answer was on its way', async () => {
+    fakeClock();
+    const db = createMockDb();
+    const promo = holdAnswer('post', '/v1/itineraries/:id/promo', db);
+    const { itinerary, slice, events, t } = await withCart({ db, extra: [promo.handler] });
+    const applying = itinerary.applyPromo('SAVE10', { timeoutMs: 60 * MINUTE });
+    await settle();
+    vi.advanceTimersByTime(20 * MINUTE);
+    expect(events('itinerary:expired')).toHaveLength(1);
+    promo.release();
+    // the backend answered while the cart was alive: the caller gets that answer …
+    expect((await applying).promo.code).toBe('SAVE10');
+    // … and the cart stays expired, once
+    expect(slice().status).toBe('expired');
+    expect(slice().error).toBeInstanceOf(ItineraryExpiredError);
+    expect(events('itinerary:expired')).toHaveLength(1);
+    expect(events('itinerary:promoApplied')).toEqual([]);
+    expect(t.storage.get('itinerary.id')).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('announces the expiry once even when the backend lags behind', async () => {
+    fakeClock();
+    // the clock of the backend stands still: it keeps calling the cart active
+    const { itinerary, cart, events, slice, t } = await withCart({ handlers: { now: () => T0 } });
+    vi.advanceTimersByTime(20 * MINUTE);
+    expect(events('itinerary:expired')).toHaveLength(1);
+    const read = await itinerary.get(cart.id, { fresh: true });
+    expect(read.status).toBe('expired');
+    expect(itinerary.current()).toBe(read);
+    expect(slice().error).toBeInstanceOf(ItineraryExpiredError);
+    expect(events('itinerary:expired')).toHaveLength(1);
+    expect(t.storage.get('itinerary.id')).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('folds a selection only into the offer it was chosen on', async () => {
+    // two one-way offers of different searches: their wire offer and segment ids are the same (C-3)
+    const { itinerary, cart, log, t } = await withCart(
+      { offers: [pricedOffer('a'), pricedOffer('b')] },
+      { offerIds: ['a:1', 'b:1'] }
+    );
+    const outbound = cart.offers[0].slices[0].segments[0].id;
+    expect(outbound).toBe('a:1:2');
+    expect(cart.offers[1].slices[0].segments[0].id).toBe('b:1:2');
+    select(t, [seat(outbound)]);
+    await itinerary.reprice();
+    const seats = log[0].body.data.flightOffers.map((offer) =>
+      offer.travelerPricings.flatMap((tp) =>
+        tp.fareDetailsBySegment
+          .filter((detail) => detail.additionalServices?.chargeableSeat)
+          .map((detail) => `${tp.travelerId}:${detail.additionalServices.chargeableSeat.number}`)
+      )
+    );
+    expect(seats).toEqual([['1:12A'], []]);
+  });
+
+  it('prices a selection for the slot of the traveler it names', async () => {
+    const { itinerary, cart, db, log } = await withCart();
+    await itinerary.setTravelers(travelers(), contact());
+    const lead = itinerary.slots()[0];
+    expect(lead).toMatchObject({ id: '1', travelerId: 'trv_1' });
+    db.collection('selections').set(cart.id, [
+      {
+        id: 'sel_1',
+        serviceId: '1',
+        type: 'baggage',
+        passengerId: lead.travelerId,
+        segmentId: cart.offers[0].slices[0].segments[0].id,
+        quantity: 1,
+        price: INR('1500.00'),
+      },
+    ]);
+    await itinerary.get({ fresh: true });
+    log.length = 0;
+    await itinerary.reprice();
+    const priced = log[0].body.data.flightOffers[0].travelerPricings;
+    expect(
+      priced.find((tp) => tp.travelerId === '1').fareDetailsBySegment[0].additionalServices
+    ).toEqual({ chargeableCheckedBags: { id: '1', quantity: 1 } });
+    expect(
+      priced.find((tp) => tp.travelerId === '2').fareDetailsBySegment[0].additionalServices
+    ).toBeUndefined();
+  });
+
+  it('prices a selection that was made while a pricing was on its way', async () => {
+    const held = heldPricing();
+    const { itinerary, cart, state, log, paths, t } = await withCart();
+    state.pricing = held.pricing;
+    const first = itinerary.reprice({ force: true });
+    await settle();
+    select(t, [seat(cart.offers[0].slices[0].segments[0].id)]);
+    held.release();
+    await first;
+    log.length = 0;
+    // the pricing above knew nothing of the seat: it is not taken for a fresh one
+    await itinerary.reprice();
+    expect(paths()).toEqual([`POST ${PRICING}`]);
+    const lead = log[0].body.data.flightOffers[0].travelerPricings[0];
+    expect(lead.fareDetailsBySegment[0].additionalServices).toEqual({
+      chargeableSeat: { id: 'seat-12A', number: '12A' },
+    });
+    // … and that one is
+    await itinerary.reprice();
+    expect(paths()).toHaveLength(1);
+  });
+
+  it('does not store a pricing of offers the cart no longer holds', async () => {
+    const held = heldPricing();
+    const { itinerary, state, db, events } = await withCart({
+      offers: [pricedOffer('s1'), pricedOffer('s2')],
+    });
+    state.pricing = held.pricing;
+    const repricing = itinerary.reprice({ force: true });
+    await settle();
+    const swapped = await itinerary.replaceOffer('s2:1');
+    held.release();
+    const result = await repricing;
+    expect(result.changed).toBe(false);
+    expect(result.itinerary).toBe(swapped);
+    expect(itinerary.current()).toBe(swapped);
+    expect(itinerary.current().offers.map((o) => o.id)).toEqual(['s2:1']);
+    expect([...db.collection('itineraries').values()][0].offers.map((o) => o.id)).toEqual(['s2:1']);
+    expect(events('itinerary:priceChanged')).toEqual([]);
+  });
+
+  it('keeps reporting a fare change until it is accepted', async () => {
+    fakeClock();
+    const { itinerary, state, events, paths } = await withCart();
+    state.pricing = () => HttpResponse.json(clone(priceChangedFixture));
+    await itinerary.reprice({ force: true });
+    vi.advanceTimersByTime(MINUTE);
+    // priced again at the same fare: nothing moved, but the user has not agreed to it yet
+    const again = await itinerary.reprice();
+    expect(paths()).toEqual([`POST ${PRICING}`, `POST ${PRICING}`]);
+    expect(again).toMatchObject({ changed: true, from: TOTAL, to: CHANGED_TOTAL });
+    expect(events('itinerary:priceChanged')).toHaveLength(1);
+    await itinerary.acceptPriceChange();
+    vi.advanceTimersByTime(MINUTE);
+    expect((await itinerary.reprice()).changed).toBe(false);
+  });
+
+  it('keeps a fare change pending through the answers of other changes', async () => {
+    const { itinerary, state, slice, log } = await withCart();
+    state.pricing = () => HttpResponse.json(clone(priceChangedFixture));
+    await itinerary.reprice({ force: true });
+    await itinerary.acceptPriceChange();
+    // the fare moves once more; the backend still carries the consent to the first change
+    const DEARER = INR('40000.00');
+    state.pricing = (body) =>
+      pricedAsSent(body, (answer) => {
+        const price = answer.data.flightOffers[0].price;
+        price.total = DEARER.amount;
+        price.grandTotal = DEARER.amount;
+      });
+    const moved = await itinerary.reprice({ force: true });
+    expect(moved).toMatchObject({ changed: true, from: CHANGED_TOTAL, to: DEARER });
+
+    await itinerary.setContact(contact());
+    await itinerary.get({ fresh: true });
+    expect(slice().priceChange).toEqual({ from: CHANGED_TOTAL, to: DEARER });
+    expect(itinerary.validate().issues).toContainEqual(
+      expect.objectContaining({ path: 'priceChange', code: 'price_change_pending' })
+    );
+    expect(await itinerary.reprice()).toMatchObject({ changed: true, to: DEARER });
+
+    // the consent hands over the offers of that pricing, whatever the answers left in the cart
+    log.length = 0;
+    const accepted = await itinerary.acceptPriceChange();
+    expect(log[0].body).toMatchObject({ from: CHANGED_TOTAL, to: DEARER });
+    expect(log[0].body.offers[0].price.total).toEqual(DEARER);
+    expect(accepted.priceChange.acceptedAt).toEqual(expect.any(String));
+    expect(accepted.price.total).toEqual(DEARER);
+    expect(accepted.offers[0].price.total).toEqual(DEARER);
+    expect(itinerary.validate().issues).not.toContainEqual(
+      expect.objectContaining({ code: 'price_change_pending' })
+    );
+  });
+
+  it('sends the idempotency key with the cart request alone and abandons whatever the caller aborts', async () => {
+    const { itinerary, log, db } = await withCart({
+      offers: [pricedOffer('s1'), pricedOffer('s2')],
+    });
+    const controller = new AbortController();
+    await itinerary.create(
+      { offerIds: ['s2:1'] },
+      { idempotencyKey: 'cart-2', signal: controller.signal }
+    );
+    // the caller is done with the call: the cart it replaced is abandoned all the same
+    controller.abort();
+    await settle();
+    expect(
+      log.map((e) => [`${e.method} ${e.path.split('?')[0]}`, e.headers['idempotency-key']])
+    ).toEqual([
+      [`POST ${PRICING}`, undefined],
+      ['POST /v1/itineraries', 'cart-2'],
+      ['DELETE /v1/itineraries/itn_1', undefined],
+    ]);
+    expect(db.collection('itineraries').get('itn_1').status).toBe('abandoned');
+
+    log.length = 0;
+    await itinerary.replaceOffer('s1:1', {}, { idempotencyKey: 'swap-1' });
+    expect(
+      log.map((e) => [`${e.method} ${e.path.split('?')[0]}`, e.headers['idempotency-key']])
+    ).toEqual([
+      [`POST ${PRICING}`, undefined],
+      ['PATCH /v1/itineraries/itn_2/offers', 'swap-1'],
+    ]);
+  });
+
+  it('never keeps a reference to what the caller hands in', async () => {
+    const empty = () => HttpResponse.json({ data: {} });
+    const { itinerary } = await withCart({
+      extra: [
+        msw.put(`${BASE}/v1/itineraries/:id/travelers`, empty),
+        msw.patch(`${BASE}/v1/itineraries/:id/contact`, empty),
+        msw.patch(`${BASE}/v1/itineraries/:id`, empty),
+      ],
+    });
+    const people = travelers();
+    people[0].documents = [
+      { type: 'passport', number: 'M1234567', issuingCountry: 'IN', expiry: '2031-01-01' },
+    ];
+    const who = contact();
+    await itinerary.setTravelers(people, who);
+    people[0].documents[0].number = 'CHANGED';
+    people[0].firstName = 'Changed';
+    who.phone.number = '000';
+    expect(itinerary.travelers()[0].firstName).toBe('Arjun');
+    expect(itinerary.travelers()[0].documents[0].number).toBe('M1234567');
+    expect(itinerary.contact()).toEqual(contact());
+
+    const other = { ...contact(), email: 'other@example.com' };
+    await itinerary.setContact(other);
+    other.email = 'changed@example.com';
+    expect(itinerary.contact().email).toBe('other@example.com');
+
+    const meta = { campaign: { id: 'spring' } };
+    await itinerary.setMetadata(meta);
+    meta.campaign.id = 'changed';
+    expect(itinerary.current().metadata).toEqual({ campaign: { id: 'spring' } });
+
+    const party = { adults: 2, children: 1, infants: 1, childAges: [8] };
+    await itinerary.setPassengers(party);
+    party.childAges.push(9);
+    expect(itinerary.current().passengers).toEqual({
+      adults: 2,
+      children: 1,
+      infants: 1,
+      childAges: [8],
+    });
+  });
+
+  it('validates what it can before any lookup or request', async () => {
+    const get = vi.fn(async () => pricedOffer('s4'));
+    const { itinerary, paths, t } = await withCart({ modules: { offers: { get } } });
+    expectIssue(
+      await fails(itinerary.replaceOffer('s4:1', { sliceIndex: -1 })),
+      'sliceIndex',
+      'type'
+    );
+    expectIssue(
+      await fails(itinerary.replaceOffer('s4:1', { sliceIndex: '0' })),
+      'sliceIndex',
+      'type'
+    );
+    expect(get).not.toHaveBeenCalled();
+
+    // a booked cart is not extended: the backend is not even asked
+    t.store.set('itinerary', (s) => ({
+      ...s,
+      status: 'booked',
+      current: { ...s.current, status: 'booked' },
+    }));
+    const booked = await fails(itinerary.extend());
+    expectIssue(booked, 'itinerary', 'not_active');
+    expect(booked.issues[0].params).toEqual({ status: 'booked' });
+    expect(itinerary.current().status).toBe('booked');
+    expect(paths()).toEqual([]);
+  });
+});
+
+// ── size of the party (C-6) ──────────────────────────────────────────────────────────────────────
+
+describe('itinerary — size of the party', () => {
+  it('counts a lap infant against no seat', async () => {
+    const { itinerary, cart, log, paths, t } = await withCart();
+    // eight seats and two lap infants: within the nine seats a provider prices in one request
+    const larger = await itinerary.setPassengers({ adults: 8, children: 0, infants: 2 });
+    expect(paths()).toEqual([`PATCH /v1/itineraries/${cart.id}`]);
+    expect(larger.slots).toHaveLength(10);
+
+    // a tenth seat is refused before any request
+    log.length = 0;
+    const seats = await fails(itinerary.setPassengers({ adults: 9, children: 1, infants: 0 }));
+    expectIssue(seats, 'passengers', 'maxPassengers');
+    expect(seats.issues[0].params).toEqual({ max: 9, total: 10 });
+
+    // … and so is a party beyond what the backend allows in all
+    t.store.set('bootstrap', (s) => ({ ...s, limits: { ...s.limits, maxTotal: 10 } }));
+    const everyone = await fails(itinerary.setPassengers({ adults: 6, children: 0, infants: 5 }));
+    expectIssue(everyone, 'passengers', 'maxPassengers');
+    expect(everyone.issues[0].params).toEqual({ max: 10, total: 11 });
+    expect(paths()).toEqual([]);
+  });
+
+  it('leaves the size of the party to the offers at create', async () => {
+    // an offer priced for eight adults with two lap infants
+    const big = pricedOffer('s1', (o) => {
+      const unit = o.passengers[0].unit;
+      o.passengers = [
+        { type: 'ADT', count: 8, unit, travelerIds: ['1', '2', '3', '4', '5', '6', '7', '8'] },
+        { type: 'INF', count: 2, unit, travelerIds: ['9', '10'] },
+      ];
+    });
+    const { itinerary, paths } = setup({
+      offers: [big],
+      extra: [
+        msw.post(`${BASE}/v1/itineraries`, async ({ request }) => {
+          const body = await request.json();
+          return HttpResponse.json({ data: { id: 'cart_big', passengers: body.passengers } });
+        }),
+      ],
+    });
+    const party = { adults: 8, children: 0, infants: 2 };
+    const cart = await itinerary.create({ offerIds: ['s1:1'], passengers: party });
+    expect(cart.passengers).toEqual(party);
+    expect(paths()).toEqual([`POST ${PRICING}`, 'POST /v1/itineraries']);
+    // the shape of the counts is still checked first
+    expectIssue(
+      await fails(itinerary.create({ offerIds: ['s1:1'], passengers: { adults: 8, infants: 9 } })),
+      'passengers.infants',
+      'infantsPerAdult'
+    );
   });
 });

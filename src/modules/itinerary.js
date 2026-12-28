@@ -10,11 +10,16 @@
  * the backend rules with the `bookingRequirements` of the pricing answer (C‑23); `setTravelers`
  * validates locally (through `ctx.modules.travelers.validateAll` when that module is there, else
  * with the `utils/validation` schemas) before it persists. The `itinerary` slice mirrors the cart
- * (`current`) into the fields the UI watches. It must not import a sibling module (siblings are
- * reached through `ctx.modules` at call time), keep module‑level mutable state, touch the DOM, log
- * through `console`, inspect raw status codes, mutate what it is given, persist traveler data, or
- * throw anything but the classes of `src/errors/index.js`; every timer it arms is cleared by
- * `destroy()`.
+ * (`current`) into the fields the UI watches. Calls may overlap: the latest `create` / `fromLock` /
+ * `clear` wins (an older one, and a `get` / `resume` asked before it, is dropped when it answers),
+ * the answer of a change is stored — and its event emitted — only while the cart it was made for is
+ * still the current one, and a fare change the user has not accepted stays pending whatever the
+ * backend answers in between. It must not import a sibling module (siblings are reached through
+ * `ctx.modules` at call time), keep module‑level mutable state, touch the DOM, log through
+ * `console`, inspect raw status codes, mutate or keep a reference to what it is given, persist
+ * traveler data, send the caller's idempotency key with any request but the one that was asked
+ * for, or throw anything but the classes of `src/errors/index.js`; every timer it arms is cleared
+ * by `destroy()`.
  */
 
 import {
@@ -40,7 +45,7 @@ import {
 } from '../adapters/amadeus/pricing.js';
 import { formatPaxSummary, formatRoute } from '../utils/format.js';
 import { add, compare, isZero, money, negate, pricePerPax, subtract } from '../utils/money.js';
-import { isPlainObject } from '../utils/object.js';
+import { clone, isPlainObject } from '../utils/object.js';
 import { paxCountsValid, schemas, validate as runSchema } from '../utils/validation.js';
 
 /** @typedef {import('../core/context.js').ModuleContext} ModuleContext */
@@ -452,13 +457,20 @@ function scopeFor(sdkId, wireId) {
 }
 
 /**
+ * One raw `FlightOffer` behind an `Offer` of the cart: the wire object, the `Offer` it belongs to,
+ * the id scope it lives under and its own SDK id (`undefined` when the ids of a combined offer do
+ * not tell).
+ * @typedef {{ raw: Record<string, any>, offer: Offer, scope: string|undefined, id: string|undefined }} OfferPart
+ */
+
+/**
  * The flight offers behind a list of `Offer`s, one entry per raw `FlightOffer`, with the id scope
  * each one lives under (a combined offer contributes its per‑slice offers, C‑8).
  * @param {Offer[]} offers
- * @returns {{ raw: Record<string, any>, offer: Offer, scope: string|undefined }[]}
+ * @returns {OfferPart[]}
  */
 function partsOf(offers) {
-  /** @type {{ raw: Record<string, any>, offer: Offer, scope: string|undefined }[]} */
+  /** @type {OfferPart[]} */
   const parts = [];
   for (const offer of offers) {
     const raws = rawParts(offer);
@@ -467,10 +479,41 @@ function partsOf(offers) {
     raws.forEach((raw, i) => {
       const sdkId = ids.length === raws.length ? ids[i] : undefined;
       const scope = sdkId === undefined ? undefined : scopeFor(sdkId, raw.id);
-      parts.push({ raw, offer, scope: scope ?? fallback });
+      parts.push({ raw, offer, scope: scope ?? fallback, id: sdkId });
     });
   }
   return parts;
+}
+
+/**
+ * The selections that concern one flight offer of a pricing: those whose segment / slice id is
+ * scoped under its SDK id, and those scoped under no offer of the request (they apply to all).
+ * A seat on the outbound offer is thereby never folded into the inbound one, whose wire segment
+ * ids may well be the same (C‑3).
+ * @param {OfferPart} part
+ * @param {OfferPart[]} parts  every offer of the request
+ * @param {Record<string, any>[]} selections
+ * @returns {Record<string, any>[]}
+ */
+function selectionsFor(part, parts, selections) {
+  const scopes = parts.map((p) => p.id).filter((id) => id !== undefined);
+  return selections.filter((selection) => {
+    const ref = str(selection.segmentId) ?? str(selection.sliceId);
+    if (ref === undefined) return true;
+    const under = (id) => ref.startsWith(`${id}:`);
+    return (part.id !== undefined && under(part.id)) || !scopes.some(under);
+  });
+}
+
+/** @param {Offer[]} a @param {Offer[]} b @returns {boolean} the same offers, in the same order */
+function sameOfferIds(a, b) {
+  return a.length === b.length && a.every((offer, i) => isObject(b[i]) && offer.id === b[i].id);
+}
+
+/** @param {unknown} cart @returns {PriceChange|undefined} a fare change still waiting for consent */
+function pendingOf(cart) {
+  const change = isObject(cart) ? cart.priceChange : undefined;
+  return isObject(change) && !change.acceptedAt ? /** @type {PriceChange} */ (change) : undefined;
 }
 
 /**
@@ -794,14 +837,28 @@ export function createItineraryModule(ctx) {
   let expiryTimer = null;
   /** `<id>|<expiresAt>` of the deadline `itinerary:expiring` was last announced for. */
   let announced = '';
-  /** Backend rules of a cart: its own `requirements`, or `GET /itineraries/{id}/requirements`. */
-  let serverRules = /** @type {{ id: string, requirements: TravelerRequirements }|null} */ (null);
-  /** Rules the pricing answer of a cart stated (`bookingRequirements`, C‑23). */
-  let pricingRules = /** @type {{ id: string, requirements: TravelerRequirements }|null} */ (null);
-  /** Last pricing of the cart: when, and what was selected then. */
+  /**
+   * Rules known per cart id: `server` (the cart's own `requirements`, or `GET
+   * /itineraries/{id}/requirements`) and `pricing` (the `bookingRequirements` of its pricing answer,
+   * C‑23). Keyed by id so the late answer of a cart that was replaced never lands on its successor;
+   * pruned to the current cart on every commit.
+   * @type {Map<string, { server?: TravelerRequirements, pricing?: TravelerRequirements }>}
+   */
+  const rulesById = new Map();
+  /** Last pricing of the cart: when, and what was selected when it was asked for. */
   let priced = /** @type {{ id: string, at: number, selection: string }|null} */ (null);
-  /** Bumped by every `create` / `fromLock`: an older one that answers later is dropped. */
+  /**
+   * The offers of the latest `reprice` while its fare change waits for consent: what
+   * `acceptPriceChange` hands to the backend, whatever a cart answer made of `current.offers` since.
+   */
+  let repriced = /** @type {{ id: string, offers: Offer[] }|null} */ (null);
+  /**
+   * Bumped by every `create` / `fromLock` / `clear`: an older one that answers later is dropped,
+   * and so is the answer of a `get` / `resume` that was asked before.
+   */
   let generation = 0;
+  /** The latest `get` / `resume`: an earlier load of another cart that answers later is dropped. */
+  let lastLoad = /** @type {{ id: string, generation: number }|null} */ (null);
   let destroyed = false;
 
   // ── state access ──
@@ -1032,9 +1089,24 @@ export function createItineraryModule(ctx) {
     });
     if (cart.status === 'active') remember(cart.id);
     else forget(cart.id);
-    if (!sameCart) announced = '';
+    for (const id of [...rulesById.keys()]) if (id !== cart.id) rulesById.delete(id);
+    if (!sameCart) {
+      announced = '';
+      if (repriced && repriced.id !== cart.id) repriced = null;
+    }
     if (!sameCart || before.expiresAt !== cart.expiresAt || before.status !== cart.status) arm();
     return /** @type {Itinerary} */ (cartNow());
+  }
+
+  /**
+   * Whether `cart` is the very cart of the state: the outcome of a change was stored, so its events
+   * and side effects apply. `false` for an answer that came back after the cart was replaced,
+   * cleared or the module destroyed.
+   * @param {unknown} cart
+   * @returns {boolean}
+   */
+  function isCurrent(cart) {
+    return !destroyed && cart !== null && cartNow() === cart;
   }
 
   /** @returns {ApiError} a backend answer that is not an itinerary */
@@ -1053,15 +1125,26 @@ export function createItineraryModule(ctx) {
    * @returns {TravelerRequirements|undefined}
    */
   function rulesOf(id) {
-    return mergeRequirements(
-      serverRules && serverRules.id === id ? serverRules.requirements : undefined,
-      pricingRules && pricingRules.id === id ? pricingRules.requirements : undefined
-    );
+    const known = rulesById.get(id);
+    return mergeRequirements(known?.server, known?.pricing);
   }
 
   /** @param {string} id @returns {boolean} whether the backend rules of this cart are known */
   function hasServerRules(id) {
-    return serverRules !== null && serverRules.id === id;
+    return rulesById.get(id)?.server !== undefined;
+  }
+
+  /**
+   * Record one side of the rules of a cart (`undefined` drops it).
+   * @param {string} id
+   * @param {'server'|'pricing'} side
+   * @param {TravelerRequirements} [requirements]
+   */
+  function noteRules(id, side, requirements) {
+    const next = { ...rulesById.get(id) };
+    if (requirements === undefined) delete next[side];
+    else next[side] = requirements;
+    rulesById.set(id, next);
   }
 
   /**
@@ -1090,10 +1173,12 @@ export function createItineraryModule(ctx) {
    * slots and price fall back to what the offers say. The cart's `requirements` are the backend
    * rules merged with those of the pricing (`extra.requirements`, else the `bookingRequirements`
    * the backend kept with the cart). What only this module knows about the same cart (`prev`) is
-   * kept when the backend does not state it: a pending price change, the lock id.
+   * kept when the backend does not state it: a price change, the lock id. A fare change the user
+   * has not accepted yet also outlives the consent record of an earlier one the backend still
+   * carries — only the answer to `acceptPriceChange` (`extra.consent`) settles it.
    * @param {unknown} data
    * @param {unknown} meta  envelope meta (`sessionId`, `expiresAt`, `dictionaries`)
-   * @param {{ known?: Offer[], prev?: Itinerary|null, requirements?: TravelerRequirements }} [extra]
+   * @param {{ known?: Offer[], prev?: Itinerary|null, requirements?: TravelerRequirements, consent?: boolean }} [extra]
    * @returns {Itinerary}
    */
   function toItinerary(data, meta, extra = {}) {
@@ -1147,14 +1232,15 @@ export function createItineraryModule(ctx) {
     if (expiresAt !== undefined) cart.expiresAt = expiresAt;
 
     const stated = asRequirements(data.requirements, offers);
-    if (stated) serverRules = { id: cart.id, requirements: stated };
+    if (stated) noteRules(cart.id, 'server', stated);
     const fromPricing = extra.requirements ?? asRequirements(data.bookingRequirements, offers);
-    if (fromPricing) pricingRules = { id: cart.id, requirements: fromPricing };
+    if (fromPricing) noteRules(cart.id, 'pricing', fromPricing);
     delete cart.bookingRequirements;
     cart.requirements = rulesOf(cart.id) ?? (prev ? prev.requirements : undefined);
-    if (!isObject(data.priceChange) && prev && isObject(prev.priceChange)) {
-      cart.priceChange = prev.priceChange;
-    }
+    const told = isObject(data.priceChange) ? data.priceChange : undefined;
+    const mine = prev && isObject(prev.priceChange) ? prev.priceChange : undefined;
+    const earlier = told !== undefined && Boolean(told.acceptedAt) && extra.consent !== true;
+    if (mine && (!told || (!mine.acceptedAt && earlier))) cart.priceChange = mine;
     if (str(data.lockId) === undefined && prev && str(prev.lockId) !== undefined) {
       cart.lockId = prev.lockId;
     }
@@ -1177,8 +1263,9 @@ export function createItineraryModule(ctx) {
    * @param {Itinerary} cart  the cart the request was made for
    * @param {{ data?: unknown, meta?: unknown }} res
    * @param {(data: Record<string, any>, base: Itinerary) => Record<string, any>} [patch]
-   * @param {{ known?: Offer[], requirements?: TravelerRequirements }} [extra]  the offers and the
-   *   pricing rules the change was made with
+   * @param {{ known?: Offer[], requirements?: TravelerRequirements, consent?: boolean }} [extra]
+   *   the offers and the pricing rules the change was made with; `consent`: the answer records the
+   *   user's consent to the pending price change
    * @returns {Itinerary}
    */
   function answerOf(cart, res, patch, extra = {}) {
@@ -1190,6 +1277,7 @@ export function createItineraryModule(ctx) {
         known: extra.known ?? base.offers,
         prev: base,
         requirements: extra.requirements,
+        consent: extra.consent,
       });
     }
     const changes = patch ? patch(isObject(data) ? data : {}, base) : {};
@@ -1203,16 +1291,33 @@ export function createItineraryModule(ctx) {
   }
 
   /**
-   * Store the outcome of a change unless the cart was replaced or cleared meanwhile.
+   * Store the outcome of a change unless the cart was replaced or cleared meanwhile, or its
+   * deadline passed while the answer was on its way (an expired cart is not revived by an answer
+   * that still calls it active under the same deadline). Callers tell the two apart with
+   * `isCurrent(result)`.
    * @param {Itinerary} cart  the cart the request was made for
    * @param {Itinerary} next
    * @param {string} action
-   * @returns {Itinerary}
+   * @returns {Itinerary} the cart as stored, else `next` as it is
    */
   function apply(cart, next, action) {
     const latest = cartNow();
     if (destroyed || !latest || latest.id !== cart.id || next.id !== cart.id) return next;
+    if (revives(latest, next)) return next;
     return commit(next, action);
+  }
+
+  /**
+   * Whether storing `next` would revive a cart this client saw expire: the answer still calls it
+   * active, under a deadline that has passed (it would only expire — and be announced — again).
+   * @param {Itinerary} latest  the cart of the state
+   * @param {Itinerary} next
+   * @returns {boolean}
+   */
+  function revives(latest, next) {
+    const at = instantOf(next.expiresAt);
+    const late = next.status === 'active' && at !== undefined && at <= ctx.now();
+    return late && latest.status === 'expired';
   }
 
   // ── guards and request plumbing ──
@@ -1250,6 +1355,59 @@ export function createItineraryModule(ctx) {
       out.query = { ...query, ...(isPlainObject(given.query) ? given.query : {}) };
     }
     return out;
+  }
+
+  /**
+   * The caller's options for a request that only accompanies the one that was asked for (the
+   * pricing before a cart request, an offer lookup, the rules before the travelers): everything but
+   * the idempotency key, which names the cart request alone (a backend that replays an answer per
+   * key would otherwise answer the cart request with the pricing).
+   * @param {RequestOpts|undefined} opts
+   * @returns {RequestOpts|undefined}
+   */
+  function aside(opts) {
+    if (!isPlainObject(opts) || opts.idempotencyKey === undefined) return opts;
+    const { idempotencyKey: _key, ...rest } = opts;
+    return rest;
+  }
+
+  /**
+   * The caller's options for a best‑effort request that outlives the call (abandoning the cart a
+   * `create` replaced): neither its idempotency key nor its abort signal, so that aborting the
+   * finished call does not leave the old cart behind.
+   * @param {RequestOpts|undefined} opts
+   * @returns {RequestOpts|undefined}
+   */
+  function detached(opts) {
+    if (!isPlainObject(opts)) return undefined;
+    const { idempotencyKey: _key, signal: _signal, ...rest } = opts;
+    return rest;
+  }
+
+  /** @returns {AbortError} the rejection of a call a newer one has overtaken */
+  function overtaken() {
+    return new AbortError('The itinerary was replaced by a newer one', { reason: 'superseded' });
+  }
+
+  /**
+   * Register a `get` / `resume` that loads cart `id`.
+   * @param {string} id
+   * @returns {{ id: string, generation: number }} what `superseded` judges the answer by
+   */
+  function loading(id) {
+    lastLoad = { id, generation };
+    return lastLoad;
+  }
+
+  /**
+   * Whether the answer of a load no longer applies: a `create`, `fromLock` or `clear` has started
+   * since, or a later load asked for another cart (two loads of the same cart both stand).
+   * @param {{ id: string, generation: number }} token
+   * @returns {boolean}
+   */
+  function superseded(token) {
+    if (token.generation !== generation) return true;
+    return lastLoad !== null && lastLoad !== token && lastLoad.id !== token.id;
   }
 
   /** @param {string} key @param {string} id @returns {string} path of a cart route */
@@ -1448,20 +1606,21 @@ export function createItineraryModule(ctx) {
 
   /**
    * One pricing round trip through the adapter: the flight offers behind `offers` (ancillaries
-   * folded in by `fold`, when given), priced together. A single offer whose id the backend did not
-   * echo is still read under the id that was sent (C‑3). Each priced offer keeps what only the
-   * offer it replaces knew (`carryOver`).
+   * folded in by `fold`, when given: it gets one offer part and all of them, and answers the wire
+   * object to price), priced together. A single offer whose id the backend did not echo is still
+   * read under the id that was sent (C‑3). Each priced offer keeps what only the offer it replaces
+   * knew (`carryOver`).
    * @param {string} key  endpoint key (`itinerary.price` / `itinerary.reprice`)
    * @param {Offer[]} offers
    * @param {RequestOpts} [opts]
-   * @param {{ include?: readonly string[], payments?: PaymentInput[], fold?: (raw: Record<string, any>) => Record<string, any> }} [how]
+   * @param {{ include?: readonly string[], payments?: PaymentInput[], fold?: (part: OfferPart, parts: OfferPart[]) => Record<string, any> }} [how]
    * @returns {Promise<{ result: PricingResult, offers: Offer[] }>}
    */
   async function price(key, offers, opts, how = {}) {
     const parts = partsOf(offers);
     const body = parts.length === offers.length && !how.fold ? offers : parts.map((p) => p.raw);
     const request = toPricingRequest(
-      how.fold ? parts.map((p) => /** @type {any} */ (how.fold)(p.raw)) : body,
+      how.fold ? parts.map((p) => /** @type {any} */ (how.fold)(p, parts)) : body,
       defined({
         forceClass: true,
         fareRules: true,
@@ -1529,9 +1688,13 @@ export function createItineraryModule(ctx) {
       .join('|');
   }
 
-  /** Remember that the cart has just been priced. @param {Itinerary} cart */
-  function markPriced(cart) {
-    priced = { id: cart.id, at: ctx.now(), selection: selectionKey(cart) };
+  /**
+   * Remember that the cart has just been priced with `selection` (default: what it holds now).
+   * @param {Itinerary} cart
+   * @param {string} [selection]  `selectionKey` of the cart when the pricing was asked for
+   */
+  function markPriced(cart, selection = selectionKey(cart)) {
+    priced = { id: cart.id, at: ctx.now(), selection };
   }
 
   /** Catalogue the selections were made from (the ancillaries module keeps it), when loaded. */
@@ -1610,6 +1773,46 @@ export function createItineraryModule(ctx) {
   // ── create / get / resume ──
 
   /**
+   * Issues of a passenger mix, at `passengers.*`: its shape and the adult / infant rules through
+   * `paxCountsValid`, and — when `capped` — the size of the party as the provider counts it (C‑6):
+   * the seats are capped (`ageRules.maxPax`, else `bootstrap.limits.maxSeated`, else 9), a lap
+   * infant takes none of them, and everyone together stays within `bootstrap.limits.maxTotal`
+   * when the backend states one. (`paxCountsValid` alone counts lap infants against the seats.)
+   * @param {unknown} passengers
+   * @param {unknown} ageRules  the rules of the current cart, when known
+   * @param {boolean} capped  `false` when offers priced for the party decide its size (`create`)
+   * @returns {ValidationIssue[]}
+   */
+  function partyIssues(passengers, ageRules, capped) {
+    const issues = paxCountsValid(
+      /** @type {PaxCounts} */ (passengers),
+      /** @type {any} */ (ageRules)
+    ).filter((found) => found.code !== 'maxPassengers');
+    if (capped && isObject(passengers) && issues.length === 0) {
+      const limits = peek('bootstrap.limits');
+      const cap = (...candidates) => candidates.find((v) => Number.isInteger(v) && v > 0);
+      const maxSeated = cap(own(ageRules, 'maxPax'), own(limits, 'maxSeated'), 9);
+      const maxTotal = cap(own(limits, 'maxTotal'));
+      const mix = mixOf(passengers);
+      const seated = mix.adults + mix.children + mix.infantsSeated;
+      const everyone = seated + mix.infants;
+      if (seated > maxSeated) {
+        issues.push(
+          issue('', 'maxPassengers', 'validation.maxPassengers', { max: maxSeated, total: seated })
+        );
+      } else if (maxTotal !== undefined && everyone > maxTotal) {
+        issues.push(
+          issue('', 'maxPassengers', 'validation.maxPassengers', { max: maxTotal, total: everyone })
+        );
+      }
+    }
+    return issues.map((found) => ({
+      ...found,
+      path: found.path ? `passengers.${found.path}` : 'passengers',
+    }));
+  }
+
+  /**
    * Validate the parameters of `create`.
    * @param {unknown} params
    * @returns {ItineraryCreateParams}
@@ -1644,9 +1847,8 @@ export function createItineraryModule(ctx) {
       });
     }
     if (params.passengers !== undefined && params.passengers !== null) {
-      for (const found of paxCountsValid(params.passengers, cartNow()?.requirements?.ageRules)) {
-        issues.push({ ...found, path: found.path ? `passengers.${found.path}` : 'passengers' });
-      }
+      // how large the party may be is for the offers to say: they were priced for it (C‑22)
+      issues.push(...partyIssues(params.passengers, cartNow()?.requirements?.ageRules, false));
     }
     if (params.promoCode !== undefined && params.promoCode !== null) {
       issues.push(...runSchema(schemas.promo(), params.promoCode, { path: 'promoCode' }).issues);
@@ -1701,8 +1903,8 @@ export function createItineraryModule(ctx) {
   function assertCurrent(mine, data, opts) {
     if (mine === generation) return;
     const id = isObject(data) ? str(data.id) : undefined;
-    if (id !== undefined) abandon(id, opts);
-    throw new AbortError('The itinerary was replaced by a newer one', { reason: 'superseded' });
+    if (id !== undefined) abandon(id, detached(opts));
+    throw overtaken();
   }
 
   /**
@@ -1717,11 +1919,41 @@ export function createItineraryModule(ctx) {
     const previous = cartNow();
     const stored = commit(cart, 'create');
     if (previous && previous.id !== stored.id && previous.status === 'active') {
-      abandon(previous.id, opts);
+      abandon(previous.id, detached(opts));
     }
     markPriced(stored);
     emit('itinerary:created', defined({ itinerary: stored, priceChange: change }));
     return stored;
+  }
+
+  /**
+   * Run the making of a cart that replaces the current one (`create`, `fromLock`) under a new
+   * generation, so that an older one still under way is dropped when it answers. `begin()` shows
+   * `'loading'` while there is no cart. When the newest such call fails and there is still no
+   * cart, the slice is idle again — with the error once the call had begun, and also when it
+   * overtook an older call that had left `'loading'` behind — so the status never sticks.
+   * @template T
+   * @param {(mine: number, begin: () => void) => Promise<T>} run
+   * @returns {Promise<T>}
+   */
+  async function replacing(run) {
+    const mine = ++generation;
+    let began = false;
+    const begin = () => {
+      began = true;
+      if (cartNow() !== null) return;
+      ctx.store.set(SLICE, { status: 'loading', error: null }, { action: 'itinerary/creating' });
+    };
+    try {
+      return await run(mine, begin);
+    } catch (e) {
+      const stuck = slice().status === 'loading';
+      if (!destroyed && mine === generation && cartNow() === null && (began || stuck)) {
+        const error = began && isSdkError(e) && !(e instanceof AbortError) ? e : null;
+        ctx.store.set(SLICE, { status: 'idle', error }, { action: 'itinerary/createFailed' });
+      }
+      throw e;
+    }
   }
 
   /**
@@ -1738,16 +1970,12 @@ export function createItineraryModule(ctx) {
   async function create(params, opts) {
     assertAlive();
     const p = createParams(params);
-    const mine = ++generation;
-    const chosen = await resolveOffers(p.offerIds, 'offerIds', opts);
-    assertSameParty(p.passengers, chosen);
-    assertCurrent(mine, undefined, opts);
-    const hadCart = cartNow() !== null;
-    if (!hadCart) {
-      ctx.store.set(SLICE, { status: 'loading', error: null }, { action: 'itinerary/creating' });
-    }
-    try {
-      const { result, offers } = await price('itinerary.price', chosen, opts, {
+    return replacing(async (mine, begin) => {
+      const chosen = await resolveOffers(p.offerIds, 'offerIds', aside(opts));
+      assertSameParty(p.passengers, chosen);
+      assertCurrent(mine, undefined, opts);
+      begin();
+      const { result, offers } = await price('itinerary.price', chosen, aside(opts), {
         include: CART_INCLUDE,
       });
       assertCurrent(mine, undefined, opts);
@@ -1774,36 +2002,32 @@ export function createItineraryModule(ctx) {
       const cart =
         change && !isObject(answered.priceChange) ? { ...answered, priceChange: change } : answered;
       return install(cart, opts, change);
-    } catch (e) {
-      if (!destroyed && !hadCart && mine === generation && cartNow() === null) {
-        ctx.store.set(
-          SLICE,
-          { status: 'idle', error: isSdkError(e) && !(e instanceof AbortError) ? e : null },
-          { action: 'itinerary/createFailed' }
-        );
-      }
-      throw e;
-    }
+    });
   }
 
   /**
-   * Load a cart by id and make it the state.
+   * Load a cart by id and make it the state — unless a `create`, `fromLock` or `clear` has started
+   * meanwhile, or a later load asked for another cart: the answer is then dropped.
    * @param {string} id
    * @param {RequestOpts} [opts]
    * @returns {Promise<Itinerary>}
+   * @throws {AbortError} `reason: 'superseded'` for an answer that was overtaken
    */
   async function load(id, opts) {
+    const token = loading(id);
     let res;
     try {
       res = await settled(ctx.http.get(pathOf('itinerary.get', id), req(opts)));
     } catch (e) {
       throw failed(e, cartNow()?.id === id ? id : undefined);
     }
+    if (superseded(token)) throw overtaken();
     const prev = cartNow();
     const cart = toItinerary(res.data, res.meta, {
       known: prev?.id === id ? prev.offers : [],
       prev,
     });
+    if (prev && prev.id === cart.id && revives(prev, cart)) return prev;
     return commit(cart, 'get');
   }
 
@@ -1817,6 +2041,7 @@ export function createItineraryModule(ctx) {
    * @param {RequestOpts} [opts]
    * @returns {Promise<Itinerary>}
    * @throws {ValidationError} without an id and without a current itinerary
+   * @throws {AbortError} `reason: 'superseded'` when the cart was replaced or cleared meanwhile
    */
   async function get(id, options, opts) {
     assertAlive();
@@ -1841,7 +2066,8 @@ export function createItineraryModule(ctx) {
   /**
    * Reload the itinerary whose id is kept in storage (page reload, redirect return). Resolves
    * `null` when there is none, or when it is gone, expired, booked or abandoned (the stored id is
-   * then removed).
+   * then removed). An answer that was overtaken by a `create`, `fromLock` or `clear` is dropped:
+   * the call then resolves the cart that is current by then (`null` unless it is active).
    * Effects: net `GET /v1/itineraries/{id}` · state `itinerary`, `ancillaries` · timer expiry ·
    * storage remove on miss.
    * @param {RequestOpts} [opts]
@@ -1854,6 +2080,7 @@ export function createItineraryModule(ctx) {
     /** Drop the stored id and the state of that cart. */
     const drop = () => {
       forget(id);
+      rulesById.delete(id);
       const cart = cartNow();
       if (cart && cart.id === id) {
         disarm();
@@ -1863,16 +2090,23 @@ export function createItineraryModule(ctx) {
         });
       }
     };
+    /** What an overtaken resume resolves: the cart that took over, when it is active. */
+    const taken = () => {
+      const cart = cartNow();
+      return cart && cart.status === 'active' ? cart : null;
+    };
+    const token = loading(id);
     let res;
     try {
       res = await settled(ctx.http.get(pathOf('itinerary.resume', id), req(opts)));
     } catch (e) {
       if (e instanceof NotFoundError || e instanceof ItineraryExpiredError) {
         if (!destroyed) drop();
-        return null;
+        return superseded(token) ? taken() : null;
       }
       throw e;
     }
+    if (superseded(token)) return taken();
     const prev = cartNow();
     const cart = toItinerary(res.data, res.meta, {
       known: prev?.id === id ? prev.offers : [],
@@ -1895,11 +2129,14 @@ export function createItineraryModule(ctx) {
    * @param {Record<string, unknown>} change  `{ op, offerId, … }` for the backend
    * @param {RequestOpts} [opts]
    * @returns {Promise<Itinerary>}
+   * @throws {AbortError} `reason: 'superseded'` when the cart was replaced while the set was priced
    */
   async function changeOffers(cart, next, change, opts) {
-    const { result, offers } = await price('itinerary.price', next, opts, {
+    const { result, offers } = await price('itinerary.price', next, aside(opts), {
       include: CART_INCLUDE,
     });
+    // the cart was replaced or cleared while the new set was priced: nothing is sent for it
+    if (cartNow()?.id !== cart.id) throw overtaken();
     const body = defined({
       ...change,
       offerIds: offers.map((offer) => offer.id),
@@ -1911,8 +2148,8 @@ export function createItineraryModule(ctx) {
     );
     // The backend rules were made for the previous flights: they are read again on demand unless
     // the answer states them.
-    if (serverRules && serverRules.id === cart.id) serverRules = null;
-    pricingRules = { id: cart.id, requirements: result.requirements };
+    noteRules(cart.id, 'server', undefined);
+    noteRules(cart.id, 'pricing', result.requirements);
     const answered = answerOf(
       cart,
       res,
@@ -1926,7 +2163,10 @@ export function createItineraryModule(ctx) {
     const found = fareMoved(result, next, offers) ? changeOf(result) : undefined;
     const updated = found ? { ...answered, priceChange: found } : answered;
     const stored = apply(cart, updated, 'offers');
+    if (!isCurrent(stored)) return stored;
     markPriced(stored);
+    // the backend holds the offers that were just priced: nothing is left for a later consent
+    repriced = null;
     emit(
       'itinerary:updated',
       defined({ itinerary: stored, reason: 'offers', change: defined(change), priceChange: found })
@@ -1945,6 +2185,28 @@ export function createItineraryModule(ctx) {
     return id;
   }
 
+  /** @param {unknown} sliceIndex @throws {ValidationError} unless absent or a slice position */
+  function assertSliceIndex(sliceIndex) {
+    if (sliceIndex === undefined || sliceIndex === null) return;
+    if (!Number.isInteger(sliceIndex) || /** @type {number} */ (sliceIndex) < 0) {
+      throw invalid('sliceIndex must be a non-negative integer', [
+        issue('sliceIndex', 'type', 'expected a non-negative integer'),
+      ]);
+    }
+  }
+
+  /**
+   * The cart a change was started for, read again after a lookup that took a round trip.
+   * @param {Itinerary} cart
+   * @returns {Itinerary} the cart as it stands now
+   * @throws {AbortError} `reason: 'superseded'` when it was replaced or cleared meanwhile
+   * @throws {ItineraryExpiredError|ValidationError} when it can no longer be changed
+   */
+  function still(cart) {
+    if (cartNow()?.id !== cart.id) throw overtaken();
+    return activeCart();
+  }
+
   /**
    * Position in `cart.offers` of the offer a replacement goes to: the offer of that slice (its own
    * `sliceIndex`, else the offer holding that slice of the trip), the only offer of the cart, or
@@ -1954,13 +2216,6 @@ export function createItineraryModule(ctx) {
    * @throws {ValidationError}
    */
   function targetOf(cart, offer, sliceIndex) {
-    if (sliceIndex !== undefined && sliceIndex !== null) {
-      if (!Number.isInteger(sliceIndex) || /** @type {number} */ (sliceIndex) < 0) {
-        throw invalid('sliceIndex must be a non-negative integer', [
-          issue('sliceIndex', 'type', 'expected a non-negative integer'),
-        ]);
-      }
-    }
     const wanted = /** @type {number|undefined} */ (sliceIndex ?? offer.sliceIndex ?? undefined);
     if (wanted === undefined) {
       if (cart.offers.length === 1) return 0;
@@ -1998,9 +2253,11 @@ export function createItineraryModule(ctx) {
     assertAlive();
     const id = offerIdOf(offerId);
     const o = bag(options, 'options');
-    const cart = activeCart();
-    if (cart.offers.some((offer) => offer.id === id)) return cart;
-    const [offer] = await resolveOffers([id], 'offerId', opts);
+    assertSliceIndex(o.sliceIndex);
+    const known = activeCart();
+    if (known.offers.some((offer) => offer.id === id)) return known;
+    const [offer] = await resolveOffers([id], 'offerId', aside(opts));
+    const cart = still(known);
     const at = targetOf(cart, offer, o.sliceIndex);
     const next = cart.offers.map((existing, i) => (i === at ? offer : existing));
     return changeOffers(
@@ -2033,8 +2290,9 @@ export function createItineraryModule(ctx) {
         issue('offerId', 'too_many', 'The itinerary is full', { max: MAX_OFFERS }),
       ]);
     }
-    const [offer] = await resolveOffers([id], 'offerId', opts);
-    return changeOffers(cart, [...cart.offers, offer], { op: 'add', offerId: id }, opts);
+    const [offer] = await resolveOffers([id], 'offerId', aside(opts));
+    const now = still(cart);
+    return changeOffers(now, [...now.offers, offer], { op: 'add', offerId: id }, opts);
   }
 
   /**
@@ -2076,10 +2334,7 @@ export function createItineraryModule(ctx) {
   async function setPassengers(passengers, opts) {
     assertAlive();
     const cart = activeCart();
-    const issues = paxCountsValid(passengers, cart.requirements?.ageRules).map((found) => ({
-      ...found,
-      path: found.path ? `passengers.${found.path}` : 'passengers',
-    }));
+    const issues = partyIssues(passengers, cart.requirements?.ageRules, true);
     if (issues.length > 0) throw invalid('The passenger counts are not valid', issues);
     const res = await forCart(cart, () =>
       ctx.http.patch(pathOf('itinerary.setPassengers', cart.id), { passengers }, req(opts))
@@ -2087,9 +2342,12 @@ export function createItineraryModule(ctx) {
     const before = cart.price.total;
     const stored = apply(
       cart,
-      answerOf(cart, res, () => ({ passengers })),
+      answerOf(cart, res, () => ({ passengers: clone(passengers) })),
       'setPassengers'
     );
+    if (!isCurrent(stored)) return stored;
+    // the backend priced the cart for the new party: an earlier pricing of this client is moot
+    repriced = null;
     if (isMoney(before) && isMoney(stored.price.total) && !sameMoney(before, stored.price.total)) {
       emit('itinerary:priceChanged', {
         itinerary: stored,
@@ -2107,12 +2365,15 @@ export function createItineraryModule(ctx) {
 
   /**
    * Re‑validate the fare of the cart (booking does it before `create` / `hold`). The selected
-   * ancillaries are folded into the offers (`toAdditionalServices`) so the provider prices them
-   * too; `changed` compares the flights alone, and `from` / `to` are the cart totals. A pricing
-   * younger than 30 s made with the same selection is reused unless `force` is set. `payments`
-   * (card brand / BIN) adds the card fees of the provider to the answer.
+   * ancillaries are folded into the offers (`toAdditionalServices`, each selection into the offer
+   * its segment / slice belongs to) so the provider prices them too; the flights alone decide
+   * whether the fare moved, and `from` / `to` are the cart totals. `changed` also stays `true`
+   * while an earlier change still waits for `acceptPriceChange`. A pricing younger than 30 s made
+   * with the same selection is reused unless `force` is set. `payments` (card brand / BIN) adds the
+   * card fees of the provider to the answer. An answer about offers the cart no longer holds (they
+   * were replaced while it was on its way) is not stored.
    * Effects: net `POST /v1/shopping/flight-offers/pricing` · state `itinerary.current.price`,
-   * `itinerary.priceChange` · emit `itinerary:priceChanged` (when changed).
+   * `itinerary.priceChange` · emit `itinerary:priceChanged` (when the fare moved).
    * @param {{ force?: boolean, payments?: PaymentInput[] }} [options]
    * @param {RequestOpts} [opts]
    * @returns {Promise<ItineraryRepriceResult>}
@@ -2125,26 +2386,54 @@ export function createItineraryModule(ctx) {
       throw invalid('payments must be a list', [issue('payments', 'type', 'expected an array')]);
     }
     const cart = activeCart();
-    const pending = slice().priceChange;
+    // what is priced now: a selection made while the answer is on its way is not covered by it
+    const selection = selectionKey(cart);
     const fresh =
       priced !== null &&
       priced.id === cart.id &&
       ctx.now() - priced.at < REPRICE_FRESH_MS &&
-      priced.selection === selectionKey(cart);
+      priced.selection === selection;
     if (fresh && o.force !== true && !o.payments) {
-      const open = pending && !pending.acceptedAt ? pending : undefined;
+      const open = pendingOf(cart);
       return defined({ itinerary: cart, changed: Boolean(open), from: open?.from, to: open?.to });
     }
-    const selections = list(cart.ancillaries).filter(isObject);
+    // a selection that names a traveler is priced for the slot (the provider's traveler id, C‑23)
+    const slots = slotsOfCart(cart);
+    const slotOf = (passengerId) =>
+      slots.some((slot) => slot.id === passengerId)
+        ? undefined
+        : slots.find(
+            (slot) => str(slot.travelerId) !== undefined && slot.travelerId === passengerId
+          );
+    const selections = list(cart.ancillaries)
+      .filter(isObject)
+      .map((entry) => {
+        const slot = str(entry.passengerId) === undefined ? undefined : slotOf(entry.passengerId);
+        return slot ? { ...entry, passengerId: slot.id } : entry;
+      });
     const services = catalogueServices();
-    const fold = (raw) => {
+    /** @type {(part: OfferPart, parts: OfferPart[]) => Record<string, any>} */
+    const fold = (part, parts) => {
+      // the catalogue's own offer ids only count when they are the ids of these offers
+      const scoped =
+        part.id !== undefined &&
+        services.some(
+          (service) =>
+            isObject(service.meta) &&
+            str(service.meta.sdkOfferId) !== undefined &&
+            parts.some((p) => p.id === service.meta.sdkOfferId)
+        );
       try {
-        return toAdditionalServices(selections, raw, services.length > 0 ? { services } : {});
+        return toAdditionalServices(
+          /** @type {any} */ (selectionsFor(part, parts, selections)),
+          scoped ? /** @type {any} */ ({ id: part.id, raw: part.raw }) : part.raw,
+          services.length > 0 ? { services } : {}
+        );
       } catch (e) {
         ctx.logger.warn('itinerary: ancillaries could not be folded into the pricing', {
           error: e,
         });
-        return raw;
+        return part.raw;
       }
     };
     let outcome;
@@ -2157,25 +2446,37 @@ export function createItineraryModule(ctx) {
       throw failed(e, cart.id);
     }
     const { result, offers } = outcome;
-    const fromFlights = total(cart.offers.map(flightOnly));
-    const toFlights = total(offers.map(flightOnly));
-    const changed = fareMoved(result, cart.offers, offers);
+    const cardFees = o.payments ? result.cardFees : undefined;
 
     const latest = cartNow();
     const base = latest && latest.id === cart.id ? latest : cart;
+    if (!sameOfferIds(list(base.offers), cart.offers)) {
+      // other flights were put in the cart meanwhile: this pricing says nothing about them
+      const open = pendingOf(base);
+      return defined({
+        itinerary: base,
+        changed: Boolean(open),
+        from: open?.from,
+        to: open?.to,
+        cardFees,
+      });
+    }
+    const fromFlights = total(cart.offers.map(flightOnly));
+    const toFlights = total(offers.map(flightOnly));
+    const moved = fareMoved(result, cart.offers, offers);
     const before = base.price.total;
     /** @type {Record<string, any>} */
     const next = { ...base, offers };
     /** @type {PriceChange|undefined} */
     let change;
-    if (changed) {
+    if (moved) {
       const delta = minus(toFlights, fromFlights);
       const shifted = (amount, key) => {
-        const moved = minus(
+        const diff = minus(
           total(offers.map((x) => x.price[key])),
           total(cart.offers.map((x) => x.price[key]))
         );
-        return (moved && plus(amount, moved)) ?? amount;
+        return (diff && plus(amount, diff)) ?? amount;
       };
       const after = (delta && plus(before, delta)) ?? priceOf(offers)?.total ?? before;
       next.price = {
@@ -2186,32 +2487,37 @@ export function createItineraryModule(ctx) {
         perPax: shifted(base.price.perPax, 'perPax'),
       };
       // a change the user has not accepted yet keeps the price they last agreed to
-      const open = isObject(base.priceChange) && !base.priceChange.acceptedAt;
-      change = { from: open ? base.priceChange.from : before, to: after };
+      const open = pendingOf(base);
+      change = { from: open ? open.from : before, to: after };
       next.priceChange = change;
     }
     const stored = apply(cart, /** @type {Itinerary} */ (/** @type {unknown} */ (next)), 'reprice');
-    markPriced(stored);
-    if (change) {
-      emit('itinerary:priceChanged', {
-        itinerary: stored,
-        from: change.from,
-        to: change.to,
-        changeReasons: result.changeReasons,
-      });
+    const waiting = pendingOf(stored);
+    if (isCurrent(stored)) {
+      markPriced(stored, selection);
+      repriced = waiting ? { id: stored.id, offers } : null;
+      if (change) {
+        emit('itinerary:priceChanged', {
+          itinerary: stored,
+          from: change.from,
+          to: change.to,
+          changeReasons: result.changeReasons,
+        });
+      }
     }
     return defined({
       itinerary: stored,
-      changed,
-      from: change?.from,
-      to: change?.to,
-      cardFees: o.payments ? result.cardFees : undefined,
+      changed: moved || Boolean(waiting),
+      from: (change ?? waiting)?.from,
+      to: (change ?? waiting)?.to,
+      cardFees,
     });
   }
 
   /**
    * Record the user's consent to the new price (booking requires it while a change is pending).
-   * Nothing is sent when no change is pending or it was accepted already.
+   * The backend gets the offers the change was found with (the latest pricing), so its cart is in
+   * step afterwards. Nothing is sent when no change is pending or it was accepted already.
    * Effects: net `POST /v1/itineraries/{id}/price/accept` · state `itinerary.priceChange.acceptedAt`
    * · telemetry `price_change_accepted`.
    * @param {RequestOpts} [opts]
@@ -2221,18 +2527,24 @@ export function createItineraryModule(ctx) {
   async function acceptPriceChange(opts) {
     assertAlive();
     const cart = activeCart();
-    const pending = slice().priceChange;
-    if (!pending || pending.acceptedAt) return cart;
-    const body = { from: pending.from, to: pending.to, offers: cart.offers };
+    const pending = pendingOf(cart);
+    if (!pending) return cart;
+    const offers = repriced && repriced.id === cart.id ? repriced.offers : cart.offers;
+    const body = { from: pending.from, to: pending.to, offers };
     const res = await forCart(cart, () =>
       ctx.http.post(pathOf('itinerary.acceptPriceChange', cart.id), body, req(opts))
     );
     const stamp = (data) =>
       str(isObject(data.priceChange) ? data.priceChange.acceptedAt : data.acceptedAt) ??
       iso(ctx.now());
-    let next = answerOf(cart, res, (data) => ({
-      priceChange: { from: pending.from, to: pending.to, acceptedAt: stamp(data) },
-    }));
+    let next = answerOf(
+      cart,
+      res,
+      (data) => ({
+        priceChange: { from: pending.from, to: pending.to, acceptedAt: stamp(data) },
+      }),
+      { known: offers, consent: true }
+    );
     if (!next.priceChange || !next.priceChange.acceptedAt) {
       next = {
         ...next,
@@ -2240,6 +2552,7 @@ export function createItineraryModule(ctx) {
       };
     }
     const stored = apply(cart, next, 'acceptPriceChange');
+    if (isCurrent(stored)) repriced = null;
     try {
       ctx.telemetry.track('price_change_accepted', {
         itineraryId: cart.id,
@@ -2299,7 +2612,9 @@ export function createItineraryModule(ctx) {
       }),
       'applyPromo'
     );
-    emit('itinerary:promoApplied', { itinerary: stored, promo: stored.promo ?? null });
+    if (isCurrent(stored)) {
+      emit('itinerary:promoApplied', { itinerary: stored, promo: stored.promo ?? null });
+    }
     return stored;
   }
 
@@ -2323,7 +2638,7 @@ export function createItineraryModule(ctx) {
       price: isObject(data.price) && isMoney(data.price.total) ? data.price : discounted(base),
     }));
     const stored = apply(cart, next, 'removePromo');
-    emit('itinerary:promoRemoved', { itinerary: stored, promo: previous });
+    if (isCurrent(stored)) emit('itinerary:promoRemoved', { itinerary: stored, promo: previous });
     return stored;
   }
 
@@ -2366,7 +2681,7 @@ export function createItineraryModule(ctx) {
     );
     const stated = asRequirements(res.data, cart.offers);
     if (!stated) throw malformed('traveler requirements', res.requestId);
-    serverRules = { id: cart.id, requirements: stated };
+    noteRules(cart.id, 'server', stated);
     const merged = /** @type {TravelerRequirements} */ (rulesOf(cart.id));
     const stored = apply(
       cart,
@@ -2481,11 +2796,11 @@ export function createItineraryModule(ctx) {
     if (!Array.isArray(travelers)) {
       throw invalid('travelers must be a list', [issue('travelers', 'type', 'expected an array')]);
     }
-    const cart = activeCart();
-    const rules =
-      slice().requirements && hasServerRules(cart.id)
-        ? slice().requirements
-        : await requirements({}, opts);
+    const known = activeCart();
+    const loaded = slice().requirements && hasServerRules(known.id);
+    const rules = loaded ? slice().requirements : await requirements({}, aside(opts));
+    // the rules took a round trip: the cart may have been replaced or have expired meanwhile
+    const cart = loaded ? known : still(known);
     const checked = checkTravelers(travelers, contact, cart, rules);
     if (o.validateOnly === true) {
       return { valid: checked.issues.length === 0, issues: checked.issues };
@@ -2500,10 +2815,11 @@ export function createItineraryModule(ctx) {
     const stored = apply(
       cart,
       answerOf(cart, res, (data, base) => {
-        const saved = Array.isArray(data.travelers) ? data.travelers : checked.travelers;
+        // what the caller handed in is copied: the state never shares objects with a form model
+        const saved = Array.isArray(data.travelers) ? data.travelers : clone(checked.travelers);
         return {
           travelers: saved,
-          contact: isObject(data.contact) ? data.contact : contact,
+          contact: isObject(data.contact) ? data.contact : clone(contact),
           slots: Array.isArray(data.slots)
             ? data.slots
             : list(base.slots).map((slot) => {
@@ -2514,11 +2830,13 @@ export function createItineraryModule(ctx) {
       }),
       'setTravelers'
     );
-    saveDrafts(checked.travelers);
-    emit('itinerary:travelersSet', {
-      itinerary: stored,
-      travelerCount: list(stored.travelers).length,
-    });
+    if (isCurrent(stored)) {
+      saveDrafts(checked.travelers);
+      emit('itinerary:travelersSet', {
+        itinerary: stored,
+        travelerCount: list(stored.travelers).length,
+      });
+    }
     return { valid: true, issues: [] };
   }
 
@@ -2558,7 +2876,9 @@ export function createItineraryModule(ctx) {
     );
     return apply(
       cart,
-      answerOf(cart, res, (data) => ({ contact: isObject(data.contact) ? data.contact : contact })),
+      answerOf(cart, res, (data) => ({
+        contact: isObject(data.contact) ? data.contact : clone(contact),
+      })),
       'setContact'
     );
   }
@@ -2599,7 +2919,7 @@ export function createItineraryModule(ctx) {
     return apply(
       cart,
       answerOf(cart, res, (data, base) => ({
-        metadata: isObject(data.metadata) ? data.metadata : { ...base.metadata, ...meta },
+        metadata: isObject(data.metadata) ? data.metadata : { ...base.metadata, ...clone(meta) },
       })),
       'setMetadata'
     );
@@ -2831,11 +3151,19 @@ export function createItineraryModule(ctx) {
    * Effects: net `POST /v1/itineraries/{id}/extend` · state `itinerary.expiresAt` · timer re‑arm.
    * @param {RequestOpts} [opts]
    * @returns {Promise<Itinerary>}
-   * @throws {ValidationError} without a cart · {ItineraryExpiredError} when it can no longer be extended
+   * @throws {ValidationError} without a cart, or for a booked / abandoned one (before any request)
+   * @throws {ItineraryExpiredError} when it can no longer be extended
    */
   async function extend(opts) {
     assertAlive();
     const cart = requireCart();
+    if (cart.status !== 'active' && cart.status !== 'expired') {
+      throw invalid(`The itinerary is ${cart.status}`, [
+        issue('itinerary', 'not_active', `The itinerary is ${cart.status}`, {
+          status: cart.status,
+        }),
+      ]);
+    }
     const res = await forCart(cart, () =>
       ctx.http.post(pathOf('itinerary.extend', cart.id), undefined, req(opts))
     );
@@ -2869,7 +3197,8 @@ export function createItineraryModule(ctx) {
 
   /**
    * Lock the price of the cart: the backend creates a `Booking{type:'price_lock'}` whose fee is
-   * paid through the normal payments flow.
+   * paid through the normal payments flow. The request is not idempotent and is never retried
+   * (pass `opts.idempotencyKey` to make it so).
    * Effects: net `POST /v1/itineraries/{id}/price-lock` · state `itinerary.lockId`,
    * `booking.current` (when the booking module registered its slice) · emit `itinerary:locked`,
    * `booking:created`.
@@ -2903,7 +3232,10 @@ export function createItineraryModule(ctx) {
       answerOf(cart, {}, () => ({ lockId })),
       'lock'
     );
-    if (!destroyed && ctx.store.hasSlice('booking')) {
+    // the cart was replaced or cleared meanwhile: the booking is answered, the checkout state of
+    // the cart that took over is left alone
+    if (!isCurrent(stored)) return booking;
+    if (ctx.store.hasSlice('booking')) {
       ctx.store.set(
         'booking',
         (s) => ({
@@ -2938,14 +3270,15 @@ export function createItineraryModule(ctx) {
         issue('lockId', 'required', 'expected a non-empty lock id'),
       ]);
     }
-    const mine = ++generation;
-    const res = await settled(
-      ctx.http.post(pathOf('itinerary.fromLock', id), undefined, req(opts))
-    );
-    assertCurrent(mine, res.data, opts);
-    const answered = toItinerary(res.data, res.meta, {});
-    const cart = str(answered.lockId) ? answered : { ...answered, lockId: id };
-    return install(cart, opts);
+    return replacing(async (mine) => {
+      const res = await settled(
+        ctx.http.post(pathOf('itinerary.fromLock', id), undefined, req(opts))
+      );
+      assertCurrent(mine, res.data, opts);
+      const answered = toItinerary(res.data, res.meta, {});
+      const cart = str(answered.lockId) ? answered : { ...answered, lockId: id };
+      return install(cart, opts);
+    });
   }
 
   // ── summary / hold policy ──
@@ -3072,8 +3405,10 @@ export function createItineraryModule(ctx) {
         .filter(Boolean)
         .sort()[0];
       if (limit && String(freeUntil).slice(0, 10) > limit) {
+        // the end of the last ticketing day on the clock `freeUntil` is written in: its offset is
+        // kept, and a time without one (office time, zone unknown) is not turned into UTC
         const offset = /(Z|[+-]\d{2}:?\d{2})$/.exec(String(freeUntil));
-        freeUntil = `${limit}T23:59:59${offset ? offset[1] : 'Z'}`;
+        freeUntil = `${limit}T23:59:59${offset ? offset[1] : ''}`;
       }
       merged.freeUntil = freeUntil;
     }
@@ -3127,9 +3462,10 @@ export function createItineraryModule(ctx) {
     generation += 1;
     disarm();
     announced = '';
-    serverRules = null;
-    pricingRules = null;
+    rulesById.clear();
     priced = null;
+    repriced = null;
+    lastLoad = null;
     if (cart && abandoned) abandon(cart.id, opts);
     ctx.store.batch(() => {
       ctx.store.reset(SLICE);
@@ -3152,6 +3488,10 @@ export function createItineraryModule(ctx) {
     disarm();
     for (const handle of [...timers]) cancel(handle);
     try {
+      // a cart that was being made will never arrive: the slice does not keep saying it loads
+      if (slice().status === 'loading') {
+        ctx.store.set(SLICE, { status: 'idle' }, { action: 'itinerary/destroyed' });
+      }
       ctx.http.abort(TAG, 'destroyed');
     } catch {
       // the client may already be torn down

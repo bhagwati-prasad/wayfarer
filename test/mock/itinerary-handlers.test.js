@@ -295,6 +295,60 @@ describe('itinerary handlers: create and read', () => {
     expectProblem(many, 422, 'VALIDATION_FAILED');
   });
 
+  it('answers a malformed offer with a problem document, never with a crash', async () => {
+    const { db } = use();
+    const broken = (change) => {
+      const offer = pricedOffer();
+      change(offer);
+      return offer;
+    };
+    const cases = [
+      [(o) => (o.price.total = { amount: 'abc', currency: 'INR' }), '/offers/0/price/total'],
+      [(o) => (o.price = {}), '/offers/0/price/total'],
+      [(o) => (o.price.taxes = { amount: '', currency: 'INR' }), '/offers/0/price/taxes'],
+      [(o) => (o.slices = [null]), '/offers/0/slices'],
+      [(o) => (o.slices[0].segments = [null]), '/offers/0/slices'],
+      [(o) => (o.passengers = 'two'), '/offers/0/passengers'],
+      [(o) => (o.passengers[0].unit = {}), '/offers/0/passengers/0/unit/total'],
+      [
+        (o) => (o.passengers[1].unit.total = { amount: 'x', currency: 'INR' }),
+        '/offers/0/passengers/1/unit/total',
+      ],
+    ];
+    for (const [change, pointer] of cases) {
+      const res = await call('POST', '/v1/itineraries', { offers: [broken(change)] });
+      expectProblem(res, 422, 'VALIDATION_FAILED');
+      expect(res.body.errors[0].source.pointer, pointer).toBe(pointer);
+    }
+    // nothing was stored for any of them
+    expect(db.collection('itineraries').size).toBe(0);
+
+    // the same check guards the offers of a change
+    const cart = await createCart();
+    const swap = await call('PATCH', `/v1/itineraries/${cart.id}/offers`, {
+      op: 'replace',
+      offers: [broken((o) => (o.price.total = { amount: 'abc', currency: 'INR' }))],
+    });
+    expectProblem(swap, 422, 'VALIDATION_FAILED');
+    expect(db.collection('itineraries').get(cart.id).offers[0].price.total).toEqual(TOTAL);
+
+    // amounts that cannot be added up are the request's fault as well
+    const mixed = await call('POST', '/v1/itineraries', {
+      offers: [broken((o) => (o.price.taxes = { amount: '10.00', currency: 'USD' }))],
+    });
+    expectProblem(mixed, 422, 'VALIDATION_FAILED');
+  });
+
+  it('answers 500 as a problem document when a route itself fails', async () => {
+    const { db } = use();
+    const cart = await createCart();
+    // state another handlers file corrupted: the deadline can no longer be extended
+    db.collection('itineraries').get(cart.id).expiresAt = 'soon';
+    const res = await call('POST', `/v1/itineraries/${cart.id}/extend`);
+    expectProblem(res, 500, 'INTERNAL_ERROR');
+    expect(typeof res.body.detail).toBe('string');
+  });
+
   it('produces the offer scenarios at creation', async () => {
     use();
     const expired = await call('POST', '/v1/itineraries', { offerIds: ['s1:1-expired'] });
@@ -842,6 +896,28 @@ describe('itinerary handlers: price lock', () => {
       410,
       'PRICE_LOCK_EXPIRED'
     );
+  });
+
+  it('only sells price-lock products that have an id, a duration and a fee', async () => {
+    use({
+      lockOptions: [
+        { id: 'no_fee', durationHours: 1, terms: 'no fee' },
+        { id: 'no_time', fee: INR('99.00'), terms: 'no duration' },
+        { durationHours: 2, fee: INR('99.00'), terms: 'no id' },
+        { id: 'hour', durationHours: 1, fee: INR('99.00'), terms: 'one hour' },
+      ],
+    });
+    const cart = await createCart();
+    const path = `/v1/itineraries/${cart.id}/price-lock`;
+    const listed = await call('GET', path);
+    expect(listed.body.data).toEqual([
+      { id: 'hour', durationHours: 1, fee: INR('99.00'), terms: 'one hour' },
+    ]);
+    // a product that could not be priced is unknown, not a crash
+    expectProblem(await call('POST', path, { optionId: 'no_fee' }), 404, 'NOT_FOUND');
+    const locked = await call('POST', path, { optionId: 'hour' });
+    expect(locked.status).toBe(201);
+    expect(locked.body.data.holdExpiresAt).toBe('2027-06-01T11:00:00Z');
   });
 
   it('expresses another currency and a contact on the booking', async () => {
