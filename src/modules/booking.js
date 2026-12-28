@@ -1559,9 +1559,14 @@ export function createBookingModule(ctx) {
     }
 
     const now = ctx.now();
+    // host data set on the cart (`itinerary.setMetadata`) travels with the booking; what is passed
+    // here wins
+    const carried = /** @type {Record<string, any>} */ (itinerary).metadata;
+    const hostData = { ...(isPlainObject(carried) ? carried : {}), ...(metadata ?? {}) };
+    const withData = Object.keys(hostData).length > 0;
     /** @type {Record<string, any>} */
     const orderOptions = { now };
-    if (metadata) orderOptions.metadata = metadata;
+    if (withData) orderOptions.metadata = hostData;
     const catalog = catalogFor(itinerary.id);
     if (catalog) orderOptions.catalog = catalog;
     if (option) orderOptions.ticketingAgreement = toHoldAgreement(option, now) ?? option;
@@ -1576,7 +1581,7 @@ export function createBookingModule(ctx) {
       consents: { ...consents, acceptedAt: iso(now) },
       idempotencyKey: key,
     };
-    if (metadata) meta.metadata = metadata;
+    if (withData) meta.metadata = hostData;
     if (mode === 'hold') {
       meta.mode = 'hold';
       meta.holdOptionId = holdOptionId;
@@ -1610,7 +1615,7 @@ export function createBookingModule(ctx) {
         })
       );
     }
-    if (metadata) booking.metadata = { ...metadata, ...booking.metadata };
+    if (withData) booking.metadata = { ...hostData, ...booking.metadata };
     modes.set(booking.id, mode);
     markCartBooked(itinerary.id);
     commit(booking, `booking/${mode}`, {
@@ -1636,8 +1641,9 @@ export function createBookingModule(ctx) {
    * Book the current itinerary (or `itineraryId`, loaded as the current one): run
    * `itinerary.validate()` and `itinerary.reprice()`, then create the order, which then owes its
    * price (`pending_payment`). Idempotent: the key defaults to a hash of the itinerary id and its
-   * travelers. A price that moved (at re‑pricing, or at the backend: 37200) rejects
-   * with `PriceChangedError` and nothing is created.
+   * travelers. `metadata` is merged over the host data of the cart (`itinerary.setMetadata`) and
+   * travels as `META <KEY> <value>` remarks. A price that moved (at re‑pricing, or at the backend:
+   * 37200) rejects with `PriceChangedError` and nothing is created.
    * Effects: net `POST /v1/shopping/flight-offers/pricing` (through `itinerary.reprice`),
    * `POST /v1/booking/flight-orders?issue=false` (`Idempotency-Key`, never retried) · state
    * `booking.current`, `itinerary.status = 'booked'` · storage `booking.lastReference` · emit
@@ -2175,8 +2181,8 @@ export function createBookingModule(ctx) {
     /** @type {Document[]} */
     const out = [];
     for (const raw of listOf(res.data, ['documents', 'items'])) {
-      const document = toDocument(raw);
-      if (document) out.push(document);
+      const entry = toDocument(raw);
+      if (entry) out.push(entry);
     }
     return out;
   }

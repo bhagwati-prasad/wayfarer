@@ -2607,6 +2607,24 @@ describe('booking — edge cases', () => {
     expect((await foreign.booking.create(undefined, { consents: CONSENTS })).id).toBe(ID);
   });
 
+  it('carries the host data of the cart to the booking', async () => {
+    const itinerary = makeItinerary({ metadata: { affiliate: 'aff-7', campaign: 'summer' } });
+    const { booking, log } = setup({ itinerary });
+    const created = await booking.create(undefined, {
+      consents: CONSENTS,
+      metadata: { campaign: 'diwali' },
+    });
+    expect(log[0].body.meta.metadata).toEqual({ affiliate: 'aff-7', campaign: 'diwali' });
+    expect(log[0].body.data.remarks.general.map((r) => r.text)).toEqual(
+      expect.arrayContaining(['META AFFILIATE aff-7', 'META CAMPAIGN diwali'])
+    );
+    expect(created.metadata).toMatchObject({ affiliate: 'aff-7', campaign: 'diwali' });
+    // without any host data nothing is sent
+    const plain = setup();
+    await plain.booking.create(undefined, { consents: CONSENTS });
+    expect(plain.log[0].body.meta.metadata).toBeUndefined();
+  });
+
   it('marks only the cart it booked as booked', async () => {
     const { booking, t } = setup();
     const other = { current: { id: 'itn_other', status: 'active' }, status: 'active' };
