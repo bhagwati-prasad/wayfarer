@@ -1078,6 +1078,31 @@ describe('GET /v1/booking/flight-orders/by-reference', () => {
     expect((await fresh.call('GET', path)).status).toBe(200);
   });
 
+  it('lifts the lookup lock after a minute on the backend clock', async () => {
+    let clock = CREATED_AT;
+    const { call, db } = backend({ now: () => clock });
+    const wrong = lookup({ reference: 'Q8ZX4M', lastName: 'NOPE' });
+    const right = lookup({ reference: 'Q8ZX4M', lastName: 'SHARMA' });
+    for (let i = 0; i < 5; i += 1) expectProblem(await call('GET', wrong), 404, 'NOT_FOUND');
+    // locked: even the right name is refused, and a refused lookup is not one more failure
+    clock += 20_000;
+    const locked = await call('GET', right);
+    expectProblem(locked, 429, 'RATE_LIMITED');
+    expect(locked.headers.get('retry-after')).toBe('40');
+    expect(locked.body.retryAfter).toBe(40);
+    expect(db.collection('booking.lookups').get('failed')).toBe(5);
+    clock += 39_000;
+    expect((await call('GET', right)).headers.get('retry-after')).toBe('1');
+    // a minute after the fifth failure the count starts again
+    clock += 1000;
+    const found = await call('GET', right);
+    expect(found.status).toBe(200);
+    expect(found.body.data[0].id).toBe(FIXTURE_ID);
+    expect(db.collection('booking.lookups').get('failed')).toBe(0);
+    for (let i = 0; i < 4; i += 1) expectProblem(await call('GET', wrong), 404, 'NOT_FOUND');
+    expect((await call('GET', right)).status).toBe(200);
+  });
+
   it('scopes a token to the booking it was granted for', async () => {
     const { call } = backend();
     const other = await call('POST', ORDERS, otherTripBody());
@@ -1095,6 +1120,58 @@ describe('GET /v1/booking/flight-orders/by-reference', () => {
     expect(
       (await call('GET', `${ORDERS}/${enc(other.body.data.id)}`, undefined, both)).status
     ).toBe(200);
+  });
+
+  it('accepts a scoped token for the routes of its booking only, and until it expires', async () => {
+    let clock = CREATED_AT;
+    const { call, bookings } = backend({ now: () => clock });
+    const found = await call('GET', lookup({ reference: 'Q8ZX4M', lastName: 'SHARMA' }));
+    expect(found.body.meta.accessTokenExpiresAt).toBe('2027-10-18T10:12:00Z');
+    const token = { 'X-Booking-Token': found.body.meta.accessToken };
+    const order = `${ORDERS}/${enc(FIXTURE_ID)}`;
+    const own = `/v1/bookings/${enc(FIXTURE_ID)}`;
+
+    // it is no session: nothing can be created, looked up or priced for a hold with it
+    const size = bookings.size;
+    for (const [method, path, body] of [
+      ['POST', ORDERS, otherTripBody()],
+      ['GET', lookup({ reference: 'Q8ZX4M', lastName: 'SHARMA' })],
+      ['GET', '/v1/itineraries/itn_1/hold-options'],
+    ]) {
+      const res = await call(method, path, body, token);
+      expect(expectProblem(res, 401, 'UNAUTHENTICATED').reason).toBe('unauthenticated');
+    }
+    expect(bookings.size).toBe(size);
+
+    // every route of the booking takes it
+    for (const [method, path, body] of [
+      ['GET', order],
+      ['GET', `${own}/documents`],
+      ['GET', `${own}/documents/eticket`],
+      ['GET', `${own}/timeline`],
+      ['GET', `${own}/stream`],
+      ['POST', `${own}/resend`, {}],
+      ['PATCH', order, { data: { type: 'flight-order', remarks: { general: [] } } }],
+    ]) {
+      const res = await call(method, path, body, token);
+      expect(res.status, `${method} ${path}`).toBeLessThan(300);
+    }
+
+    // until it expires, an hour after the lookup
+    clock += 60 * 60 * 1000 - 1;
+    expect((await call('GET', order, undefined, token)).status).toBe(200);
+    clock += 1;
+    const expired = await call('GET', `${own}/documents`, undefined, token);
+    expect(expectProblem(expired, 403, 'FORBIDDEN').reason).toBe('token_expired');
+    expect(
+      expectProblem(await call('DELETE', order, undefined, token), 403, 'FORBIDDEN').reason
+    ).toBe('token_expired');
+    expect(bookings.get(FIXTURE_ID).deleted).toBeUndefined();
+    // a new lookup grants a new one
+    const again = await call('GET', lookup({ reference: 'Q8ZX4M', lastName: 'SHARMA' }));
+    expect(again.body.meta.accessToken).not.toBe(found.body.meta.accessToken);
+    const renewed = { 'X-Booking-Token': again.body.meta.accessToken };
+    expect((await call('GET', order, undefined, renewed)).status).toBe(200);
   });
 });
 

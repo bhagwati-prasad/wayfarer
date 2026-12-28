@@ -29,7 +29,8 @@
  * - **by‑reference** answers `order-by-reference.json` for a record locator (or OTA reference) and
  *   the matching `lastName` (+ `email`): an order of this backend, else the fixture booking
  *   (`Q8ZX4M` / `SHARMA`), which is then registered as a ticketed booking. `meta.accessToken` is a
- *   token scoped to that booking, accepted afterwards as `X-Booking-Token` for its routes only.
+ *   token scoped to that booking, accepted afterwards as `X-Booking-Token` for its routes only and
+ *   until `meta.accessTokenExpiresAt` (one hour on the backend clock).
  * - **documents / download / resend / timeline / stream / hold‑options** answer `{ data }` built
  *   from the fixtures of `fixtures/booking/` and the state of the booking: e‑tickets are available
  *   once issued, the download is a small PDF, the timeline grows with what happened, the stream is
@@ -47,13 +48,16 @@
  * `ticketing_failed` (`9112`) · `locked` (`409` / `2552` on the first call for an order) ·
  * `locked_always` · `pending` (answers the order un‑ticketed) · `partial` · `error`. Patch: `locked`
  * · `error`. By‑reference:
- * `empty` (`200` with no order, as Amadeus) · `rate_limited` (`429`; also after five failed lookups
- * in a row) · `error`; a wrong last name or an unknown reference answers `404`. Hold options: `none`
+ * `empty` (`200` with no order, as Amadeus) · `rate_limited` (`429`; also for a minute after five
+ * failed lookups in a row) · `error`; a wrong last name or an unknown reference answers `404`. Hold
+ * options: `none`
  * (also an itinerary id ending with `-nohold`) · `free` (the free option only). Unknown bookings
  * answer `404`, a document that is not ready `409`, the fourth resend `429`, an invalid resend
- * `422`, itinerary `itn_missing` `404`, `itn_expired` `410`; a scoped token used for another
- * booking `403`; without `Authorization`, `X-Guest-Token` or `X-Booking-Token` every route answers
- * `401` (`options.requireAuth`). Failures are RFC 9457 `application/problem+json` documents `{ type,
+ * `422`, itinerary `itn_missing` `404`, `itn_expired` `410`; a scoped token that is unknown, expired
+ * or used for another booking `403`; without `Authorization` or `X-Guest-Token` every route answers
+ * `401` (`options.requireAuth`) — a scoped `X-Booking-Token` alone opens the routes of one booking,
+ * never create, by‑reference or hold‑options. Failures are RFC 9457 `application/problem+json`
+ * documents `{ type,
  * title, status, detail, code, requestId }` with the Amadeus `errors[]` extension where an Amadeus
  * code applies (C‑5). Dev / test only: it books nothing for real, keeps no module‑level mutable
  * state (the state lives in the db of one `createHandlers()` call) and must never be imported by
@@ -141,7 +145,9 @@ const KEYS = 'booking.idempotency';
 const HOLD_OFFERS = 'booking.holdOptions';
 /** Scoped token → order id. */
 const TOKENS = 'booking.tokens';
-/** Counters of the by-reference lookups (`failed`: failures in a row). */
+/** Scoped token → the epoch ms it stops being accepted at. */
+const TOKEN_EXPIRY = 'booking.tokenExpiry';
+/** Counters of the by-reference lookups (`failed`: failures in a row; `lockedUntil`: epoch ms). */
 const LOOKUPS = 'booking.lookups';
 /** Carts of the itinerary routes (read only, when a shared db has them). */
 const ITINERARIES = 'itineraries';
@@ -153,6 +159,8 @@ const OFFICE_OFFSET_MS = 330 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_OFFERS = 6;
 const MAX_RETRIEVE_FAILURES = 5;
+/** How long the lookups stay refused once they failed too often. */
+const RETRIEVE_LOCK_MS = 60 * 1000;
 const TOKEN_TTL_MS = 60 * 60 * 1000;
 /** What a `price_changed` create adds per traveler (as the pricing mock does). */
 const CHANGE_PER_TRAVELER = '598.50';
@@ -388,6 +396,8 @@ export function createHandlers(options = {}) {
   const holdOffers = () => db.collection(HOLD_OFFERS);
   /** @returns {Map<string, string>} scoped token → order id */
   const tokens = () => db.collection(TOKENS);
+  /** @returns {Map<string, number>} scoped token → epoch ms of its expiry */
+  const tokenExpiry = () => db.collection(TOKEN_EXPIRY);
   /** @returns {Map<string, number>} counters of the by-reference lookups */
   const lookups = () => db.collection(LOOKUPS);
 
@@ -479,10 +489,13 @@ export function createHandlers(options = {}) {
   }
 
   /**
-   * Wrap a resolver: optional latency, the auth gate, `Reply` → problem document.
+   * Wrap a resolver: optional latency, the auth gate, `Reply` → problem document. A session
+   * credential (`Authorization` or `X-Guest-Token`) opens every route; a scoped `X-Booking-Token`
+   * alone only the routes of one booking (`scoped`), where `recordOf` then checks it.
    * @param {(info: { request: Request, params: Record<string, any> }) => unknown} resolver
+   * @param {boolean} scoped  whether the route serves one booking
    */
-  function handle(resolver) {
+  function handle(resolver, scoped) {
     return async (/** @type {{ request: Request, params: Record<string, any> }} */ info) => {
       if (delayMs > 0) await delay(delayMs);
       const headers = info.request.headers;
@@ -490,7 +503,7 @@ export function createHandlers(options = {}) {
         requireAuth &&
         !headers.get('authorization') &&
         !headers.get('x-guest-token') &&
-        !headers.get('x-booking-token')
+        !(scoped && headers.get('x-booking-token'))
       ) {
         return problem(info.request, 401, 'UNAUTHENTICATED', 'Sign in or continue as a guest', {
           reason: 'unauthenticated',
@@ -519,9 +532,11 @@ export function createHandlers(options = {}) {
    * One handler per distinct method + URL among `keys` (several keys share the order paths).
    * @param {string[]} names
    * @param {(info: { request: Request, params: Record<string, any> }) => unknown} resolver
+   * @param {{ scoped?: boolean }} [access]  `scoped`: the route serves one booking, so the scoped
+   *   token of that booking is a credential for it (default `false`)
    * @returns {import('msw').HttpHandler[]}
    */
-  function route(names, resolver) {
+  function route(names, resolver, access = {}) {
     const table = endpoints.all();
     const seen = new Set();
     /** @type {import('msw').HttpHandler[]} */
@@ -532,7 +547,7 @@ export function createHandlers(options = {}) {
       const target = url(key);
       if (seen.has(`${method} ${target}`) || typeof http[method] !== 'function') continue;
       seen.add(`${method} ${target}`);
-      out.push(http[method](target, handle(resolver)));
+      out.push(http[method](target, handle(resolver, access.scoped === true)));
     }
     return out;
   }
@@ -576,6 +591,12 @@ export function createHandlers(options = {}) {
       if (tokens().get(scoped) !== record.id) {
         throw new Reply(403, 'FORBIDDEN', 'This token does not grant access to the booking', {
           reason: 'forbidden',
+        });
+      }
+      const expiry = tokenExpiry().get(scoped);
+      if (typeof expiry === 'number' && expiry <= now()) {
+        throw new Reply(403, 'FORBIDDEN', 'This token has expired: look the booking up again', {
+          reason: 'token_expired',
         });
       }
     }
@@ -980,15 +1001,25 @@ export function createHandlers(options = {}) {
     }
     const scenario = scenarioOf(request, 'retrieve');
     if (scenario === 'error') return amadeusProblem(request, 500, [SYSTEM_ERROR]);
-    const failures = lookups().get('failed') ?? 0;
+    // five failures in a row lock the lookups for a minute, then the count starts again
+    let failures = lookups().get('failed') ?? 0;
+    const lockedUntil = lookups().get('lockedUntil') ?? 0;
+    if (failures >= MAX_RETRIEVE_FAILURES && lockedUntil <= now()) {
+      failures = 0;
+      lookups().set('failed', 0);
+    }
     if (scenario === 'rate_limited' || failures >= MAX_RETRIEVE_FAILURES) {
+      const wait =
+        failures >= MAX_RETRIEVE_FAILURES
+          ? Math.max(1, Math.ceil((lockedUntil - now()) / 1000))
+          : RETRIEVE_LOCK_MS / 1000;
       return problem(
         request,
         429,
         'RATE_LIMITED',
         'Too many lookups: try again in a minute',
-        { retryAfter: 60 },
-        { 'Retry-After': '60' }
+        { retryAfter: wait },
+        { 'Retry-After': String(wait) }
       );
     }
     if (scenario === 'empty') {
@@ -1008,11 +1039,16 @@ export function createHandlers(options = {}) {
     }
     if (!record || !belongsTo(record.order, lastName, email)) {
       lookups().set('failed', failures + 1);
+      if (failures + 1 >= MAX_RETRIEVE_FAILURES) {
+        lookups().set('lockedUntil', now() + RETRIEVE_LOCK_MS);
+      }
       throw new Reply(404, 'NOT_FOUND', 'No booking matches this reference and last name');
     }
     lookups().set('failed', 0);
     const token = db.nextId('bkt');
+    const expiresAt = now() + TOKEN_TTL_MS;
     tokens().set(token, record.id);
+    tokenExpiry().set(token, expiresAt);
     const envelope = envelopeOf(record);
     return HttpResponse.json({
       meta: {
@@ -1020,7 +1056,7 @@ export function createHandlers(options = {}) {
         links: { self: request.url },
         ...envelope.meta,
         accessToken: token,
-        accessTokenExpiresAt: iso(now() + TOKEN_TTL_MS),
+        accessTokenExpiresAt: iso(expiresAt),
       },
       data: [envelope.data],
       ...(envelope.dictionaries ? { dictionaries: envelope.dictionaries } : {}),
@@ -1029,7 +1065,18 @@ export function createHandlers(options = {}) {
 
   // ── order by id ──
 
-  const get = route(
+  /**
+   * The handlers of a route that serves one booking: the scoped token of that booking is a
+   * credential for it.
+   * @param {string[]} names
+   * @param {(info: { request: Request, params: Record<string, any> }) => unknown} resolver
+   * @returns {import('msw').HttpHandler[]}
+   */
+  function bookingRoute(names, resolver) {
+    return route(names, resolver, { scoped: true });
+  }
+
+  const get = bookingRoute(
     ['booking.get', 'booking.resume', 'booking.waitForTicketing'],
     ({ request, params }) => {
       const record = recordOf(params.id, request);
@@ -1041,7 +1088,7 @@ export function createHandlers(options = {}) {
     }
   );
 
-  const patch = route(['booking.patch'], async ({ request, params }) => {
+  const patch = bookingRoute(['booking.patch'], async ({ request, params }) => {
     const record = recordOf(params.id, request);
     const scenario = scenarioOf(request, 'patch');
     if (scenario === 'error') return amadeusProblem(request, 500, [SYSTEM_ERROR]);
@@ -1097,7 +1144,7 @@ export function createHandlers(options = {}) {
     return HttpResponse.json(envelopeOf(record));
   });
 
-  const remove = route(['booking.abandon'], ({ request, params }) => {
+  const remove = bookingRoute(['booking.abandon'], ({ request, params }) => {
     const record = recordOf(params.id, request);
     for (const segment of segmentsOf(record.order)) segment.bookingStatus = 'CANCELLED';
     for (const doc of objects(record.order.tickets)) doc.documentStatus = 'VOID';
@@ -1108,7 +1155,7 @@ export function createHandlers(options = {}) {
     return new HttpResponse(null, { status: 204 });
   });
 
-  const issuance = route(['booking.finalize', 'booking.issue'], ({ request, params }) => {
+  const issuance = bookingRoute(['booking.finalize', 'booking.issue'], ({ request, params }) => {
     const record = recordOf(params.id, request);
     const scenario = scenarioOf(request, 'issuance');
     if (scenario === 'error') return amadeusProblem(request, 500, [SYSTEM_ERROR]);
@@ -1169,12 +1216,12 @@ export function createHandlers(options = {}) {
     return /** @type {Document[]} */ (out);
   }
 
-  const documents = route(['booking.documents'], ({ request, params }) => {
+  const documents = bookingRoute(['booking.documents'], ({ request, params }) => {
     const record = recordOf(params.id, request);
     return HttpResponse.json({ data: documentsOf(record) });
   });
 
-  const download = route(['booking.download'], ({ request, params }) => {
+  const download = bookingRoute(['booking.download'], ({ request, params }) => {
     const record = recordOf(params.id, request);
     const type = String(params.type);
     const matching = documentsOf(record).filter((doc) => doc.type === type);
@@ -1197,7 +1244,7 @@ export function createHandlers(options = {}) {
     });
   });
 
-  const resend = route(['booking.resendConfirmation'], async ({ request, params }) => {
+  const resend = bookingRoute(['booking.resendConfirmation'], async ({ request, params }) => {
     const record = recordOf(params.id, request);
     const body = await bodyOf(request);
     /** @type {Record<string, unknown>[]} */
@@ -1281,14 +1328,14 @@ export function createHandlers(options = {}) {
     );
   });
 
-  const timeline = route(['booking.timeline'], ({ request, params }) => {
+  const timeline = bookingRoute(['booking.timeline'], ({ request, params }) => {
     const record = recordOf(params.id, request);
     const events = objects(record.events).map((entry, index) => ({ entry, index }));
     events.sort((a, b) => Date.parse(a.entry.at) - Date.parse(b.entry.at) || a.index - b.index);
     return HttpResponse.json({ data: events.map(({ entry }) => copy(entry)) });
   });
 
-  const stream = route(['booking.stream'], ({ request, params }) => {
+  const stream = bookingRoute(['booking.stream'], ({ request, params }) => {
     const record = recordOf(params.id, request);
     const scenario = scenarioOf(request, 'ticketing');
     const frames = [sseFrame('booking', envelopeOf(record, { fareRules: true }))];

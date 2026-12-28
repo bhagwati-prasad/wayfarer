@@ -11,7 +11,7 @@ import { createHandlers } from '../../src/mock/handlers/booking.js';
 import { createMockDb } from '../../src/mock/db.js';
 import { fromPricingResponse } from '../../src/adapters/amadeus/pricing.js';
 import { fromFlightOrder } from '../../src/adapters/amadeus/orders.js';
-import { createTestContext, TEST_GUEST } from '../helpers/ctx.js';
+import { createTestContext, TEST_GUEST, TEST_USER } from '../helpers/ctx.js';
 import pricingFixture from '../../src/mock/fixtures/amadeus/pricing.json';
 import createdFixture from '../../src/mock/fixtures/amadeus/order-created.json';
 import heldFixture from '../../src/mock/fixtures/amadeus/order-held.json';
@@ -282,6 +282,34 @@ async function pendingTimers() {
   return vi.getTimerCount();
 }
 
+/**
+ * Requests that can be held back: `on(method, path)` is a handler that lets a request through (to
+ * the handlers after it) only while the gate is open; `close()` holds the next ones until `open()`.
+ * With `answer`, a request that was held is answered with what `answer()` returns instead — the
+ * answer the backend had already written before whatever happened in the meantime.
+ */
+function holdBack() {
+  let release = () => {};
+  let closed = null;
+  return {
+    on: (method, path, answer) =>
+      msw[method](`${BASE}${path}`, async () => {
+        if (!closed) return undefined;
+        await closed;
+        return answer ? answer() : undefined;
+      }),
+    close() {
+      closed = new Promise((resolve) => {
+        release = resolve;
+      });
+    },
+    open() {
+      closed = null;
+      release();
+    },
+  };
+}
+
 /** A problem+json answer for inline handlers. */
 function problem(status, code, extensions = {}) {
   return HttpResponse.json(
@@ -471,6 +499,59 @@ describe('booking.create', () => {
     expect(JSON.stringify(t.storage.get('state:booking'))).not.toContain('"current"');
   });
 
+  it('keeps the booking out of store snapshots: the slice is secret', async () => {
+    const { booking, t } = setup();
+    const created = await booking.create(undefined, { consents: CONSENTS });
+    // the travelers are in memory for the UI ...
+    expect(JSON.stringify(t.store.getState().booking.current)).toContain('Z4518723');
+    // ... but never in what a snapshot hands to storage, an SSR payload or a redirect round trip
+    const snapshot = t.store.snapshot();
+    expect(Object.keys(snapshot.slices)).not.toContain('booking');
+    const text = JSON.stringify(snapshot);
+    for (const secret of ['SHARMA', 'Z4518723', 'rohan.sharma', '9811012345', created.reference]) {
+      expect(text).not.toContain(secret);
+    }
+    // and a snapshot cannot plant a booking either
+    booking.clear();
+    t.store.restore({ slices: { booking: { current: created, status: 'ticketed' } } });
+    expect(booking.current()).toBeNull();
+  });
+
+  it('sends a double submit once: one order, one event', async () => {
+    const { booking, paths, types, bookings, t } = setup();
+    const [first, second] = await Promise.all([
+      booking.create(undefined, { consents: CONSENTS }),
+      booking.create(undefined, { consents: CONSENTS }),
+    ]);
+    expect(second).toBe(first);
+    expect(paths()).toEqual([`POST ${ORDERS}?issue=false`]);
+    expect(bookings.size).toBe(1);
+    expect(types()).toEqual(['booking:created']);
+    expect(
+      t.emitted('telemetry:track').filter((e) => e.payload.event === 'begin_checkout')
+    ).toHaveLength(1);
+
+    // once the order is there, the same call is a new request, replayed by the backend
+    await booking.create(undefined, { consents: CONSENTS });
+    expect(paths()).toHaveLength(2);
+    expect(bookings.size).toBe(1);
+
+    // the caller that joined can still walk away on its own
+    const held = setup({ handlers: { delayMs: 30 }, real: true });
+    vi.useRealTimers();
+    const controller = new AbortController();
+    const options = { holdOptionId: 'hold_free_24h', consents: CONSENTS };
+    await held.booking.holdOptions();
+    const leading = held.booking.hold(undefined, options);
+    const joining = fails(held.booking.hold(undefined, options, { signal: controller.signal }));
+    for (let i = 0; i < 300 && held.t.http.inflight('booking') < 1; i += 1) await pause(1);
+    controller.abort();
+    expect(await joining).toMatchObject({ code: 'ABORTED', reason: 'aborted' });
+    expect((await leading).status).toBe('on_hold');
+    expect(held.paths().filter((p) => p.startsWith('POST'))).toHaveLength(1);
+    expect(held.types()).toEqual(['booking:created', 'booking:held']);
+  });
+
   it('derives a stable idempotency key from the itinerary and its travelers', async () => {
     const first = setup();
     await first.booking.create(undefined, { consents: CONSENTS });
@@ -594,11 +675,13 @@ describe('booking.create', () => {
   it('refuses a request the order builder cannot express', async () => {
     const itinerary = makeItinerary();
     itinerary.offers = itinerary.offers.map(({ raw: _raw, ...offer }) => offer);
-    const { booking, paths } = setup({ itinerary });
+    const { booking, paths, cart } = setup({ itinerary });
     const error = await fails(booking.create(undefined, { consents: CONSENTS }));
     expect(error).toBeInstanceOf(ValidationError);
     expect(error.issues.length).toBeGreaterThan(0);
     expect(paths()).toEqual([]);
+    // refused before anything is asked of the backend: not even the re-pricing
+    expect(cart.calls).toEqual(['validate']);
 
     const fewer = makeItinerary();
     fewer.travelers = fewer.travelers.slice(0, 2);
@@ -609,6 +692,17 @@ describe('booking.create', () => {
       'count_mismatch'
     );
     expect(short.paths()).toEqual([]);
+    expect(short.cart.api.reprice).not.toHaveBeenCalled();
+    // a hold of the same cart does not even ask for its options
+    expectIssue(
+      await fails(
+        short.booking.hold(undefined, { holdOptionId: 'hold_free_24h', consents: CONSENTS })
+      ),
+      'travelers',
+      'count_mismatch'
+    );
+    expect(short.paths()).toEqual([]);
+    expect(short.cart.api.reprice).not.toHaveBeenCalled();
   });
 
   it('stops with PriceChangedError when re-pricing moves the fare', async () => {
@@ -1076,11 +1170,32 @@ describe('booking.hold', () => {
     // itinerary.clear() resets the slice: the timers go with the booking
     t.store.reset('booking');
     expect(await pendingTimers()).toBe(0);
-    // a restored snapshot (payment redirect) brings them back
+    // another writer (the trips module, `itinerary.lock`) brings them back
     t.store.set('booking', { current: held, status: 'on_hold' });
     expect(await pendingTimers()).toBe(2);
     await vi.advanceTimersByTimeAsync(24 * HOUR);
     expect(types().filter(isHoldEvent)).toEqual(['booking:holdExpiring', 'booking:holdExpired']);
+  });
+
+  it('keeps booking.status in step when a sibling only replaces the booking', async () => {
+    const { booking, t, state } = setup();
+    const held = await booking.hold(undefined, {
+      holdOptionId: 'hold_free_24h',
+      consents: CONSENTS,
+    });
+    expect(await pendingTimers()).toBe(2);
+    // the trips module after a cancellation: `current` is replaced, `status` is not its to know
+    const cancelled = { ...held, status: 'cancelled' };
+    t.store.set('booking', (s) => ({ ...s, current: cancelled }), { action: 'trips/changed' });
+    expect(booking.status()).toBe('cancelled');
+    await pendingTimers();
+    expect(state()).toMatchObject({ current: cancelled, status: 'cancelled', lastId: HELD_ID });
+    expect(await pendingTimers()).toBe(0);
+    // and when the booking is taken away
+    t.store.set('booking', (s) => ({ ...s, current: null }));
+    expect(booking.status()).toBeNull();
+    await pendingTimers();
+    expect(state().status).toBeNull();
   });
 });
 
@@ -1341,6 +1456,40 @@ describe('booking.finalize', () => {
     expectIssue(await fails(booking.finalize()), 'bookingId', 'required');
     expect(paths()).toEqual([]);
     expect(await fails(booking.finalize('nope'))).toBeInstanceOf(NotFoundError);
+  });
+
+  it('asks for issuance once when it is called twice', async () => {
+    const { booking, t, paths, types } = setup({
+      handlers: { scenarios: { issuance: 'pending' }, ticketAfterPolls: 1 },
+    });
+    await booking.create(undefined, { consents: CONSENTS });
+    const first = booking.finalize();
+    const second = booking.finalize(ID);
+    const { value } = await drive(t, first);
+    expect(await second).toBe(value);
+    expect(value.status).toBe('ticketed');
+    // one issuance, one wait: the second call joined the first
+    expect(paths().filter((p) => p.endsWith('/issuance'))).toHaveLength(1);
+    expect(paths().filter((p) => p === `GET ${ORDER}`)).toHaveLength(1);
+    expect(types('booking:ticketed')).toHaveLength(1);
+    expect(await pendingTimers()).toBe(0);
+
+    // a caller that joined and aborts leaves the issuance of the other alone
+    const held = holdBack();
+    const run = setup({ extra: [held.on('post', `${ORDER}/issuance`)] });
+    await run.booking.create(undefined, { consents: CONSENTS });
+    held.close();
+    const leading = run.booking.finalize();
+    const controller = new AbortController();
+    const joining = fails(run.booking.finalize(undefined, { signal: controller.signal }));
+    await pause(5);
+    controller.abort();
+    expect(await joining).toMatchObject({ code: 'ABORTED', reason: 'aborted' });
+    held.open();
+    expect((await leading).status).toBe('ticketed');
+    expect(run.paths().filter((p) => p.endsWith('/issuance'))).toHaveLength(1);
+    // once it is over, a new call is a new request (answered from the store when ticketed)
+    expect(await run.booking.finalize()).toBe(run.state().current);
   });
 });
 
@@ -1649,16 +1798,95 @@ describe('booking.abandon', () => {
     await wait;
   });
 
-  it('stops the wait on the booking it abandons', async () => {
-    const { booking, t, state } = setup({ handlers: { scenarios: { ticketing: 'never' } } });
-    await booking.hold(undefined, { holdOptionId: 'hold_free_24h', consents: CONSENTS });
-    // the wait has not read the order yet: the booking is still an unpaid hold
-    const waiting = fails(booking.waitForTicketing());
+  it('never deletes a booking whose payment was reported, whatever its status still reads', async () => {
+    const waited = setup({ handlers: { scenarios: { ticketing: 'never' } } });
+    const held = await waited.booking.hold(undefined, {
+      holdOptionId: 'hold_free_24h',
+      consents: CONSENTS,
+    });
+    // the wait has not read the order yet: the store still shows an unpaid hold
+    const waiting = fails(waited.booking.waitForTicketing());
+    expect(waited.booking.status()).toBe('on_hold');
+    const refused = await fails(waited.booking.abandon());
+    expectIssue(refused, 'bookingId', 'not_abandonable');
+    expect(refused.issues[0].params).toEqual({ status: 'processing' });
+    await settle(waited.t);
+    expect(waited.paths().some((p) => p.startsWith('DELETE'))).toBe(false);
+    expect(waited.bookings.get(HELD_ID).deleted).toBeUndefined();
+    expect(waited.state()).toMatchObject({ polling: true, lastId: held.id });
+    waited.booking.destroy();
+    expect((await waiting).reason).toBe('destroyed');
+
+    // the same once finalize was called, even when issuance itself failed
+    const issued = setup();
+    await issued.booking.create(undefined, { consents: CONSENTS });
+    await fails(issued.booking.finalize(undefined, scenario('ticketing_failed')));
+    expect(issued.booking.status()).toBe('pending_payment');
+    expectIssue(await fails(issued.booking.abandon()), 'bookingId', 'not_abandonable');
+    expect(issued.paths().some((p) => p.startsWith('DELETE'))).toBe(false);
+    // clear() ends the flow; the order can then be dropped by id
+    issued.booking.clear();
+    await issued.booking.abandon(ID);
+    expect(issued.bookings.get(ID).deleted).toBe(true);
+  });
+
+  it('stops the wait on a booking that became abandonable again', async () => {
+    const { booking, t, state, bookings } = setup({
+      handlers: { scenarios: { ticketing: 'never' } },
+    });
+    await booking.create(undefined, { consents: CONSENTS });
+    const waiting = fails(booking.waitForTicketing(undefined, { intervalMs: 60000 }));
+    await settle(t);
+    // the backend gives up on the order while the wait sleeps: a fresh reading says so
+    bookings.get(ID).status = 'expired';
+    const expired = await booking.get(ID, { fresh: true });
+    expect(expired.status).toBe('expired');
+    expect(state().polling).toBe(true);
     await booking.abandon();
     expect(await waiting).toMatchObject({ code: 'ABORTED', reason: 'abandoned' });
     await settle(t);
     expect(state()).toEqual(INITIAL);
     expect(await pendingTimers()).toBe(0);
+  });
+
+  it('forgets only what belongs to the booking it abandons', async () => {
+    /** Two bookings: the earlier one is looked at again, the later one is the last made. */
+    const two = async () => {
+      const run = setup();
+      const first = await run.booking.create(undefined, { consents: CONSENTS });
+      run.cart.state.itinerary = makeItinerary({ id: 'itn_2' });
+      const second = await run.booking.create(undefined, { consents: CONSENTS });
+      expect(second.id).not.toBe(first.id);
+      const again = await run.booking.get(first.id);
+      expect(run.state()).toMatchObject({ current: again, lastId: second.id });
+      return { ...run, first, second, again };
+    };
+
+    // the last booking made is dropped by id: the one on screen stays, the resume hints go
+    const other = await two();
+    await other.booking.abandon(other.second.id);
+    expect(other.state()).toEqual({
+      ...INITIAL,
+      current: other.again,
+      status: 'pending_payment',
+    });
+    expect(other.types('booking:abandoned')).toHaveLength(1);
+    expect(await other.booking.resume()).toBeNull();
+    await other.t.store.persist.flush();
+    expect(JSON.stringify(other.t.storage.get('state:booking') ?? null)).not.toContain(
+      other.second.reference
+    );
+
+    // the one on screen is dropped: the last booking made can still be resumed
+    const shown = await two();
+    await shown.booking.abandon();
+    expect(shown.state()).toEqual({
+      ...INITIAL,
+      lastReference: shown.second.reference,
+      lastId: shown.second.id,
+      lastMode: 'create',
+    });
+    expect((await shown.booking.resume()).id).toBe(shown.second.id);
   });
 });
 
@@ -2085,6 +2313,24 @@ describe('booking.calendar', () => {
       'Booking reference: A\\;B\\,C\\\\D\\n'
     );
     expect(lines).toContain('LOCATION:Indira Gandhi International\\, Delhi (DEL)\\, Terminal 3');
+
+    // a name can never start a content line of its own, whatever line break it smuggles in
+    const hostile = fromFlightOrder(clone(ticketedFixture), {});
+    hostile.reference = 'REF\rATTENDEE:mailto:x@evil.example\u2028END:VCALENDAR\u0007\u0000';
+    hostile.itinerary.offers[0].slices[0].segments[0].origin.name = 'Delhi\r\nBEGIN:VALARM';
+    const ics = booking.calendar(hostile).ics;
+    // eslint-disable-next-line no-control-regex
+    const control = /[\u0000-\u0008\u000a-\u001f\u007f\u2028\u2029]/;
+    for (const line of ics.split('\r\n')) expect(line).not.toMatch(control);
+    const logical = unfold(ics);
+    expect(logical.filter((l) => l.startsWith('ATTENDEE'))).toEqual([]);
+    expect(logical.filter((l) => l === 'END:VCALENDAR')).toHaveLength(1);
+    expect(logical.filter((l) => l === 'BEGIN:VALARM')).toHaveLength(
+      logical.filter((l) => l === 'BEGIN:VEVENT').length
+    );
+    expect(logical.find((l) => l.startsWith('DESCRIPTION:Booking'))).toContain(
+      'Booking reference: REF\\nATTENDEE:mailto:x@evil.example\\nEND:VCALENDAR\\n'
+    );
     expectIssue(
       (() => {
         try {
@@ -2360,6 +2606,481 @@ describe('booking.destroy', () => {
     booking.destroy();
     expect(await pendingTimers()).toBe(0);
     expect((await fails(booking.get(HELD_ID, { fresh: true }))).reason).toBe('destroyed');
+  });
+});
+
+// ── overtaken, cleared and concurrent calls ──────────────────────────────────────────────────────
+
+describe('booking — overtaken, cleared and concurrent calls', () => {
+  const stubPort = () => ({ isNull: false, intent: () => null, clear: vi.fn() });
+
+  /** Two bookings made here: `first` (the fixture order) and `second`, which is the current one. */
+  async function twoBookings(run) {
+    const first = await run.booking.create(undefined, { consents: CONSENTS });
+    run.cart.state.itinerary = makeItinerary({ id: 'itn_2' });
+    const second = await run.booking.create(undefined, { consents: CONSENTS });
+    expect(first.id).toBe(ID);
+    expect(second.id).not.toBe(ID);
+    return { first, second };
+  }
+
+  it('makes only the booking the flow last turned to the current one', async () => {
+    const held = holdBack();
+    const run = setup({ extra: [held.on('get', ORDER)] });
+    const { first, second } = await twoBookings(run);
+    held.close();
+    const early = run.booking.get(first.id, { fresh: true });
+    await pause(5);
+    const late = await run.booking.get(second.id, { fresh: true });
+    expect(run.state().current).toBe(late);
+    held.open();
+    // the answer that was overtaken is still given to its caller, but the flow stays where it went
+    const overtaken = await early;
+    expect(overtaken.id).toBe(first.id);
+    expect(run.state()).toMatchObject({ current: late, status: late.status, lastId: second.id });
+    expect(run.types().filter((type) => type !== 'booking:created')).toEqual([]);
+
+    // two calls for the same booking do not overtake each other
+    const [one, two] = await Promise.all([
+      run.booking.get(second.id, { fresh: true }),
+      run.booking.get(second.id),
+    ]);
+    expect(two.id).toBe(second.id);
+    expect(run.state().current).toBe(one);
+  });
+
+  it('keeps the token and the trip of a lookup that was overtaken', async () => {
+    const held = holdBack();
+    const run = setup({ extra: [held.on('get', `${ORDERS}/by-reference`)] });
+    run.t.store.registerSlice('trips', { initial: { byId: {} } });
+    const { second } = await twoBookings(run);
+    held.close();
+    const lookup = run.booking.retrieve({ reference: 'Q8ZX4M', lastName: 'SHARMA' });
+    await pause(5);
+    const shown = await run.booking.get(second.id, { fresh: true });
+    held.open();
+    const found = await lookup;
+    expect(found.id).toBe(ID);
+    expect(run.state().current).toBe(shown);
+    expect(run.t.store.get('session.scopedTokens')[ID]).toMatch(/^bkt_/);
+    expect(run.t.store.get('trips.byId')[ID].id).toBe(ID);
+  });
+
+  it('applies nothing that was asked before clear()', async () => {
+    // a reading
+    const reading = holdBack();
+    const read = setup({ extra: [reading.on('get', ORDER)] });
+    await read.booking.create(undefined, { consents: CONSENTS });
+    reading.close();
+    const fresh = fails(read.booking.get(ID, { fresh: true }));
+    const resumed = fails(read.booking.resume());
+    await pause(5);
+    read.booking.clear();
+    reading.open();
+    expect(await fresh).toMatchObject({ code: 'ABORTED', reason: 'cleared' });
+    expect(await resumed).toMatchObject({ code: 'ABORTED', reason: 'cleared' });
+    expect(read.state()).toEqual(INITIAL);
+
+    // a lookup: not even its token is kept
+    const looking = holdBack();
+    const look = setup({ extra: [looking.on('get', `${ORDERS}/by-reference`)] });
+    looking.close();
+    const lookup = fails(look.booking.retrieve({ reference: 'Q8ZX4M', lastName: 'SHARMA' }));
+    await pause(5);
+    look.booking.clear();
+    looking.open();
+    expect(await lookup).toMatchObject({ code: 'ABORTED', reason: 'cleared' });
+    expect(look.state()).toEqual(INITIAL);
+    expect(look.t.store.get('session.scopedTokens') ?? {}).toEqual({});
+
+    // an order: it exists at the backend, the flow that asked for it is over
+    const ordering = holdBack();
+    const itinerary = makeItinerary();
+    const order = setup({ itinerary, extra: [ordering.on('post', ORDERS)] });
+    order.t.store.registerSlice('itinerary', { initial: { current: itinerary, status: 'active' } });
+    ordering.close();
+    const created = fails(order.booking.create(undefined, { consents: CONSENTS }));
+    await pause(5);
+    order.booking.clear();
+    ordering.open();
+    expect(await created).toMatchObject({ code: 'ABORTED', reason: 'cleared' });
+    expect(order.state()).toEqual(INITIAL);
+    expect(order.types()).toEqual([]);
+    expect(order.t.store.get('itinerary.status')).toBe('active');
+    expect(order.bookings.size).toBe(1);
+    await order.t.store.persist.flush();
+    expect(JSON.stringify(order.t.storage.get('state:booking') ?? null)).not.toContain('WF-');
+    // asking again is answered with that very order (same idempotency key), not a second one
+    const again = await order.booking.create(undefined, { consents: CONSENTS });
+    expect(again.id).toBe(ID);
+    expect(order.bookings.size).toBe(1);
+    expect(order.log[1].headers['idempotency-key']).toBe(order.log[0].headers['idempotency-key']);
+    expect(order.state()).toMatchObject({ current: again, lastId: ID });
+
+    // an issuance
+    const issuing = holdBack();
+    const issue = setup({ extra: [issuing.on('post', `${ORDER}/issuance`)] });
+    await issue.booking.create(undefined, { consents: CONSENTS });
+    issuing.close();
+    const finalized = fails(issue.booking.finalize());
+    await pause(5);
+    issue.booking.clear();
+    issuing.open();
+    expect(await finalized).toMatchObject({ code: 'ABORTED', reason: 'cleared' });
+    expect(issue.state()).toEqual(INITIAL);
+    expect(issue.types('booking:failed')).toEqual([]);
+    expect(await pendingTimers()).toBe(0);
+  });
+
+  it('drops a poll answer that arrives after the wait was cleared, aborted or destroyed', async () => {
+    const endings = {
+      cleared: (run) => run.booking.clear(),
+      aborted: (run, controller) => controller.abort(),
+      destroyed: (run) => run.booking.destroy(),
+    };
+    for (const [reason, end] of Object.entries(endings)) {
+      const controller = new AbortController();
+      const held = holdBack();
+      const run = setup({ extra: [held.on('get', ORDER)] });
+      const created = await run.booking.create(undefined, { consents: CONSENTS });
+      held.close();
+      const waiting = fails(
+        run.booking.waitForTicketing(undefined, { intervalMs: 500 }, { signal: controller.signal })
+      );
+      // the first poll is on its way when the wait ends
+      await pause(5);
+      expect(run.state().polling, reason).toBe(true);
+      end(run, controller);
+      expect(await waiting, reason).toMatchObject({ code: 'ABORTED', reason });
+      held.open();
+      await settle(run.t);
+      await vi.advanceTimersByTimeAsync(5000);
+      await settle(run.t);
+      // no reading was applied, nothing was announced, nothing is left running
+      const state = run.state();
+      expect(state.polling, reason).toBe(false);
+      expect(state.error, reason).toBeNull();
+      if (reason === 'cleared') expect(state).toEqual(INITIAL);
+      else expect(state, reason).toMatchObject({ current: created, status: 'pending_payment' });
+      expect(run.types(), reason).toEqual(['booking:created']);
+      expect(run.paths().filter((p) => p === `GET ${ORDER}`).length, reason).toBeLessThanOrEqual(1);
+      expect(await pendingTimers(), reason).toBe(0);
+    }
+  });
+
+  it('does not apply a reading of a booking that was abandoned meanwhile', async () => {
+    const held = holdBack();
+    // the backend had answered the read before the order was deleted; the answer arrives after
+    const stale = () => HttpResponse.json(clone(createdFixture));
+    const { booking, state, types } = setup({ extra: [held.on('get', ORDER, stale)] });
+    await booking.create(undefined, { consents: CONSENTS });
+    held.close();
+    const reading = fails(booking.get(ID, { fresh: true }));
+    await pause(5);
+    await booking.abandon();
+    expect(state()).toEqual(INITIAL);
+    held.open();
+    expect(await reading).toMatchObject({ code: 'ABORTED', reason: 'abandoned' });
+    expect(state()).toEqual(INITIAL);
+    expect(types()).toEqual(['booking:created', 'booking:abandoned']);
+    // a reading asked for after the abandon is a new one (the backend no longer knows the order)
+    expect(await fails(booking.get(ID))).toBeInstanceOf(NotFoundError);
+  });
+
+  it('never lets a wait take booking.current back, and still announces its outcome', async () => {
+    const run = setup({ payments: stubPort() });
+    const { first, second } = await twoBookings(run);
+    const waiting = run.booking.waitForTicketing(first.id, { intervalMs: 500 });
+    await settle(run.t);
+    // asked for explicitly, the booking that is waited for is the current one
+    expect(run.state()).toMatchObject({ status: 'processing', polling: true });
+    expect(run.state().current.id).toBe(first.id);
+
+    // the customer looks at another booking while the tickets are awaited
+    const shown = await run.booking.get(second.id, { fresh: true });
+    expect(run.state().current).toBe(shown);
+    const before = run.t.emitted('booking:*').length;
+    await advance(run.t, 500);
+    const ticketed = await waiting;
+    expect(ticketed).toMatchObject({ id: first.id, status: 'ticketed' });
+    // the outcome is announced (and tracked), the other booking stays on screen
+    expect(run.state()).toMatchObject({ current: shown, status: shown.status, polling: false });
+    const events = run.t.emitted('booking:*').slice(before);
+    expect(events.map((e) => e.type)).toEqual([
+      'booking:statusChanged',
+      'booking:confirmed',
+      'booking:ticketed',
+    ]);
+    for (const event of events) expect(event.payload.bookingId).toBe(first.id);
+    expect(events[0].payload).toMatchObject({ status: 'ticketed', previous: 'processing' });
+    expect(run.t.emitted('telemetry:track').map((e) => e.payload.event)).toContain('purchase');
+    expect(run.booking.failureInfo()).toBeNull();
+    expect(await pendingTimers()).toBe(0);
+
+    // a wait that fails for a booking the flow has left does not blame the one on screen
+    const stuck = setup({
+      payments: stubPort(),
+      handlers: { scenarios: { ticketing: 'never' } },
+    });
+    const pair = await twoBookings(stuck);
+    const timingOut = fails(
+      stuck.booking.waitForTicketing(pair.first.id, { intervalMs: 500, timeoutMs: 2000 })
+    );
+    await settle(stuck.t);
+    const other = await stuck.booking.get(pair.second.id, { fresh: true });
+    const { value: timeout } = await drive(stuck.t, timingOut);
+    expect(timeout).toBeInstanceOf(TimeoutError);
+    expect(timeout.details).toEqual({ bookingId: pair.first.id, status: 'processing' });
+    expect(stuck.state()).toMatchObject({ current: other, error: null, polling: false });
+    expect(stuck.booking.failureInfo()).toBeNull();
+  });
+
+  it('lets an issuance that was overtaken finish without taking the screen', async () => {
+    const held = holdBack();
+    const run = setup({ extra: [held.on('post', `${ORDER}/issuance`)] });
+    const { first, second } = await twoBookings(run);
+    held.close();
+    const finalizing = run.booking.finalize(first.id);
+    await pause(5);
+    const shown = await run.booking.get(second.id, { fresh: true });
+    held.open();
+    const ticketed = await finalizing;
+    expect(ticketed).toMatchObject({ id: first.id, status: 'ticketed' });
+    expect(run.state()).toMatchObject({ current: shown, polling: false, error: null });
+    expect(run.types().slice(2)).toEqual([
+      'booking:statusChanged',
+      'booking:confirmed',
+      'booking:ticketed',
+    ]);
+    expect(run.t.emitted('booking:ticketed')[0].payload.bookingId).toBe(first.id);
+  });
+
+  it('leaves a booking loaded meanwhile alone when the last one made is gone', async () => {
+    const run = setup();
+    const { first, second } = await twoBookings(run);
+    const shown = await run.booking.get(first.id);
+    run.bookings.delete(second.id);
+    expect(await run.booking.resume()).toBeNull();
+    expect(run.state()).toEqual({ ...INITIAL, current: shown, status: 'pending_payment' });
+    expect(await run.booking.resume()).toBeNull();
+    expect(run.paths().filter((p) => p.startsWith('GET'))).toHaveLength(2);
+  });
+
+  it('drops the flow when the customer signs out', async () => {
+    const run = setup({ handlers: { scenarios: { ticketing: 'never' } } });
+    const held = await run.booking.hold(undefined, {
+      holdOptionId: 'hold_paid_72h',
+      consents: CONSENTS,
+    });
+    await run.t.store.persist.flush();
+    expect(JSON.stringify(run.t.storage.get('state:booking'))).toContain(held.reference);
+
+    // a guest who signs in (or claims the account) keeps the booking, and so does an expired session
+    run.t.authenticateAs();
+    run.t.events.emit('auth:expired', { reason: 'refresh_failed' });
+    expect(run.state()).toMatchObject({ current: held, lastId: HELD_ID });
+    expect(await pendingTimers()).toBe(3);
+
+    const waiting = fails(run.booking.waitForTicketing());
+    await settle(run.t);
+    run.t.auth.clearTokens();
+    expect(run.t.emitted('auth:logout')).toHaveLength(1);
+    expect(await waiting).toMatchObject({ code: 'ABORTED', reason: 'cleared' });
+    expect(run.state()).toEqual(INITIAL);
+    expect(run.booking.current()).toBeNull();
+    await run.t.store.persist.flush();
+    expect(JSON.stringify(run.t.storage.get('state:booking') ?? null)).not.toContain(
+      held.reference
+    );
+    expect(await pendingTimers()).toBe(0);
+    expect(await run.booking.resume()).toBeNull();
+    await vi.advanceTimersByTimeAsync(80 * HOUR);
+    expect(run.types().filter(isHoldEvent)).toEqual([]);
+  });
+
+  it('drops the flow when another account arrives, not when the same one returns', async () => {
+    const run = setup({ authenticated: true });
+    const created = await run.booking.create(undefined, { consents: CONSENTS });
+    // the session expired and the same customer signed in again
+    run.t.events.emit('auth:expired', { reason: 'refresh_failed' });
+    run.t.authenticateAs();
+    expect(run.state().current).toBe(created);
+    // someone else signs in on this device
+    run.t.authenticateAs({ ...TEST_USER, id: 'u_other', email: 'other@example.com' });
+    expect(run.state()).toEqual(INITIAL);
+
+    // a sign-out while an order is on its way: the order is not applied for whoever comes next
+    const ordering = holdBack();
+    const late = setup({ authenticated: true, extra: [ordering.on('post', ORDERS)] });
+    ordering.close();
+    const pending = fails(late.booking.create(undefined, { consents: CONSENTS }));
+    await pause(5);
+    late.t.auth.clearTokens();
+    ordering.open();
+    expect(await pending).toMatchObject({ code: 'ABORTED', reason: 'cleared' });
+    expect(late.state()).toEqual(INITIAL);
+    expect(late.types()).toEqual([]);
+
+    // a destroyed module no longer listens
+    const gone = setup({ authenticated: true });
+    await gone.booking.create(undefined, { consents: CONSENTS });
+    const listeners = gone.t.events.listenerCount('auth:logout');
+    gone.booking.destroy();
+    expect(gone.t.events.listenerCount('auth:logout')).toBe(listeners - 1);
+    gone.t.auth.clearTokens();
+    expect(gone.state().lastId).toBe(ID);
+  });
+
+  it('never holds a failed lookup, or the failure of another booking, against a booking', async () => {
+    const run = setup({ payments: stubPort() });
+    await run.booking.create(undefined, { consents: CONSENTS });
+    const ticketed = await run.booking.finalize();
+    expect(run.booking.failureInfo()).toBeNull();
+
+    // a lookup that finds nothing says nothing about the booking on screen
+    const missing = await fails(run.booking.retrieve({ reference: 'NOPE12', lastName: 'Nobody' }));
+    expect(missing).toBeInstanceOf(NotFoundError);
+    expect(run.state()).toMatchObject({ current: ticketed, error: missing });
+    expect(run.booking.failureInfo()).toBeNull();
+    expect(run.booking.failureInfo(ticketed)).toBeNull();
+    const { error: limited } = await drive(
+      run.t,
+      run.booking.retrieve({ reference: 'NOPE12', lastName: 'Nobody' }, scenario('rate_limited')),
+      { stepMs: 1000, patient: false }
+    );
+    expect(limited).toBeInstanceOf(RateLimitError);
+    expect(run.state().error).toBe(limited);
+    expect(run.booking.failureInfo()).toBeNull();
+
+    // a new attempt that fails is the failure of the flow, not of the booking made before
+    run.cart.state.itinerary = makeItinerary({ id: 'itn_2' });
+    await fails(run.booking.create(undefined, { consents: CONSENTS }, scenario('sold_out')));
+    expect(run.booking.failureInfo()).toMatchObject({ suggestedAction: 'search_again' });
+    expect(run.booking.failureInfo(ticketed)).toBeNull();
+
+    // a refused issuance belongs to its booking, whoever asks
+    const refused = setup({ payments: stubPort() });
+    const created = await refused.booking.create(undefined, { consents: CONSENTS });
+    await fails(refused.booking.finalize(undefined, scenario('ticketing_failed')));
+    const expected = { code: 'BOOKING_FAILED', suggestedAction: 'contact_support' };
+    expect(refused.booking.failureInfo()).toMatchObject(expected);
+    expect(refused.booking.failureInfo(created)).toMatchObject(expected);
+    expect(refused.booking.failureInfo({ ...created, id: 'other' })).toBeNull();
+    // state written from elsewhere (no record of whose error it is) reads as the current booking's
+    refused.t.store.set('booking', { error: new BookingError('late', { stage: 'ticketing' }) });
+    expect(refused.booking.failureInfo()).toMatchObject({ suggestedAction: 'contact_support' });
+    expect(refused.booking.failureInfo({ ...created, id: 'other' })).toBeNull();
+  });
+
+  it('waits out Retry-After when the backend rate-limits the polling', async () => {
+    let hits = 0;
+    const { booking, t, paths } = setup({
+      extra: [
+        msw.get(`${BASE}${ORDER}`, () => {
+          hits += 1;
+          if (hits > 2) return undefined;
+          return HttpResponse.json(
+            { type: 'about:blank', title: 'Too many requests', status: 429, code: 'RATE_LIMITED' },
+            {
+              status: 429,
+              headers: { 'Content-Type': 'application/problem+json', 'Retry-After': '30' },
+            }
+          );
+        }),
+      ],
+    });
+    await booking.create(undefined, { consents: CONSENTS });
+    const waiting = booking.waitForTicketing(undefined, { intervalMs: 500 });
+    const quiet = { patient: false };
+    // the client itself asks once more after ten seconds, then hands the 429 to the wait
+    await settle(t, quiet);
+    expect(hits).toBe(1);
+    await vi.advanceTimersByTimeAsync(10000);
+    await settle(t, quiet);
+    expect(hits).toBe(2);
+    // the wait does not go back to its usual pace: it honours the thirty seconds it was told
+    await vi.advanceTimersByTimeAsync(29000);
+    await settle(t, quiet);
+    expect(hits).toBe(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle(t);
+    expect(hits).toBe(3);
+    const { value } = await drive(t, waiting);
+    expect(value.status).toBe('ticketed');
+    expect(paths().filter((p) => p === `GET ${ORDER}`)).toHaveLength(4);
+  });
+
+  it('ends the wait with an SdkError when a reading cannot be applied', async () => {
+    const { booking, t, state } = setup();
+    await booking.create(undefined, { consents: CONSENTS });
+    t.store.use((change, next) => {
+      if (change.action === 'booking/poll') throw new TypeError('host middleware broke');
+      next();
+    });
+    const { error, elapsed } = await drive(t, booking.waitForTicketing());
+    expect(elapsed).toBe(0);
+    expect(error.code).toBe('UNKNOWN_ERROR');
+    expect(error.cause).toBeInstanceOf(TypeError);
+    expect(state()).toMatchObject({ polling: false, error });
+    expect(await pendingTimers()).toBe(0);
+  });
+
+  it('applies nothing after destroy, whatever tag the request carried', async () => {
+    const held = holdBack();
+    const { booking, state, types } = setup({
+      extra: [held.on('get', ORDER), held.on('get', `${BOOKING}/documents`)],
+    });
+    const created = await booking.create(undefined, { consents: CONSENTS });
+    held.close();
+    // a caller's own tag keeps the request out of reach of the module's abort
+    const reading = fails(booking.get(ID, { fresh: true }, { tag: 'host' }));
+    const listing = fails(booking.documents(ID, { tag: 'host' }));
+    await pause(5);
+    booking.destroy();
+    held.open();
+    expect(await reading).toMatchObject({ code: 'ABORTED', reason: 'destroyed' });
+    expect(await listing).toMatchObject({ code: 'ABORTED', reason: 'destroyed' });
+    expect(state().current).toBe(created);
+    expect(types()).toEqual(['booking:created']);
+  });
+
+  it('does nothing on clear() once destroyed', async () => {
+    const port = stubPort();
+    const { booking, state } = setup({ payments: port });
+    await booking.create(undefined, { consents: CONSENTS });
+    booking.destroy();
+    booking.clear();
+    expect(port.clear).not.toHaveBeenCalled();
+    expect(state().lastId).toBe(ID);
+  });
+
+  it('says so when the hold timers run on an approximate deadline', async () => {
+    const { booking, t } = setup();
+    const held = await booking.hold(undefined, {
+      holdOptionId: 'hold_free_24h',
+      consents: CONSENTS,
+    });
+    await vi.advanceTimersByTimeAsync(23 * HOUR);
+    const exact = t.emitted('booking:holdExpiring')[0].payload;
+    expect(exact).toMatchObject({ bookingId: HELD_ID, holdExpiresAt: held.holdExpiresAt });
+    expect('localTimeOnly' in exact).toBe(false);
+
+    // office time, zone unknown: read as UTC and flagged
+    const local = '2027-10-21T00:00:00.000';
+    t.store.set('booking', {
+      current: { ...held, holdExpiresAt: local, localTimeOnly: true },
+      status: 'on_hold',
+    });
+    await vi.advanceTimersByTimeAsync(72 * HOUR);
+    const flagged = t
+      .emitted('booking:*')
+      .filter((e) => isHoldEvent(e.type) && e.payload.holdExpiresAt === local);
+    expect(flagged.map((e) => e.type)).toEqual([
+      'booking:holdExpiring',
+      'booking:holdExpiring',
+      'booking:holdExpired',
+    ]);
+    for (const event of flagged) expect(event.payload.localTimeOnly).toBe(true);
   });
 });
 

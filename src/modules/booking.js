@@ -6,13 +6,20 @@
  * releases it (`abandon`), finds one by reference and surname (`retrieve`, keeping the scoped token
  * on `session.scopedTokens`), serves its documents, confirmation resend and timeline, and offers the
  * pure helpers `calendar` (ICS text + calendar links), `share`, `failureInfo` and `clear`. Orders
- * are built and read only through `adapters/amadeus/orders.js`; the order routes are never retried
- * and always carry an `Idempotency-Key`. The `booking` slice holds `{ current, status, polling,
- * error, lastReference }` plus the two resume hints `lastId` / `lastMode`; only those three `last*`
- * values are persisted. It must not import a sibling module (the cart is reached through
- * `ctx.modules.itinerary` at call time), keep module‑level mutable state, start a timer outside
- * `ctx.timers`, touch the DOM, log through `console`, inspect raw status codes, throw anything but
- * the classes of `src/errors/index.js`, or ever persist traveler documents or payment data.
+ * are built and read only through `adapters/amadeus/orders.js`; the order routes are never retried,
+ * always carry an `Idempotency-Key`, and two identical `create` / `hold` calls under way share one
+ * request. The `booking` slice holds `{ current, status, polling, error, lastReference }` plus the
+ * two resume hints `lastId` / `lastMode`; only those three `last*` values are persisted, and the
+ * slice is flagged `secret` because a booking carries traveler documents and contact details: it
+ * stays out of `store.snapshot()` (so out of anything a snapshot is written to) and of devtools
+ * payloads. Only the booking the flow last turned to becomes `booking.current`: an answer that was
+ * overtaken by a call for another booking is returned but not stored, a wait never takes
+ * `booking.current` back from a booking that was loaded meanwhile, and nothing that was asked before
+ * `clear()`, a sign‑out or `destroy()` is applied afterwards. It must not import a sibling module
+ * (the cart is reached through `ctx.modules.itinerary` at call time), keep module‑level mutable
+ * state, start a timer outside `ctx.timers`, touch the DOM, log through `console`, inspect raw status
+ * codes, throw anything but the classes of `src/errors/index.js`, send an order the customer has
+ * paid for to `abandon`, or ever persist traveler documents or payment data.
  */
 
 import {
@@ -28,11 +35,13 @@ import {
   OfferUnavailableError,
   PaymentError,
   PriceChangedError,
+  RateLimitError,
   SearchExpiredError,
   TimeoutError,
   UnsupportedError,
   ValidationError,
   isRetryable,
+  wrap,
 } from '../errors/index.js';
 import {
   fromFlightOrder,
@@ -76,7 +85,8 @@ import { isEmail } from '../utils/validation.js';
  * @property {Booking|null} current  The booking the flow works on.
  * @property {BookingStatus|null} status  Its status (`'processing'` while tickets are awaited).
  * @property {boolean} polling  `waitForTicketing` is running.
- * @property {SdkError|null} error  What the last create / hold / finalize / wait / retrieve failed with.
+ * @property {SdkError|null} error  What the last create / hold / retrieve failed with, or the last
+ *   finalize / wait on the current booking (a wait on another booking leaves it alone).
  * @property {string|null} lastReference  Reference of the last booking created or held here (persisted).
  * @property {string|null} lastId  Its id, which `resume()` reloads (persisted).
  * @property {'create'|'hold'|null} lastMode  How it was made: Amadeus cannot tell a booking awaiting
@@ -86,6 +96,13 @@ import { isEmail } from '../utils/validation.js';
 /**
  * One entry of `booking.timeline()`.
  * @typedef {{ at: string, type: string, detail?: string }} TimelineEntry
+ */
+
+/**
+ * What a `finalize` / wait knows about the booking it follows: whether it made the booking the
+ * current one already, and the last status it saw (its outcome is announced from there when the
+ * flow has moved on to another booking).
+ * @typedef {{ id: string, took: boolean, seen: BookingStatus }} Follow
  */
 
 /**
@@ -262,6 +279,9 @@ const STAMP_RE =
 const SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
+/** Control characters other than the tab, wherever they are (what `icsText` removes). */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_RE = /[\u0000-\u0008\u000a-\u001f\u007f]/g;
 
 // ── pure helpers ─────────────────────────────────────────────────────────────────────────────────
 
@@ -404,13 +424,20 @@ function extendedStamp(p, instant = p.exact) {
   return `${date}T${time}${utc ? 'Z' : ''}`;
 }
 
-/** @param {unknown} value @returns {string} iCalendar TEXT escaping (RFC 5545 §3.3.11) */
+/**
+ * iCalendar TEXT escaping (RFC 5545 §3.3.11). Every kind of line break becomes `\n` and the other
+ * control characters are dropped, so a name coming from the backend can never start a content line
+ * of its own.
+ * @param {unknown} value
+ * @returns {string}
+ */
 function icsText(value) {
   return String(value ?? '')
     .replace(/\\/g, '\\\\')
     .replace(/;/g, '\\;')
     .replace(/,/g, '\\,')
-    .replace(/\r?\n/g, '\\n');
+    .replace(/\r\n|[\r\n\u2028\u2029]/g, '\\n')
+    .replace(CONTROL_CHARS_RE, '');
 }
 
 /**
@@ -518,19 +545,26 @@ function listOf(data, keys) {
 
 /**
  * Create the booking module. Registers the `booking` slice (persisting `lastReference`, `lastId`
- * and `lastMode` only) and returns the API guarded under `booking.<fn>`; the synchronous helpers
- * are returned unguarded. Effects: state `booking` (registration) · one store subscription that
- * keeps the hold timers in step with `booking.current` (dropped by `destroy()`).
+ * and `lastMode` only; flagged `secret`, so the travelers of `booking.current` stay out of
+ * `store.snapshot()` and devtools payloads) and returns the API guarded under `booking.<fn>`; the
+ * synchronous helpers are returned unguarded. Effects: state `booking` (registration) · one store
+ * subscription that keeps the hold timers in step with `booking.current` · one listener on
+ * `auth:login|logout|expired` that drops the booking flow of a customer who signed out or was
+ * replaced by another account (both dropped by `destroy()`).
  * @param {ModuleContext} ctx
  * @returns {BookingApi}
  */
 export function createBookingModule(ctx) {
-  ctx.store.registerSlice(SLICE, { initial: INITIAL, persist: { pick: [...PERSISTED] } });
+  ctx.store.registerSlice(SLICE, {
+    initial: INITIAL,
+    persist: { pick: [...PERSISTED] },
+    secret: true,
+  });
 
   // ── resources of this instance (released by destroy) ──
   /** Pending timers. @type {Set<{ cancel: () => void }>} */
   const pending = new Set();
-  /** Pauses waiting on a timer. @type {Set<{ abort: (error: unknown) => void }>} */
+  /** Pauses waiting on a timer, and the booking they wait for. @type {Set<{ id: string, abort: (error: unknown) => void }>} */
   const sleepers = new Set();
   /** Running `waitForTicketing` calls. @type {Set<{ id: string, cancel: (reason: string) => void }>} */
   const waiters = new Set();
@@ -540,6 +574,28 @@ export function createBookingModule(ctx) {
   const modes = new Map();
   /** Hold options of the cart they were loaded for. @type {{ key: string, options: HoldOption[] }|null} */
   let holdCache = null;
+  /** `create` / `hold` requests under way, by mode and idempotency key. @type {Map<string, Promise<Booking>>} */
+  const placing = new Map();
+  /** `finalize` calls under way, by booking id. @type {Map<string, Promise<Booking>>} */
+  const issuing = new Map();
+  /** Logical clock of the flow: it ticks with every `clear()` and every `abandon()`. */
+  let tick = 0;
+  /** Tick of the last `clear()` or sign‑out: what was asked before it is never applied. */
+  let clearedAt = 0;
+  /** Tick at which a booking was abandoned: an older reading of it is never applied. @type {Map<string, number>} */
+  const releasedAt = new Map();
+  /**
+   * The booking the flow last turned to — its id, or the token of a lookup whose answer is still on
+   * its way. Only an answer for it replaces `booking.current`.
+   * @type {string|symbol|null}
+   */
+  let focus = null;
+  /**
+   * Whose failure `booking.error` is: a booking id, `null` for a `create` / `hold` that produced no
+   * booking, `false` for a failure that says nothing about a booking (a lookup).
+   * @type {{ error: unknown, owner: string|null|false }|null}
+   */
+  let blame = null;
   /** Armed hold timers and the booking + deadline they belong to. */
   const holdWatch = {
     /** @type {string|null} */ key: null,
@@ -579,6 +635,37 @@ export function createBookingModule(ctx) {
   /** Refuse to work once the module is destroyed. */
   function alive() {
     if (destroyed) throw aborted('destroyed');
+  }
+
+  /**
+   * Turn the flow to a booking (or to a lookup under way): from now on only an answer for it
+   * replaces `booking.current`.
+   * @param {string|symbol} target
+   * @returns {number} the tick the call starts at, for `still()`
+   */
+  function turnTo(target) {
+    focus = target;
+    return tick;
+  }
+
+  /**
+   * Refuse to apply the answer of a call that started at `since` once the module is destroyed, the
+   * flow was cleared (`clear()`, a sign‑out) or the booking was abandoned in the meantime.
+   * @param {number} since @param {string} [bookingId]
+   * @throws {AbortError} `reason: 'destroyed' | 'cleared' | 'abandoned'`
+   */
+  function still(since, bookingId) {
+    alive();
+    if (clearedAt > since) throw aborted('cleared');
+    if (bookingId !== undefined && (releasedAt.get(bookingId) ?? 0) > since) {
+      throw aborted('abandoned');
+    }
+  }
+
+  /** @param {string} bookingId @returns {boolean} whether the flow is on another booking than this one */
+  function elsewhere(bookingId) {
+    const current = slice().current;
+    return isObject(current) && current.id !== bookingId;
   }
 
   /** @param {unknown} opts @returns {RequestOpts} the caller's options, `{}` when none */
@@ -671,12 +758,12 @@ export function createBookingModule(ctx) {
   }
 
   /**
-   * Wait `ms` on a tracked timer; rejects with `AbortError` when `signal` aborts or the module is
-   * destroyed.
-   * @param {number} ms @param {AbortSignal} [signal]
+   * Wait `ms` on a tracked timer for booking `id`; rejects with `AbortError` when `signal` aborts,
+   * the flow is cleared, the booking is abandoned or the module is destroyed.
+   * @param {number} ms @param {string} id @param {AbortSignal} [signal]
    * @returns {Promise<void>}
    */
-  function pause(ms, signal) {
+  function pause(ms, id, signal) {
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) {
         reject(aborted('aborted'));
@@ -691,6 +778,7 @@ export function createBookingModule(ctx) {
         resolve();
       }, ms);
       const sleeper = {
+        id,
         /** @param {unknown} error */
         abort(error) {
           timer.cancel();
@@ -961,8 +1049,10 @@ export function createBookingModule(ctx) {
    * Load the hold options of a cart (`GET …/hold-options`), remembering them for `hold`.
    * @param {Itinerary} itinerary @param {RequestOpts} opts
    * @returns {Promise<HoldOption[]>}
+   * @throws {AbortError} when the module was destroyed meanwhile
    */
   async function fetchHoldOptions(itinerary, opts) {
+    const since = tick;
     const res = await ctx.http.get(
       ctx.endpoints.get('booking.holdOptions', { id: itinerary.id }),
       requestOpts(opts)
@@ -982,7 +1072,8 @@ export function createBookingModule(ctx) {
         if (option) options.push(option);
       }
     }
-    holdCache = { key: holdKey(itinerary), options };
+    // options that were asked for before a `clear()` are answered, but not remembered for `hold`
+    if (clearedAt <= since) holdCache = { key: holdKey(itinerary), options };
     return options;
   }
 
@@ -1095,14 +1186,19 @@ export function createBookingModule(ctx) {
   }
 
   /**
-   * `GET` an order.
+   * `GET` an order — always from the backend: a reading of an order is never served from the
+   * response cache.
    * @param {string} key endpoint key of the calling function @param {string} id @param {RequestOpts} opts
    * @returns {Promise<Booking>}
    * @throws {NotFoundError} when the answer holds no order
    */
   async function fetchBooking(key, id, opts) {
     const endpoint = ctx.endpoints.has(key) ? key : 'booking.get';
-    const res = await ctx.http.get(ctx.endpoints.get(endpoint, { id }), requestOpts(opts, id));
+    const res = await ctx.http.get(
+      ctx.endpoints.get(endpoint, { id }),
+      requestOpts(opts, id, { cache: false })
+    );
+    alive();
     const booking = readOrder(res, { id });
     if (!booking) {
       throw new NotFoundError(`Booking ${id} was not found`, { details: { bookingId: id } });
@@ -1193,7 +1289,39 @@ export function createBookingModule(ctx) {
     return failure(e.code, action);
   }
 
-  /** @type {BookingApi['failureInfo']} */
+  /**
+   * Whether the last error of the slice says something about `target`. A failed `create` / `hold`
+   * (no booking came of it) is the failure of the flow, so it answers `failureInfo()` but never a
+   * booking handed in; the failure of a `finalize` / wait belongs to the booking it ran for; a
+   * failed lookup (`retrieve`) is no booking failure at all. An error this instance did not record
+   * (state written from elsewhere) is taken for the current booking's.
+   * @param {BookingState} state @param {boolean} explicit a booking was handed in
+   * @param {Record<string, any>|null} target
+   * @returns {boolean}
+   */
+  function blamedOn(state, explicit, target) {
+    const currentId = isObject(state.current) ? state.current.id : undefined;
+    if (!blame || blame.error !== state.error) {
+      return !explicit || (currentId !== undefined && isObject(target) && target.id === currentId);
+    }
+    if (blame.owner === false) return false;
+    if (blame.owner === null) return !explicit;
+    if (explicit) return isObject(target) && target.id === blame.owner;
+    return currentId === undefined || currentId === blame.owner;
+  }
+
+  /**
+   * Normalised failure of a booking (default: the current one, or the flow when there is none):
+   * what the backend states on `booking.failure`, else what the last error of this flow means for
+   * it (docs/BACKEND-MAPPING.md §4 C‑5 code table), else what its status says; `null` for a healthy
+   * booking. `suggestedAction` is `retry_payment` when no money was taken, `search_again` when the
+   * inventory is gone, `wait` when ticketing is queued and `contact_support` when the customer paid
+   * but the booking failed; with no payments port installed a `pending_payment` booking reports
+   * `retry_payment`. An error of another booking, or of a lookup, is never held against it.
+   * Effects: none.
+   * @type {BookingApi['failureInfo']}
+   * @throws {ValidationError} when `booking` is not an object
+   */
   function failureInfo(booking) {
     const state = slice();
     const explicit = booking !== undefined && booking !== null;
@@ -1217,9 +1345,7 @@ export function createBookingModule(ctx) {
       );
       return { ...base, message: str(said.message) ?? base.message };
     }
-    // the last error belongs to the current flow, not to a booking handed in from elsewhere
-    const mine = !explicit || (isObject(state.current) && state.current.id === target.id);
-    if (mine && state.error) {
+    if (state.error && blamedOn(state, explicit, target)) {
       const fromError = failureFromError(state.error, target);
       if (fromError) return fromError;
     }
@@ -1253,7 +1379,8 @@ export function createBookingModule(ctx) {
   /**
    * Keep the hold timers in step with a booking: `booking:holdExpiring` 24 h and 1 h before the
    * deadline of an `on_hold` booking, `booking:holdExpired` at the deadline. A deadline without a UTC
-   * offset (office time, zone unknown) is read as UTC. Thresholds already behind are skipped.
+   * offset (office time, zone unknown) is read as UTC and its events say `localTimeOnly: true`, so a
+   * host can word them as approximate. Thresholds already behind are skipped.
    * @param {unknown} booking
    */
   function syncHold(booking) {
@@ -1266,7 +1393,10 @@ export function createBookingModule(ctx) {
     const now = ctx.now();
     if (deadline.ms <= now) return;
     const bookingId = held.id;
-    const holdExpiresAt = held.holdExpiresAt;
+    /** @type {Record<string, unknown>} */
+    const about = { bookingId, holdExpiresAt: held.holdExpiresAt };
+    // office time without a zone: the timers run on a deadline that is only approximately known
+    if (!deadline.exact) about.localTimeOnly = true;
     /** The booking as the store has it now, when it is still the one on hold. */
     const live = () => {
       const current = slice().current;
@@ -1281,9 +1411,8 @@ export function createBookingModule(ctx) {
           const current = live();
           if (!current) return;
           emit('booking:holdExpiring', {
-            bookingId,
+            ...about,
             booking: current,
-            holdExpiresAt,
             remainingMs: Math.max(0, deadline.ms - ctx.now()),
           });
         }, at - now)
@@ -1294,13 +1423,13 @@ export function createBookingModule(ctx) {
         holdWatch.key = null;
         holdWatch.timers.length = 0;
         const current = live();
-        if (current) emit('booking:holdExpired', { bookingId, booking: current, holdExpiresAt });
+        if (current) emit('booking:holdExpired', { ...about, booking: current });
       }, deadline.ms - now)
     );
   }
 
   /**
-   * Publish a status change of the current booking: `booking:statusChanged`, then
+   * Publish a status change of a booking this flow follows: `booking:statusChanged`, then
    * `booking:confirmed` when the order becomes good, `booking:ticketed` when it is fully ticketed,
    * `booking:failed` when it failed.
    * @param {Booking} booking @param {BookingStatus} previous
@@ -1346,9 +1475,16 @@ export function createBookingModule(ctx) {
     return booking;
   }
 
-  /** @param {unknown} error @returns {unknown} the same error, recorded on the slice unless it is an abort */
-  function record(error) {
+  /**
+   * Record a failure on the slice, unless it is an abort.
+   * @param {unknown} error
+   * @param {string|null|false} [owner]  the booking it belongs to; `null` (default) for a `create` /
+   *   `hold` that produced none; `false` when it says nothing about a booking (a lookup)
+   * @returns {unknown} the same error
+   */
+  function record(error, owner = null) {
     if (!destroyed && !(error instanceof AbortError) && error instanceof Error) {
+      blame = { error, owner };
       patch({ error: /** @type {any} */ (error) }, 'booking/error');
     }
     return error;
@@ -1356,11 +1492,13 @@ export function createBookingModule(ctx) {
 
   /** Forget the previous failure before a new attempt. */
   function begin() {
+    blame = null;
     if (slice().error !== null) patch({ error: null }, 'booking/begin');
   }
 
   /** Reset the slice and remove its persisted copy. */
   function forget() {
+    blame = null;
     ctx.store.reset(SLICE);
     try {
       if (ctx.store.persist && typeof ctx.store.persist.clear === 'function') {
@@ -1369,6 +1507,73 @@ export function createBookingModule(ctx) {
     } catch (e) {
       log('debug', 'booking: could not clear the persisted slice', { error: e });
     }
+  }
+
+  /**
+   * Forget a booking that is gone (abandoned, or unknown to the backend): the current booking when
+   * it is that one, the resume hints when they name it — and nothing that belongs to another
+   * booking. Effects: state `booking` · storage remove · timer clear.
+   * @param {string} id
+   */
+  function release(id) {
+    const state = slice();
+    const isCurrent = isObject(state.current) && state.current.id === id;
+    const isLast = state.lastId === id;
+    if (!isCurrent && !isLast) return;
+    const keepsCurrent = isObject(state.current) && !isCurrent;
+    const keepsLast = state.lastId !== null && !isLast;
+    if (!keepsCurrent && !keepsLast) {
+      disarmHold();
+      forget();
+      // a wait on another booking may still be running
+      if (waiters.size > 0) patch({ polling: true }, 'booking/polling');
+      return;
+    }
+    /** @type {Partial<BookingState>} */
+    const fields = {};
+    if (isCurrent) Object.assign(fields, { current: null, status: null, error: null });
+    if (isLast) Object.assign(fields, { lastReference: null, lastId: null, lastMode: null });
+    if (isCurrent) blame = null;
+    patch(fields, 'booking/release');
+    syncHold(slice().current);
+  }
+
+  /**
+   * Start following a booking.
+   * @param {string} id
+   * @returns {Follow}
+   */
+  function follow(id) {
+    const current = slice().current;
+    return {
+      id,
+      took: false,
+      // tickets were awaited for a booking that was never loaded here
+      seen: isObject(current) && current.id === id ? current.status : 'processing',
+    };
+  }
+
+  /**
+   * Apply a reading taken by a `finalize` / wait. The booking becomes (or stays) the current one,
+   * unless the flow is on another booking — one that was loaded since this follow first applied a
+   * reading, or one a later call turned to before it could: then `booking.current` is left alone
+   * and only the status events are emitted, so the outcome of a paid booking is never lost.
+   * Effects: state `booking` | none · emit the status events when the status changed.
+   * @param {Follow} following @param {Booking} booking @param {string} action
+   * @returns {Booking}
+   */
+  function land(following, booking, action) {
+    if (!elsewhere(booking.id) || (!following.took && focus === booking.id)) {
+      following.took = true;
+      commit(booking, action, {}, following.seen);
+    } else {
+      if (SUCCESS_STATUSES.has(booking.status) || DEAD_STATUSES.has(booking.status)) {
+        awaiting.delete(booking.id);
+      }
+      if (following.seen !== booking.status) announce(booking, following.seen);
+    }
+    following.seen = booking.status;
+    return booking;
   }
 
   /** `itinerary.status = 'booked'` for the cart that was just booked. */
@@ -1460,20 +1665,136 @@ export function createBookingModule(ctx) {
   }
 
   /**
+   * The order body of a cart (`toFlightOrderRequest`) and the host data that travels with it: what
+   * was set on the cart (`itinerary.setMetadata`), overridden by what the call passes.
+   * @param {Itinerary} itinerary @param {Record<string, unknown>|undefined} metadata
+   * @param {HoldOption|undefined} option the hold option chosen, for a hold
+   * @param {number} now
+   * @returns {{ body: Record<string, any>, hostData: Record<string, unknown>|undefined }}
+   * @throws {ValidationError} when the order cannot be expressed (see `toFlightOrderRequest`)
+   */
+  function orderOf(itinerary, metadata, option, now) {
+    const carried = /** @type {Record<string, any>} */ (itinerary).metadata;
+    const merged = { ...(isPlainObject(carried) ? carried : {}), ...(metadata ?? {}) };
+    const hostData = Object.keys(merged).length > 0 ? merged : undefined;
+    /** @type {Record<string, any>} */
+    const orderOptions = { now };
+    if (hostData) orderOptions.metadata = hostData;
+    const catalog = catalogFor(itinerary.id);
+    if (catalog) orderOptions.catalog = catalog;
+    if (option) orderOptions.ticketingAgreement = toHoldAgreement(option, now) ?? option;
+    return { body: toFlightOrderRequest(itinerary, orderOptions), hostData };
+  }
+
+  /**
+   * The promise of a request another call is leading, for a caller with a signal of its own.
+   * @param {Promise<Booking>} running @param {AbortSignal} [signal]
+   * @returns {Promise<Booking>}
+   */
+  function joined(running, signal) {
+    if (!signal || typeof signal.addEventListener !== 'function') return running;
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(aborted('aborted'));
+        return;
+      }
+      const onAbort = () => reject(aborted('aborted'));
+      const done = () => signal.removeEventListener('abort', onAbort);
+      signal.addEventListener('abort', onAbort, { once: true });
+      running.then(
+        (booking) => {
+          done();
+          resolve(booking);
+        },
+        (error) => {
+          done();
+          reject(error);
+        }
+      );
+    });
+  }
+
+  /**
+   * `POST` an order once — never retried, always with an `Idempotency-Key` — and make it the
+   * current booking.
+   * @param {'create'|'hold'} mode @param {Itinerary} itinerary @param {Record<string, any>} body
+   * @param {{ key: string, hostData?: Record<string, unknown>, option?: HoldOption, since: number }} how
+   * @param {RequestOpts} request
+   * @returns {Promise<Booking>}
+   */
+  async function send(mode, itinerary, body, how, request) {
+    begin();
+    let res;
+    try {
+      res = await ctx.http.post(
+        ctx.endpoints.get(mode === 'hold' ? 'booking.hold' : 'booking.create'),
+        body,
+        // never retried: replaying a create is a second PNR (C‑31)
+        requestOpts(request, undefined, {
+          retries: 0,
+          idempotencyKey: how.key,
+          query: { issue: false },
+        })
+      );
+    } catch (e) {
+      if (e instanceof PriceChangedError && !e.itineraryId) e.itineraryId = itinerary.id;
+      if (clearedAt <= how.since) record(e);
+      throw e;
+    }
+    // an order that comes back after `clear()` / a sign‑out belongs to a flow that is over
+    still(how.since);
+    const booking = readOrder(res, { pending: mode === 'hold' ? 'on_hold' : 'pending_payment' });
+    if (!booking) {
+      throw record(
+        new BookingError('The backend answered without an order', {
+          stage: mode === 'hold' ? 'hold' : 'create',
+          details: { itineraryId: itinerary.id },
+        })
+      );
+    }
+    if (how.hostData) booking.metadata = { ...how.hostData, ...booking.metadata };
+    modes.set(booking.id, mode);
+    releasedAt.delete(booking.id);
+    markCartBooked(itinerary.id);
+    // a new order is always the booking the flow is on
+    turnTo(booking.id);
+    commit(booking, `booking/${mode}`, {
+      error: null,
+      lastReference: booking.reference,
+      lastId: booking.id,
+      lastMode: mode,
+    });
+    emit('booking:created', { bookingId: booking.id, booking, itineraryId: itinerary.id, mode });
+    if (mode === 'hold') {
+      emit('booking:held', {
+        bookingId: booking.id,
+        booking,
+        itineraryId: itinerary.id,
+        holdOption: how.option,
+        holdExpiresAt: booking.holdExpiresAt,
+      });
+    }
+    return booking;
+  }
+
+  /**
    * The shared pipeline of `create` and `hold`: check the arguments, gate on the cart
-   * (`itinerary.validate`), pick the hold option, re‑price (`itinerary.reprice`; an unaccepted
-   * change stops here with `PriceChangedError`), then `POST` the order once — never retried, always
-   * with an `Idempotency-Key`.
+   * (`itinerary.validate`), build the order once to refuse what cannot be expressed before
+   * anything is sent, pick the hold option, re‑price (`itinerary.reprice`; an unaccepted change
+   * stops here with `PriceChangedError`), then `POST` the order once — never retried, always with
+   * an `Idempotency-Key`. A call for the same attempt (same mode and key) made while that request
+   * is under way joins it instead of sending the order a second time.
    * @param {'create'|'hold'} mode @param {unknown} itineraryId @param {unknown} options @param {unknown} opts
    * @returns {Promise<Booking>}
    */
   async function place(mode, itineraryId, options, opts) {
     alive();
+    const since = tick;
     const o = optionsOf(options, 'options');
     const request = given(opts);
     /** @type {ValidationIssue[]} */
     const issues = [];
-    const wanted =
+    const asked =
       itineraryId === undefined || itineraryId === null
         ? undefined
         : requireId(itineraryId, 'itineraryId');
@@ -1497,10 +1818,12 @@ export function createBookingModule(ctx) {
     if (issues.length > 0 || !consents) throw invalid('The booking request is invalid', issues);
 
     const cart = cartModule();
-    let itinerary = await resolveCart(cart, wanted, request);
+    let itinerary = await resolveCart(cart, asked, request);
+    still(since);
     assertBookable(itinerary);
     if (typeof cart.validate === 'function') {
       const verdict = await cart.validate({ consents });
+      still(since);
       // the consents are this module's to check; everything else the cart reports blocks the booking
       const blocking = objects(isObject(verdict) ? verdict.issues : undefined).filter(
         (entry) => !String(entry.path ?? '').startsWith('consents')
@@ -1519,6 +1842,8 @@ export function createBookingModule(ctx) {
         );
       }
     }
+    // a cart the order builder cannot express is refused here, before any request is made
+    orderOf(itinerary, metadata, undefined, ctx.now());
 
     /** @type {HoldOption|undefined} */
     let option;
@@ -1526,6 +1851,7 @@ export function createBookingModule(ctx) {
       if (!holdAllowed(cart, itinerary)) throw holdNotAllowed();
       const cached = holdCache && holdCache.key === holdKey(itinerary) ? holdCache.options : null;
       const offered = cached ?? (await fetchHoldOptions(itinerary, request));
+      still(since);
       if (offered.length === 0) throw holdNotAllowed();
       option = offered.find((entry) => entry.id === holdOptionId);
       if (!option) {
@@ -1543,7 +1869,7 @@ export function createBookingModule(ctx) {
 
     if (typeof cart.reprice === 'function') {
       const repriced = await cart.reprice({}, forward(request));
-      alive();
+      still(since);
       const next =
         (isObject(repriced) && isObject(repriced.itinerary) ? repriced.itinerary : undefined) ??
         currentCart(cart);
@@ -1559,19 +1885,7 @@ export function createBookingModule(ctx) {
     }
 
     const now = ctx.now();
-    // host data set on the cart (`itinerary.setMetadata`) travels with the booking; what is passed
-    // here wins
-    const carried = /** @type {Record<string, any>} */ (itinerary).metadata;
-    const hostData = { ...(isPlainObject(carried) ? carried : {}), ...(metadata ?? {}) };
-    const withData = Object.keys(hostData).length > 0;
-    /** @type {Record<string, any>} */
-    const orderOptions = { now };
-    if (withData) orderOptions.metadata = hostData;
-    const catalog = catalogFor(itinerary.id);
-    if (catalog) orderOptions.catalog = catalog;
-    if (option) orderOptions.ticketingAgreement = toHoldAgreement(option, now) ?? option;
-    /** @type {Record<string, any>} */
-    const body = toFlightOrderRequest(itinerary, orderOptions);
+    const { body, hostData } = orderOf(itinerary, metadata, option, now);
     const key =
       str(explicitKey) ??
       deriveKey(mode === 'hold' ? 'booking-hold' : 'booking', fingerprint(itinerary, holdOptionId));
@@ -1581,60 +1895,24 @@ export function createBookingModule(ctx) {
       consents: { ...consents, acceptedAt: iso(now) },
       idempotencyKey: key,
     };
-    if (withData) meta.metadata = hostData;
+    if (hostData) meta.metadata = hostData;
     if (mode === 'hold') {
       meta.mode = 'hold';
       meta.holdOptionId = holdOptionId;
     }
     body.meta = meta;
 
-    begin();
-    let res;
-    try {
-      res = await ctx.http.post(
-        ctx.endpoints.get(mode === 'hold' ? 'booking.hold' : 'booking.create'),
-        body,
-        // never retried: replaying a create is a second PNR (C‑31)
-        requestOpts(request, undefined, {
-          retries: 0,
-          idempotencyKey: key,
-          query: { issue: false },
-        })
-      );
-    } catch (e) {
-      if (e instanceof PriceChangedError && !e.itineraryId) e.itineraryId = itinerary.id;
-      throw record(e);
-    }
-    alive();
-    const booking = readOrder(res, { pending: mode === 'hold' ? 'on_hold' : 'pending_payment' });
-    if (!booking) {
-      throw record(
-        new BookingError('The backend answered without an order', {
-          stage: mode === 'hold' ? 'hold' : 'create',
-          details: { itineraryId: itinerary.id },
-        })
-      );
-    }
-    if (withData) booking.metadata = { ...hostData, ...booking.metadata };
-    modes.set(booking.id, mode);
-    markCartBooked(itinerary.id);
-    commit(booking, `booking/${mode}`, {
-      error: null,
-      lastReference: booking.reference,
-      lastId: booking.id,
-      lastMode: mode,
-    });
-    emit('booking:created', { bookingId: booking.id, booking, itineraryId: itinerary.id, mode });
-    if (mode === 'hold') {
-      emit('booking:held', {
-        bookingId: booking.id,
-        booking,
-        itineraryId: itinerary.id,
-        holdOption: option,
-        holdExpiresAt: booking.holdExpiresAt,
-      });
-    }
-    return booking;
+    // a double submit must not become a second order: the same attempt joins the request under way
+    const attempt = `${mode}|${key}`;
+    const running = placing.get(attempt);
+    if (running) return joined(running, request.signal);
+    const task = send(mode, itinerary, body, { key, hostData, option, since }, request);
+    placing.set(attempt, task);
+    const settled = () => {
+      if (placing.get(attempt) === task) placing.delete(attempt);
+    };
+    task.then(settled, settled);
+    return task;
   }
 
   /**
@@ -1643,7 +1921,12 @@ export function createBookingModule(ctx) {
    * price (`pending_payment`). Idempotent: the key defaults to a hash of the itinerary id and its
    * travelers. `metadata` is merged over the host data of the cart (`itinerary.setMetadata`) and
    * travels as `META <KEY> <value>` remarks. A price that moved (at re‑pricing, or at the backend:
-   * 37200) rejects with `PriceChangedError` and nothing is created.
+   * 37200) rejects with `PriceChangedError` and nothing is created. Everything that can be checked
+   * without the backend — the arguments, the cart gate, whether the order can be expressed — is
+   * checked before the first request. A second call for the same attempt made while the order is
+   * being sent (a double click) joins that request: one order, one `booking:created`. An order that
+   * comes back after `clear()` or a sign‑out is not applied (`AbortError{reason:'cleared'}`); the
+   * same call made again is answered with that order by the backend, through its idempotency key.
    * Effects: net `POST /v1/shopping/flight-offers/pricing` (through `itinerary.reprice`),
    * `POST /v1/booking/flight-orders?issue=false` (`Idempotency-Key`, never retried) · state
    * `booking.current`, `itinerary.status = 'booked'` · storage `booking.lastReference` · emit
@@ -1683,6 +1966,7 @@ export function createBookingModule(ctx) {
    * through `payments.*`. While the booking is on hold a timer emits `booking:holdExpiring` 24 h and
    * 1 h before `holdExpiresAt` and `booking:holdExpired` at it; the backend then applies the
    * option's `onExpiry`.
+   * Double submits and answers that arrive after `clear()` are handled as in `create`.
    * Effects: net as `create` (body `meta.mode: 'hold'`), `GET …/hold-options` when the options were
    * not loaded yet · state `booking.current`, `itinerary.status` · storage · timer · emit
    * `booking:created`, `booking:held`.
@@ -1697,21 +1981,26 @@ export function createBookingModule(ctx) {
 
   /**
    * Load a booking and make it the current one. The current booking is answered from the store
-   * unless `fresh` is set.
+   * unless `fresh` is set. When a call for another booking (`get`, `resume`, `retrieve`, `create`,
+   * `finalize`, `waitForTicketing`) was made while this one was on its way, the booking is still
+   * resolved but `booking.current` stays with the later call; an answer that arrives after
+   * `clear()`, a sign‑out or the `abandon` of this booking rejects with `AbortError` instead.
    * Effects: net `GET /v1/booking/flight-orders/{id}` (fresh or miss) · state `booking.current` ·
    * emit the status events when the status of the current booking changed.
    * @type {BookingApi['get']}
-   * @throws {ValidationError|NotFoundError}
+   * @throws {ValidationError|NotFoundError|AbortError}
    */
   async function get(bookingId, options, opts) {
     alive();
     const id = requireId(bookingId, 'bookingId');
     const o = optionsOf(options, 'options');
+    const since = turnTo(id);
     const current = slice().current;
     if (o.fresh !== true && isObject(current) && current.id === id) return current;
     const booking = await fetchBooking('booking.get', id, given(opts));
-    alive();
-    return commit(booking, 'booking/get');
+    still(since, id);
+    // overtaken by a call for another booking: answered, but the flow stays where it went
+    return focus === id ? commit(booking, 'booking/get') : booking;
   }
 
   /** The current booking. Effects: none. @type {BookingApi['current']} */
@@ -1719,44 +2008,56 @@ export function createBookingModule(ctx) {
     return slice().current;
   }
 
-  /** Status of the current booking. Effects: none. @type {BookingApi['status']} */
+  /**
+   * Status of the current booking (`null` without one) — read from the booking itself, so it is
+   * right even in the instant after a sibling module replaced `booking.current`. Effects: none.
+   * @type {BookingApi['status']}
+   */
   function status() {
-    return slice().status;
+    const state = slice();
+    if (!isObject(state.current)) return null;
+    return statusOf(state.current.status) ?? state.status;
   }
 
   /**
    * Reload the last booking created or held here (page reload, return from a payment redirect);
-   * `null` when there is none or it is gone.
+   * `null` when there is none or it is gone. Overtaken or cleared calls behave as in `get`.
    * Effects: net `GET /v1/booking/flight-orders/{id}` · state `booking.current` (the persisted
-   * reference is dropped when the booking no longer exists).
+   * reference is dropped when the booking no longer exists; a booking that was loaded from
+   * elsewhere meanwhile is left alone).
    * @type {BookingApi['resume']}
+   * @throws {AbortError} when the flow was cleared or the module destroyed meanwhile
    */
   async function resume(opts) {
     alive();
     const id = str(slice().lastId);
     if (!id) return null;
+    const since = turnTo(id);
     let booking;
     try {
       booking = await fetchBooking('booking.resume', id, given(opts));
     } catch (e) {
       if (e instanceof NotFoundError && !destroyed) {
-        if (slice().lastId === id) forget();
+        // gone: forget what names it, and nothing of a booking that was loaded meanwhile
+        if (clearedAt <= since) release(id);
+        if (focus === id) focus = null;
         return null;
       }
       throw e;
     }
-    alive();
-    return commit(booking, 'booking/resume');
+    still(since, id);
+    return focus === id ? commit(booking, 'booking/resume') : booking;
   }
 
   // ── ticketing ──
 
   /**
    * `POST …/issuance`, repeated after a pause when the PNR is locked (409 `2552`, re‑read first).
-   * @param {string} id @param {RequestOpts} opts
+   * Nothing more is sent once the flow was cleared, the booking abandoned or the module destroyed.
+   * @param {string} id @param {RequestOpts} opts @param {number} since tick the call started at
    * @returns {Promise<Booking>}
    */
-  async function issue_(id, opts) {
+  async function issue_(id, opts, since) {
     const key = typeof opts.idempotencyKey === 'string' ? str(opts.idempotencyKey) : undefined;
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -1769,15 +2070,17 @@ export function createBookingModule(ctx) {
             idempotencyKey: key ?? deriveKey('booking-finalize', { id }),
           })
         );
-        alive();
+        still(since, id);
         return readOrder(res, { id }) ?? (await fetchBooking('booking.get', id, opts));
       } catch (e) {
         const locked = e instanceof ConflictError && e.retryable === true;
-        if (!locked || attempt >= CONFLICT_RETRIES || destroyed) throw e;
+        if (!locked || attempt >= CONFLICT_RETRIES) throw e;
+        still(since, id);
         const fresh = await fetchBooking('booking.get', id, opts);
-        alive();
+        still(since, id);
         if (fresh.status === 'ticketed') return fresh;
-        await pause(CONFLICT_BACKOFF_MS * 2 ** attempt, opts.signal);
+        await pause(CONFLICT_BACKOFF_MS * 2 ** attempt, id, opts.signal);
+        still(since, id);
       }
     }
   }
@@ -1813,12 +2116,14 @@ export function createBookingModule(ctx) {
 
   /**
    * Follow a booking until it is ticketed, confirmed or dead. `seed` is a reading taken just now
-   * (the issuance answer), which saves the first request.
+   * (the issuance answer), which saves the first request. Readings are applied through `land`: a
+   * booking the flow has moved away from is followed to its end all the same, but `booking.current`
+   * and `booking.error` stay with the booking the flow is on.
    * @param {string} id @param {{ timeoutMs: number, intervalMs: number }} timing
-   * @param {RequestOpts} opts @param {Booking} [seed]
+   * @param {RequestOpts} opts @param {Follow} following @param {Booking} [seed]
    * @returns {Promise<Booking>}
    */
-  function awaitTicketing(id, timing, opts, seed) {
+  function awaitTicketing(id, timing, opts, following, seed) {
     return new Promise((resolve, reject) => {
       const controller = new AbortController();
       const signal = combineSignals(opts.signal, controller.signal);
@@ -1843,7 +2148,9 @@ export function createBookingModule(ctx) {
         outcome();
       };
       /** @param {unknown} error */
-      const fail = (error) => finish(() => reject(record(error)));
+      const fail = (error) =>
+        // the failure of a booking the flow has left is its caller's, not the current booking's
+        finish(() => reject(elsewhere(id) ? error : record(error, id)));
       const onAbort = () => finish(() => reject(aborted('aborted')));
       const waiter = {
         id,
@@ -1864,11 +2171,27 @@ export function createBookingModule(ctx) {
         return false;
       };
 
-      const schedule = () => {
+      /** @param {number} [ms] */
+      const schedule = (ms = timing.intervalMs) => {
         wait = later(() => {
           wait = null;
           void poll();
-        }, timing.intervalMs);
+        }, ms);
+      };
+
+      /**
+       * Apply a reading; whatever goes wrong while it is applied ends the wait instead of leaving
+       * it hanging until the deadline.
+       * @param {Booking} booking @param {string} action
+       * @returns {boolean} whether the wait is over
+       */
+      const take = (booking, action) => {
+        try {
+          return conclude(land(following, booking, action));
+        } catch (e) {
+          fail(wrap(e));
+          return true;
+        }
       };
 
       const poll = async () => {
@@ -1879,12 +2202,18 @@ export function createBookingModule(ctx) {
         } catch (e) {
           if (settled) return;
           // a blip must not end a wait that has minutes left: only a definite answer does
-          if (isRetryable(e) && !(e instanceof AbortError)) schedule();
-          else fail(e);
+          if (isRetryable(e) && !(e instanceof AbortError)) {
+            const backoff = e instanceof RateLimitError ? e.retryAfterMs : undefined;
+            schedule(Math.max(timing.intervalMs, backoff ?? 0));
+          } else {
+            // an order the backend does not know has no tickets to wait for
+            if (e instanceof NotFoundError) awaiting.delete(id);
+            fail(wrap(e));
+          }
           return;
         }
         if (settled) return;
-        if (!conclude(commit(booking, 'booking/poll', {}, 'processing'))) schedule();
+        if (!take(booking, 'booking/poll')) schedule();
       };
 
       const listen = () => {
@@ -1917,7 +2246,7 @@ export function createBookingModule(ctx) {
                   ? carried
                   : await fetchBooking('booking.waitForTicketing', id, request);
               if (settled) return;
-              if (conclude(commit(booking, 'booking/stream', {}, 'processing'))) return;
+              if (take(booking, 'booking/stream')) return;
             }
           } catch (e) {
             if (settled) return;
@@ -1930,9 +2259,8 @@ export function createBookingModule(ctx) {
       };
 
       const deadline = later(() => {
-        const state = slice();
-        const last =
-          isObject(state.current) && state.current.id === id ? state.current.status : undefined;
+        const current = slice().current;
+        const last = isObject(current) && current.id === id ? current.status : following.seen;
         fail(
           new TimeoutError('Ticketing is taking longer than expected', {
             timeoutMs: timing.timeoutMs,
@@ -1962,14 +2290,19 @@ export function createBookingModule(ctx) {
    * `failed` / `cancelled` / `refunded` / `expired` (rejects). With the `bookingStream` flag on, the
    * booking stream is listened to first and polling takes over when it ends. Calling it says the
    * customer has paid: until tickets (or a status stated by the backend) arrive, an order that still
-   * reads `pending_payment`, `on_hold` or `confirmed` is shown as `processing`. Requests that fail
-   * transiently are polled again.
+   * reads `pending_payment`, `on_hold` or `confirmed` is shown as `processing`, and the booking can
+   * no longer be abandoned. Requests that fail transiently are polled again (after `Retry-After`
+   * when the backend is rate limiting). The booking becomes the current one; when another booking
+   * is loaded while the wait runs, the wait goes on and still emits the status events of its
+   * booking, but leaves `booking.current` and `booking.error` to the other one.
    * Effects: net `GET /v1/booking/flight-orders/{id}` ×n | `GET /v1/bookings/{id}/stream` · state
    * `booking.current`, `booking.polling`, `booking.error` · timer · emit `booking:statusChanged`,
    * `booking:confirmed`, `booking:ticketed` | `booking:failed` (telemetry `purchase`).
    * @type {BookingApi['waitForTicketing']}
    * @throws {BookingError} `stage: 'ticketing'` with a `suggestedAction`
    * @throws {TimeoutError} after `timeoutMs` (default 120 s); the status stays `processing`
+   * @throws {AbortError} when the caller aborts (`'aborted'`), the flow is cleared (`'cleared'`), the
+   *   booking is abandoned (`'abandoned'`) or the module destroyed (`'destroyed'`)
    */
   async function waitForTicketing(bookingId, options, opts) {
     alive();
@@ -1991,9 +2324,11 @@ export function createBookingModule(ctx) {
       timeoutMs: o.timeoutMs ?? DEFAULT_WAIT_MS,
       intervalMs: Math.max(MIN_INTERVAL_MS, o.intervalMs ?? DEFAULT_INTERVAL_MS),
     };
+    turnTo(id);
+    const following = follow(id);
     awaiting.add(id);
     begin();
-    return awaitTicketing(id, timing, given(opts));
+    return awaitTicketing(id, timing, given(opts), following);
   }
 
   /**
@@ -2001,13 +2336,16 @@ export function createBookingModule(ctx) {
    * Resolves at once when the booking is already ticketed (nothing is sent) or when the issuance
    * answer carries every ticket (C‑30); otherwise it continues as `waitForTicketing`. Never retried,
    * except after a 409 `2552` (PNR locked): the order is read again and issuance is repeated after a
-   * pause, at most twice.
+   * pause, at most twice. Like `waitForTicketing`, calling it says the customer has paid (the
+   * booking can no longer be abandoned) and it never takes `booking.current` back from a booking
+   * that was loaded meanwhile. A second call for the same booking made while the first is under way
+   * (a double click) joins it: issuance is asked for once.
    * Effects: net `POST /v1/booking/flight-orders/{id}/issuance` (`Idempotency-Key`), then as
    * `waitForTicketing` · state `booking` · emit `booking:statusChanged` (+ those of
    * `waitForTicketing`), `booking:failed` when ticketing is refused.
    * @type {BookingApi['finalize']}
    * @throws {BookingError} `stage: 'ticketing'` (400 `9112`)
-   * @throws {ConflictError|TimeoutError}
+   * @throws {ConflictError|TimeoutError|AbortError}
    */
   async function finalize(bookingId, opts) {
     alive();
@@ -2015,46 +2353,80 @@ export function createBookingModule(ctx) {
     const request = given(opts);
     const known = slice().current;
     if (isObject(known) && known.id === id && known.status === 'ticketed') return known;
+    const running = issuing.get(id);
+    if (running) return joined(running, request.signal);
+    const task = issueAndWait(id, request);
+    issuing.set(id, task);
+    const settled = () => {
+      if (issuing.get(id) === task) issuing.delete(id);
+    };
+    task.then(settled, settled);
+    return task;
+  }
+
+  /**
+   * The work of one `finalize`: issuance, then the wait for the tickets it did not bring.
+   * @param {string} id @param {RequestOpts} request
+   * @returns {Promise<Booking>}
+   */
+  async function issueAndWait(id, request) {
+    const since = turnTo(id);
+    const following = follow(id);
     awaiting.add(id);
     begin();
     let booking;
     try {
-      booking = await issue_(id, request);
+      booking = await issue_(id, request, since);
+      still(since, id);
     } catch (e) {
-      record(e);
-      if (e instanceof BookingError && !destroyed) {
+      if (e instanceof NotFoundError) awaiting.delete(id);
+      // the failure of a flow that was cleared meanwhile is its caller's alone
+      if (!destroyed && clearedAt <= since) {
         const current = slice().current;
         const mine = isObject(current) && current.id === id ? current : undefined;
-        emit('booking:failed', {
-          bookingId: id,
-          booking: mine,
-          error: e,
-          failure: failureFromError(e, mine),
-        });
+        if (mine || !isObject(current)) record(e, id);
+        if (e instanceof BookingError) {
+          emit('booking:failed', {
+            bookingId: id,
+            booking: mine,
+            error: e,
+            failure: failureFromError(e, mine),
+          });
+        }
       }
       throw e;
     }
-    alive();
-    commit(booking, 'booking/finalize', {}, 'processing');
+    land(following, booking, 'booking/finalize');
     if (booking.status === 'ticketed') return booking;
     return awaitTicketing(
       id,
       { timeoutMs: DEFAULT_WAIT_MS, intervalMs: DEFAULT_INTERVAL_MS },
       request,
+      following,
       booking
     );
   }
 
-  /** Stop the waits on one booking (or on all of them). */
-  function cancelWaiters(/** @type {string} */ reason, /** @type {string} */ id) {
+  /**
+   * Stop what is waiting on one booking (or on all of them): the waits and the pauses of a locked
+   * issuance reject with `AbortError{reason}`.
+   * @param {string} reason @param {string} [id]
+   */
+  function cancelWaiters(reason, id) {
     for (const waiter of Array.from(waiters)) {
       if (id === undefined || waiter.id === id) waiter.cancel(reason);
+    }
+    for (const sleeper of Array.from(sleepers)) {
+      if (id === undefined || sleeper.id === id) sleeper.abort(aborted(reason));
     }
   }
 
   /**
    * Cancel a booking that was not paid (`pending_payment` / `on_hold`), releasing the inventory. An
-   * order the backend no longer knows (404) counts as abandoned.
+   * order the backend no longer knows (404) counts as abandoned. A booking whose payment was
+   * reported — `finalize` or `waitForTicketing` was called for it — is refused whatever its status
+   * still reads: the customer's money is on it, so it is never the client's to delete. Only what
+   * belongs to this booking is forgotten: another booking that is the current one stays.
    * Effects: net `DELETE /v1/booking/flight-orders/{id}` · state `booking` reset · storage remove ·
    * timer clear · emit `booking:abandoned`.
    * @type {BookingApi['abandon']}
@@ -2065,10 +2437,12 @@ export function createBookingModule(ctx) {
     const id = bookingIdOf(bookingId);
     const before = slice();
     const known = isObject(before.current) && before.current.id === id ? before.current : null;
-    if (known && !ABANDONABLE_STATUSES.has(known.status)) {
-      throw invalid(`A ${known.status} booking cannot be abandoned`, [
+    const paid = awaiting.has(id);
+    if (paid || (known && !ABANDONABLE_STATUSES.has(known.status))) {
+      const status = known && !ABANDONABLE_STATUSES.has(known.status) ? known.status : 'processing';
+      throw invalid(`A ${status} booking cannot be abandoned`, [
         issue('bookingId', 'not_abandonable', 'Only an unpaid booking can be abandoned', {
-          status: known.status,
+          status,
         }),
       ]);
     }
@@ -2081,27 +2455,32 @@ export function createBookingModule(ctx) {
       if (!(e instanceof NotFoundError)) throw e;
     }
     alive();
+    // readings of this booking that are still on their way are not applied any more
+    tick += 1;
+    releasedAt.set(id, tick);
+    if (focus === id) focus = null;
     cancelWaiters('abandoned', id);
     awaiting.delete(id);
     modes.delete(id);
-    const state = slice();
-    if ((isObject(state.current) && state.current.id === id) || state.lastId === id) {
-      disarmHold();
-      forget();
-    }
+    release(id);
     emit('booking:abandoned', { bookingId: id, booking: known });
   }
 
   /**
    * Find a booking by PNR (or OTA reference) and surname, without an account. The backend checks
    * the surname (and the e‑mail when given) and grants a token scoped to that booking, kept on
-   * `session.scopedTokens[bookingId]` and sent as `X-Booking-Token` with this module's later requests
-   * for it.
+   * `session.scopedTokens[bookingId]` (memory only) and sent as `X-Booking-Token` with this module's
+   * later requests for it. The answer is never cached or shared with another request. A failed
+   * lookup is recorded on `booking.error` but is never reported by `failureInfo()` as a failure of
+   * the current booking. A call overtaken by a later one for another booking still resolves, keeps
+   * its token and its trip, and leaves `booking.current` alone; an answer that arrives after
+   * `clear()` or a sign‑out rejects with `AbortError` and keeps nothing.
    * Effects: net `GET /v1/booking/flight-orders/by-reference?reference=&originSystemCode=GDS&lastName=`
    * · state `booking.current`, `trips.byId`, `session.scopedTokens[bookingId]`.
    * @type {BookingApi['retrieve']}
    * @throws {ValidationError}
    * @throws {NotFoundError} for an unknown reference or a surname that does not match
+   * @throws {RateLimitError} after too many lookups
    */
   async function retrieve(params, opts) {
     alive();
@@ -2127,6 +2506,9 @@ export function createBookingModule(ctx) {
     /** @type {Record<string, unknown>} */
     const query = { reference: reference.toUpperCase(), originSystemCode: ORIGIN_SYSTEM, lastName };
     if (email) query.email = email;
+    // the id is not known before the answer: the lookup itself is what the flow turns to
+    const lookup = Symbol('booking.retrieve');
+    const since = turnTo(lookup);
     begin();
     let res;
     try {
@@ -2135,9 +2517,12 @@ export function createBookingModule(ctx) {
         requestOpts(given(opts), undefined, { query, cache: false, dedupe: false })
       );
     } catch (e) {
-      throw record(e);
+      if (focus === lookup) focus = null;
+      // a failed lookup says nothing about the booking the flow is on
+      if (clearedAt <= since) record(e, false);
+      throw e;
     }
-    alive();
+    still(since);
     const meta = isObject(res.meta) ? res.meta : {};
     const found = listOf(res.data, ['orders']).filter(isObject);
     const lone = isObject(res.data) ? res.data : found.length === 1 ? found[0] : undefined;
@@ -2152,15 +2537,21 @@ export function createBookingModule(ctx) {
     const envelope = isObject(res.raw) ? { ...res.raw, data: order } : { data: order };
     const booking = order ? readOrder(res, { id: str(order.id), envelope }) : undefined;
     if (!booking) {
+      if (focus === lookup) focus = null;
       throw record(
         new NotFoundError('No booking matches this reference and last name', {
           details: { reference: query.reference },
-        })
+        }),
+        false
       );
     }
     const token = str(meta.accessToken) ?? str(meta.scopedToken) ?? str(meta.token);
     if (token) keepScopedToken(booking.id, token);
     rememberTrip(booking);
+    releasedAt.delete(booking.id);
+    // overtaken by a later call for another booking: found and indexed, but not the current one
+    if (focus !== lookup) return booking;
+    turnTo(booking.id);
     return commit(booking, 'booking/retrieve', { error: null });
   }
 
@@ -2178,6 +2569,7 @@ export function createBookingModule(ctx) {
       ctx.endpoints.get('booking.documents', { id }),
       requestOpts(given(opts), id)
     );
+    alive();
     /** @type {Document[]} */
     const out = [];
     for (const raw of listOf(res.data, ['documents', 'items'])) {
@@ -2206,10 +2598,12 @@ export function createBookingModule(ctx) {
         ),
       ]);
     }
-    return ctx.http.download(
+    const blob = await ctx.http.download(
       ctx.endpoints.get('booking.download', { id, type: kind }),
       requestOpts(given(opts), id)
     );
+    alive();
+    return blob;
   }
 
   /**
@@ -2254,6 +2648,7 @@ export function createBookingModule(ctx) {
       body,
       requestOpts(given(opts), id)
     );
+    alive();
   }
 
   /**
@@ -2268,6 +2663,7 @@ export function createBookingModule(ctx) {
       ctx.endpoints.get('booking.timeline', { id }),
       requestOpts(given(opts), id)
     );
+    alive();
     /** @type {TimelineEntry[]} */
     const out = [];
     for (const raw of listOf(res.data, ['events', 'timeline', 'items'])) {
@@ -2506,18 +2902,39 @@ export function createBookingModule(ctx) {
   }
 
   /**
-   * Forget the booking flow: the slice, the persisted reference, the hold timers and every wait
-   * (which rejects with `AbortError{reason:'cleared'}`), and the payment state of the payments port.
-   * Effects: state `booking`, `payment` reset · storage remove · timer clear.
-   * @type {BookingApi['clear']}
+   * Drop the booking flow of this instance: the slice, the persisted reference, the hold timers,
+   * every wait (which rejects with `AbortError{reason}`) and what is known about the bookings of
+   * this session. Whatever was asked before is not applied when its answer arrives.
+   * @param {string} reason
    */
-  function clear() {
-    cancelWaiters('cleared', /** @type {any} */ (undefined));
+  function drop(reason) {
+    tick += 1;
+    clearedAt = tick;
+    focus = null;
+    releasedAt.clear();
+    cancelWaiters(reason);
     disarmHold();
     awaiting.clear();
     modes.clear();
     holdCache = null;
-    if (!destroyed) forget();
+    // what is still on its way is not joined by an attempt made from now on
+    placing.clear();
+    issuing.clear();
+    forget();
+  }
+
+  /**
+   * Forget the booking flow: the slice, the persisted reference, the hold timers and every wait
+   * (which rejects with `AbortError{reason:'cleared'}`), and the payment state of the payments port.
+   * A call that is still on its way (`create`, `hold`, `get`, `resume`, `retrieve`, `finalize`) is
+   * not applied when its answer arrives: it rejects with `AbortError{reason:'cleared'}`, so a
+   * cleared booking never comes back. Does nothing once the module is destroyed.
+   * Effects: state `booking`, `payment` reset · storage remove · timer clear.
+   * @type {BookingApi['clear']}
+   */
+  function clear() {
+    if (destroyed) return;
+    drop('cleared');
     try {
       if (isObject(ctx.payments) && typeof ctx.payments.clear === 'function') ctx.payments.clear();
     } catch (e) {
@@ -2525,24 +2942,63 @@ export function createBookingModule(ctx) {
     }
   }
 
+  /** @returns {string|null} the signed‑in user's id (`''` when it is unknown), `null` when nobody is signed in */
+  function sessionKey() {
+    try {
+      const auth = ctx.auth;
+      if (!auth || typeof auth.isAuthenticated !== 'function' || !auth.isAuthenticated()) {
+        return null;
+      }
+      const user = typeof auth.getUser === 'function' ? auth.getUser() : null;
+      return (isObject(user) && str(user.id)) || '';
+    } catch {
+      return null;
+    }
+  }
+
+  /** The account the flow was last seen with (`null`: a guest or nobody). */
+  let owner = sessionKey();
+
+  /**
+   * The session changed. A sign‑out, or the arrival of another known account than the one the flow
+   * ran under, ends the booking flow: the booking carries the previous customer's travelers and
+   * must not stay on screen, in memory or in storage for whoever comes next. A guest who signs in
+   * (or claims an account) keeps the booking, and so does a session that merely expired.
+   * @param {{ type?: string }} [event]
+   */
+  function onSessionChange(event) {
+    if (destroyed) return;
+    const type = isObject(event) ? event.type : undefined;
+    const next = sessionKey();
+    const signedOut = type === 'auth:logout';
+    const stranger = Boolean(owner) && Boolean(next) && next !== owner;
+    if (signedOut) owner = null;
+    else if (next) owner = next;
+    if (signedOut || stranger) drop('cleared');
+  }
+
   /**
    * Stop the module: reject every wait with `AbortError{reason:'destroyed'}`, clear every timer,
-   * drop the store subscription and abort the module's requests. The slice is left to the store.
+   * drop the store subscription and the session listener, and abort the module's requests. The
+   * slice is left to the store; an answer that still arrives is not applied.
    * Effects: net abort · timer clear · listeners removed.
    * @type {BookingApi['destroy']}
    */
   function destroy() {
     if (destroyed) return;
-    cancelWaiters('destroyed', /** @type {any} */ (undefined));
+    cancelWaiters('destroyed');
     destroyed = true;
-    for (const sleeper of Array.from(sleepers)) sleeper.abort(aborted('destroyed'));
     disarmHold();
     for (const timer of Array.from(pending)) timer.cancel();
     pending.clear();
-    try {
-      offCurrent();
-    } catch (e) {
-      log('debug', 'booking: unsubscribe failed', { error: e });
+    placing.clear();
+    issuing.clear();
+    for (const off of [offCurrent, offSession]) {
+      try {
+        off();
+      } catch (e) {
+        log('debug', 'booking: unsubscribe failed', { error: e });
+      }
     }
     try {
       ctx.http.abort(TAG, aborted('destroyed'));
@@ -2551,18 +3007,25 @@ export function createBookingModule(ctx) {
     }
   }
 
-  // Whoever writes `booking.current` (this module, a restored snapshot after a payment redirect,
-  // `itinerary.lock`, a reset), the hold timers follow it.
+  // Whoever writes `booking.current` (this module, `itinerary.lock`, the trips module, a reset),
+  // the hold timers follow it — and so does `booking.status`, which a sibling that only replaces
+  // the booking (the trips module after a change or a cancellation) leaves behind.
   const offCurrent = ctx.store.subscribe(
     (root) => {
       const state = /** @type {Record<string, any>} */ (root)[SLICE];
       return isObject(state) ? state.current : null;
     },
     (value) => {
-      if (!destroyed) syncHold(value);
+      if (destroyed) return;
+      syncHold(value);
+      const state = slice();
+      if (state.current !== value) return;
+      const stated = isObject(value) ? (statusOf(value.status) ?? null) : null;
+      if (state.status !== stated) patch({ status: stated }, 'booking/status');
     }
   );
   syncHold(slice().current);
+  const offSession = ctx.events.on(['auth:login', 'auth:logout', 'auth:expired'], onSessionChange);
 
   /** @type {BookingApi} */
   const api = {
