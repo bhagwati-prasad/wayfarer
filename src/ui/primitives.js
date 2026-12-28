@@ -456,6 +456,8 @@ function buildDialog(ui, name, options) {
     let activeRoot = null;
     /** @type {{ opener: any, parent: any }|null} */
     let record = null;
+    /** @type {() => void} */
+    let forget = noop;
 
     const register = () => {
       const { title, size, variant } = ctx.options;
@@ -533,23 +535,31 @@ function buildDialog(ui, name, options) {
         root.querySelector('[role="dialog"], [role="alertdialog"]') || root
       );
       releaseTrap = ctx.focusTrap(dialog, { initialFocus: firstFocus(dialog), onEscape });
+      // registered after the trap, so on destroy it runs before the trap lets go by itself and
+      // still sees where the focus was
+      forget = ctx.onDestroy(deactivate);
     };
     const deactivate = () => {
       if (!active) return;
       active = false;
       const release = releaseTrap;
       const free = unlock;
+      const drop = forget;
       const root = activeRoot;
       const own = record;
       releaseTrap = noop;
       unlock = noop;
+      forget = noop;
       activeRoot = null;
       record = null;
       const doc = root ? root.ownerDocument : null;
       const before = /** @type {any} */ (doc ? doc.activeElement : null);
       release();
       free();
+      drop();
       if (!doc || !root) return;
+      // a dialog opened from this one keeps the record itself; nobody else looks it up any more
+      dialogOpeners(doc).delete(root);
       const now = /** @type {any} */ (doc.activeElement);
       if (
         before &&

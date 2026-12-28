@@ -671,11 +671,18 @@ describe('modal', () => {
     a.open();
     const b = ui.sheet({ title: 'B', content: h('button', { type: 'button' }, 'To C') });
     b.open();
-    const c = ui.modal({ title: 'C', content: 'Last' });
+    const c = ui.modal({
+      title: 'C',
+      content: [h('button', { type: 'button' }, 'One'), h('button', { type: 'button' }, 'Two')],
+    });
     c.open();
+    const two = within(c.el).getByRole('button', { name: 'Two' });
+    two.focus();
     b.destroy();
+    expect(document.activeElement).toBe(two);
     a.destroy();
-    expect(c.el.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(two);
+    expect(document.documentElement.getAttribute('data-wf-scroll-lock')).toBe('1');
     c.destroy();
     expect(document.activeElement).toBe(opener);
     expect(document.documentElement.hasAttribute('data-wf-scroll-lock')).toBe(false);
